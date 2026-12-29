@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::gguf::Tensor;
 use crate::model::*;
 
-fn sigmoid(x: f32) -> f32 {
+pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
@@ -92,7 +92,7 @@ impl<'a> Reference<'a> {
             }
             for (half, input, output) in [("attn", "mixer_in", "mixer_out"), ("ffn", "ffn_in", "ffn_out")] {
                 let t = |name: &str| self.m.layer(l, &format!("hc_{half}_{name}.weight"));
-                let (x, inject) = self.mix(t("norm")?, t("down_inject")?, t("up")?);
+                let (x, inject) = self.mix(&self.streams, t("norm")?, t("down_inject")?, t("up")?);
                 self.see(input, l, &x);
                 let y = match half {
                     "ffn" => self.experts(l, &x)?,
@@ -105,8 +105,11 @@ impl<'a> Reference<'a> {
                     s.iter_mut().zip(&y).for_each(|(s, y)| *s += y * k);
                 }
             }
+            if let Some(tap) = &mut self.tap {
+                tap("streams", l, &self.streams);
+            }
         }
-        let (x, _) = self.mix(g.tensor("output_hc_norm.weight")?, g.tensor("output_hc_down.weight")?, g.tensor("output_hc_up.weight")?);
+        let (x, _) = self.mix(&self.streams, g.tensor("output_hc_norm.weight")?, g.tensor("output_hc_down.weight")?, g.tensor("output_hc_up.weight")?);
         self.see("final", NL, &x);
         Ok(self.matvec(g.tensor("output.weight")?, &x))
     }
@@ -149,10 +152,10 @@ impl<'a> Reference<'a> {
     }
 
     /// Hyper-connection read: the streams mixed into one input, and how strongly each stream takes the output.
-    fn mix(&self, norm: &Tensor, down: &Tensor, up: &Tensor) -> (Vec<f32>, [f32; HC]) {
+    pub fn mix(&self, streams: &[f32], norm: &Tensor, down: &Tensor, up: &Tensor) -> (Vec<f32>, [f32; HC]) {
         let mut xn = vec![0.0; D];
         self.m.gguf.row(norm, 0, &mut xn);
-        for (xn, s) in xn.chunks_exact_mut(N).zip(self.streams.chunks_exact(N)) {
+        for (xn, s) in xn.chunks_exact_mut(N).zip(streams.chunks_exact(N)) {
             let k = inv_rms(s, self.m.eps);
             xn.iter_mut().zip(s).for_each(|(x, s)| *x *= s * k);
         }

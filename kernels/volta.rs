@@ -81,6 +81,13 @@ pub unsafe fn put_f32(at: usize, v: f32) {
     unsafe { asm!("st.shared.f32 [{}], {};", in(reg32) at as u32, in(reg32) v, options(nostack)) };
 }
 #[inline(always)]
+pub unsafe fn put_f32_if(yes: bool, at: usize, v: f32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {}, 0;", "@yes st.shared.f32 [{}], {};", "}}",
+            in(reg32) yes as u32, in(reg32) at as u32, in(reg32) v, options(nostack));
+    }
+}
+#[inline(always)]
 pub unsafe fn get_f32(at: usize) -> f32 {
     let v: f32;
     unsafe { asm!("ld.shared.f32 {}, [{}];", out(reg32) v, in(reg32) at as u32, options(readonly, nostack)) };
@@ -125,4 +132,151 @@ pub fn lane_sum(mut v: f32, lanes: usize) -> f32 {
         o /= 2;
     }
     v
+}
+
+// ordinary global memory, which kernels write
+#[inline(always)]
+pub unsafe fn read(p: *const f32) -> f32 {
+    let v: f32;
+    unsafe { asm!("ld.global.f32 {}, [{}];", out(reg32) v, in(reg64) p, options(readonly, nostack)) };
+    v
+}
+/// Past the L1 cache: for what other blocks wrote during this launch.
+#[inline(always)]
+pub unsafe fn read_shared_l2(p: *const f32) -> f32 {
+    let v: f32;
+    unsafe { asm!("ld.global.cg.f32 {}, [{}];", out(reg32) v, in(reg64) p, options(readonly, nostack)) };
+    v
+}
+#[inline(always)]
+pub unsafe fn read4_shared_l2(p: *const u32) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        asm!("ld.global.cg.v4.u32 {{{}, {}, {}, {}}}, [{}];",
+            out(reg32) a, out(reg32) b, out(reg32) c, out(reg32) d, in(reg64) p, options(readonly, nostack));
+    }
+    [a, b, c, d]
+}
+#[inline(always)]
+pub unsafe fn store_byte_if(yes: bool, p: *mut i8, v: i32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {}, 0;", "@yes st.global.b8 [{}], {};", "}}",
+            in(reg32) yes as u32, in(reg64) p, in(reg32) v, options(nostack));
+    }
+}
+#[inline(always)]
+pub unsafe fn put_byte(at: usize, v: i32) {
+    unsafe { asm!("st.shared.b8 [{}], {};", in(reg32) at as u32, in(reg32) v, options(nostack)) };
+}
+
+macro_rules! float_op {
+    ($($name:ident: $op:literal;)*) => {$(
+        #[inline(always)]
+        pub fn $name(x: f32) -> f32 {
+            let v: f32;
+            unsafe { asm!(concat!($op, " {}, {};"), out(reg32) v, in(reg32) x, options(pure, nomem, nostack)) };
+            v
+        }
+    )*};
+}
+float_op! {
+    abs: "abs.f32";
+    exp2: "ex2.approx.f32";
+    inverse: "rcp.approx.f32";
+    inverse_sqrt: "rsqrt.approx.f32";
+}
+#[inline(always)]
+pub fn sigmoid(x: f32) -> f32 {
+    inverse(1.0 + exp2(x * -core::f32::consts::LOG2_E))
+}
+#[inline(always)]
+fn round(x: f32) -> i32 {
+    let v: i32;
+    unsafe { asm!("cvt.rni.s32.f32 {}, {};", out(reg32) v, in(reg32) x, options(pure, nomem, nostack)) };
+    v
+}
+#[inline(always)]
+fn max(a: f32, b: f32) -> f32 {
+    let v: f32;
+    unsafe { asm!("max.f32 {}, {}, {};", out(reg32) v, in(reg32) a, in(reg32) b, options(pure, nomem, nostack)) };
+    v
+}
+/// The warp's 32 values as whole numbers up to `most`, and their scale.
+#[inline(always)]
+pub fn quantize(x: f32, most: f32) -> (i32, f32) {
+    let mut m = abs(x);
+    let mut o = 16;
+    while o > 0 {
+        m = max(m, from_lane(m, o));
+        o /= 2;
+    }
+    // the floor keeps a block of zeros at zero
+    (round(x * inverse(max(m, 1e-30)) * most), m * inverse(most))
+}
+/// `quantize` to 15 bits, in two bytes: 128 high + low.
+#[inline(always)]
+pub fn quantize_fine(x: f32) -> (i32, i32, f32) {
+    let (q, s) = quantize(x, 16192.0);
+    let high = (q + 64) >> 7;
+    (high, q - (high << 7), s)
+}
+
+/// x, but the compiler cannot tell. Two branches on the same thread number would let it give those threads a copy of
+/// everything in between, shuffles and barriers too, and the block would hang.
+#[inline(always)]
+pub fn hidden(x: usize) -> usize {
+    let v: u32;
+    unsafe { asm!("mov.u32 {}, {};", out(reg32) v, in(reg32) x as u32, options(nostack)) };
+    v as usize
+}
+
+/// Sums over `lanes` neighbouring lanes, for P values (a power of two) at once: every lane ends up with one of the sums,
+/// and gets it with its number. The lanes whose number is a multiple of lanes / P hold them all, once each.
+/// About P / log P times fewer shuffles than `lane_sum` for each.
+#[inline(always)]
+pub fn lane_sums<const P: usize>(mut v: [f32; P], lane: usize, lanes: usize) -> (usize, f32) {
+    let (mut o, mut n, mut k) = (lanes / 2, P, 0);
+    while n > 1 {
+        n /= 2;
+        let upper = lane & o != 0;
+        let mut j = 0;
+        while j < n {
+            let (keep, send) = if upper { (v[j + n], v[j]) } else { (v[j], v[j + n]) };
+            v[j] = keep + from_lane(send, o as u32);
+            j += 1;
+        }
+        k += if upper { n } else { 0 };
+        o /= 2;
+    }
+    (k, lane_sum(v[0], o * 2))
+}
+
+/// Every block of the launch waits here for the others. All of them must be on the GPU at once, and their number a
+/// power of two. counter[0] counts arrivals and is never reset; counter[1] is set when a block gives up waiting.
+#[inline(always)]
+pub unsafe fn grid_barrier(counter: *mut u32) {
+    barrier();
+    if hidden(thread()) == 0 {
+        unsafe {
+            let n = blocks() as u32;
+            let old: u32;
+            asm!("membar.gl;", "atom.global.add.u32 {}, [{}], 1;", out(reg32) old, in(reg64) counter, options(nostack));
+            let base = old & !(n - 1);
+            let mut tries = 0u32;
+            loop {
+                let now: u32;
+                asm!("ld.volatile.global.u32 {}, [{}];", out(reg32) now, in(reg64) counter, options(nostack));
+                if now.wrapping_sub(base) >= n {
+                    break;
+                }
+                tries += 1;
+                if tries == 1 << 22 {
+                    asm!("st.global.u32 [{}], {};", in(reg64) counter.add(1), in(reg32) 1, options(nostack));
+                    break;
+                }
+            }
+            asm!("membar.gl;", options(nostack));
+        }
+    }
+    barrier();
 }

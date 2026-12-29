@@ -1,2 +1,9 @@
-The Qwen4 layer math in src/reference.rs follows Strata (https://github.com/Niko1221/Strata):
-MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors
+raiko is its own code, but parts of it follow other projects.
+
+Strata (https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors:
+- src/reference.rs: the Qwen4 layer math
+- kernels/mix.rs: one launch with grid barriers, and fetching the up weights early (engine/src/split/src/hc.cuh)
+- kernels/volta.rs: `lane_sums` (engine/src/kernels/cuda/s26_tsum.cuh) and `grid_barrier` (hc.cuh)
+
+v100-ash (https://github.com/AikoKiss/v100-ash), MIT License, Copyright (c) 2026 AikoKiss:
+- kernels/volta.rs: shared memory sized at launch, from Rust

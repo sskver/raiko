@@ -37,10 +37,11 @@ driver! {
     cuMemFree_v2(u64);
     cuMemcpyHtoD_v2(u64, *const c_void, usize);
     cuMemcpyDtoH_v2(*mut c_void, u64, usize);
-    cuModuleLoadData(*mut Handle, *const c_void);
+    cuModuleLoadDataEx(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleUnload(Handle);
     cuModuleGetFunction(*mut Handle, Handle, *const c_char);
     cuFuncGetAttribute(*mut c_int, c_int, Handle);
+    cuFuncSetAttribute(Handle, c_int, c_int);
     cuLaunchKernel(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut *mut c_void, *mut *mut c_void);
     cuEventCreate(*mut Handle, c_uint);
     cuEventDestroy_v2(Handle);
@@ -133,11 +134,15 @@ impl Gpu {
         Ok(b)
     }
 
-    pub fn module(&self, ptx: &str) -> Result<Module> {
+    /// Compiles PTX. A block of 1024 threads only fits the GPU with `registers` at most 64 each.
+    pub fn module(&self, ptx: &str, registers: Option<u32>) -> Result<Module> {
         let d = &self.0.driver;
         let (text, mut raw) = (CString::new(ptx)?, null_mut());
-        // SAFETY: zero-terminated PTX
-        d.check(unsafe { (d.cuModuleLoadData)(&mut raw, text.as_ptr().cast()) }, "loading the kernels")?;
+        const MAX_REGISTERS: c_int = 0;
+        let (mut option, mut value) = (MAX_REGISTERS, registers.unwrap_or(0) as usize as *mut c_void);
+        // SAFETY: zero-terminated PTX, and one option or none
+        let r = unsafe { (d.cuModuleLoadDataEx)(&mut raw, text.as_ptr().cast(), registers.is_some() as c_uint, &mut option, &mut value) };
+        d.check(r, "loading the kernels")?;
         Ok(Module { gpu: self.clone(), raw })
     }
 
@@ -231,13 +236,29 @@ impl Kernel<'_> {
     /// # Safety
     /// `args` must be the kernel's parameters in order, 8 bytes each or less, and every pointer good for what it does.
     pub unsafe fn launch(&self, blocks: usize, block: (u32, u32), shared: usize, args: &[u64]) -> Result<()> {
-        let d = &self.module.gpu.0.driver;
         let mut p: Vec<*mut c_void> = args.iter().map(|a| (a as *const u64).cast_mut().cast()).collect();
-        let (x, y) = block;
+        // SAFETY: the caller's promise
+        unsafe { self.launch_with((blocks, 1), block, shared, &mut p) }
+    }
+
+    /// # Safety
+    /// As `launch`, with pointers to parameters of any size.
+    pub unsafe fn launch_with(&self, blocks: (usize, usize), block: (u32, u32), shared: usize, args: &mut [*mut c_void]) -> Result<()> {
+        let d = &self.module.gpu.0.driver;
+        let ((bx, by), (x, y)) = (blocks, block);
         // SAFETY: the caller's promise; the driver copies the parameters before it returns
         let r = unsafe {
-            (d.cuLaunchKernel)(self.raw, blocks as c_uint, 1, 1, x, y, 1, shared as c_uint, null_mut(), p.as_mut_ptr(), null_mut())
+            (d.cuLaunchKernel)(
+                self.raw, bx as c_uint, by as c_uint, 1, x, y, 1, shared as c_uint, null_mut(), args.as_mut_ptr(), null_mut(),
+            )
         };
         d.check(r, "launching a kernel")
+    }
+
+    /// Gives the launch as much of the L1 cache as shared memory as it can use.
+    pub fn prefer_shared(&self) -> Result<()> {
+        let d = &self.module.gpu.0.driver;
+        // SAFETY: attribute 9 is the shared memory carveout, in percent
+        d.check(unsafe { (d.cuFuncSetAttribute)(self.raw, 9, 100) }, "kernel attribute")
     }
 }

@@ -1,4 +1,6 @@
-//! Times the dense kernels on real matrices of the model, and checks every result.
+//! Times the kernels on real matrices of the model, and checks every result.
+
+mod mix;
 
 use anyhow::{Result, ensure};
 use half::f16;
@@ -94,13 +96,19 @@ impl Bench<'_> {
     }
 }
 
-pub fn run(m: &Model, index: i32, other: Option<&str>) -> Result<()> {
+pub fn run(m: &Model, index: i32, only: Option<&str>, other: Option<&str>) -> Result<()> {
     let gpu = Gpu::open(index)?;
-    println!("{}: time of one launch for 1 to {MAXT} inputs, and weight bytes read a second", gpu.name()?);
-    let ours = gpu.module(PTX)?;
-    let other = other.map(|p| gpu.module(&std::fs::read_to_string(p)?)).transpose()?;
-    for name in ["blk.0.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_ffn_down_inject.weight", "blk.0.hc_ffn_up.weight"] {
-        dense(&gpu, m, m.gguf.tensor(name)?, &ours, other.as_ref())?;
+    println!("{}", gpu.name()?);
+    let ours = gpu.module(PTX, None)?;
+    let other = other.map(|p| gpu.module(&std::fs::read_to_string(p)?, None)).transpose()?;
+    if only.is_none_or(|o| o == "dense") {
+        println!("dense: one launch for 1 to {MAXT} inputs, and weight bytes read a second");
+        for name in ["blk.0.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.0.hc_ffn_down_inject.weight", "blk.0.hc_ffn_up.weight"] {
+            dense(&gpu, m, m.gguf.tensor(name)?, &ours, other.as_ref())?;
+        }
+    }
+    if only.is_none_or(|o| o == "mix") {
+        mix::run(&gpu, m, &gpu.module(PTX, Some(64))?, other.as_ref())?;
     }
     Ok(())
 }
