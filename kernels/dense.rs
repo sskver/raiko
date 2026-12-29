@@ -1,0 +1,120 @@
+//! y[t] = W x[t] for an int8 matrix and T int8 inputs.
+//!
+//! W is Q8_0 in two planes, the values [rows][width] and an f16 scale per 32 of them [rows][width / 32], so every load
+//! is 16 aligned bytes: a warp reads four whole cache lines at once. The inputs are quantized the same way with f32
+//! scales, and sit in shared memory. A row belongs to one warp, and a block goes on through the rows until none are
+//! left. Every weight of R rows is asked for before the first one is used.
+
+use crate::volta::*;
+
+/// Bytes one warp loads at once.
+const CHUNK: usize = 512;
+
+/// CHUNKS: the width in chunks. Width 256 is `half`: a warp takes two rows, 16 lanes each.
+#[inline(always)]
+unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize>(
+    half: bool,
+    q: *const u32,
+    d: *const u16,
+    xq: *const u32,
+    xd: *const f32,
+    y: *mut f32,
+    rows: u32,
+) {
+    unsafe {
+        let (rows, width) = (rows as usize, if half { CHUNK / 2 } else { CHUNKS * CHUNK });
+        let (t, x) = (thread(), shared());
+        let scales = x + T * width;
+        let mut e = t;
+        while e < T * width / 16 {
+            put4(x + e * 16, load4(xq.add(e * 4)));
+            e += threads();
+        }
+        let mut e = t;
+        while e < T * width / 32 {
+            put_f32(scales + e * 4, load_f32(xd.add(e)));
+            e += threads();
+        }
+        barrier();
+
+        let (warp, lane) = (t / 32, t % 32);
+        let per = if half { 2 } else { 1 };
+        let lanes = 32 / per;
+        // where this lane reads in a chunk: in `half` the chunk is two rows, and both read the same input
+        let xl = lane % lanes;
+        let mut row = (block() * (threads() / 32) + warp) * R * per;
+        while row < rows {
+            let mut w = [[[0u32; 4]; CHUNKS]; R];
+            let mut s = [[0f32; CHUNKS]; R];
+            let mut r = 0;
+            while r < R {
+                let mut c = 0;
+                while c < CHUNKS {
+                    let at = (row + r * per) * width + c * CHUNK + lane * 16;
+                    w[r][c] = load4(q.byte_add(at));
+                    s[r][c] = load_half(d.add(at / 32));
+                    c += 1;
+                }
+                r += 1;
+            }
+            let mut acc = [[0f32; T]; R];
+            let mut c = 0;
+            while c < CHUNKS {
+                let mut k = 0;
+                while k < T {
+                    let at = k * width + c * CHUNK + xl * 16;
+                    let (v, vs) = (get4(x + at), get_f32(scales + at / 32 * 4));
+                    let mut r = 0;
+                    while r < R {
+                        let w = w[r][c];
+                        let sum = dot4(w[0], v[0], dot4(w[1], v[1], dot4(w[2], v[2], dot4(w[3], v[3], 0))));
+                        acc[r][k] = fma(s[r][c] * vs, sum as f32, acc[r][k]);
+                        r += 1;
+                    }
+                    k += 1;
+                }
+                c += 1;
+            }
+            let mut r = 0;
+            while r < R {
+                let mut k = 0;
+                while k < T {
+                    let v = lane_sum(acc[r][k], lanes);
+                    store_if(xl == 0, y.add(k * rows + row + r * per + lane / lanes), v);
+                    k += 1;
+                }
+                r += 1;
+            }
+            row += blocks() * (threads() / 32) * R * per;
+        }
+    }
+}
+
+macro_rules! dense {
+    ($($name:ident: $chunks:literal, $r:literal, $t:literal, $half:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32) {
+            unsafe { dense::<$chunks, $r, $t>($half, q, d, xq, xd, y, rows) }
+        }
+    )*};
+}
+
+// dense_WIDTH_INPUTS; rows must be a multiple of R (of 2R at width 256)
+dense! {
+    dense_256_1: 1, 4, 1, true;
+    dense_256_2: 1, 4, 2, true;
+    dense_256_3: 1, 4, 3, true;
+    dense_256_4: 1, 4, 4, true;
+    dense_2048_1: 4, 2, 1, false;
+    dense_2048_2: 4, 2, 2, false;
+    dense_2048_3: 4, 2, 3, false;
+    dense_2048_4: 4, 2, 4, false;
+    dense_4096_1: 8, 1, 1, false;
+    dense_4096_2: 8, 1, 2, false;
+    dense_4096_3: 8, 1, 3, false;
+    dense_4096_4: 8, 1, 4, false;
+    dense_8192_1: 16, 1, 1, false;
+    dense_8192_2: 16, 1, 2, false;
+    dense_8192_3: 16, 1, 3, false;
+    dense_8192_4: 16, 1, 4, false;
+}

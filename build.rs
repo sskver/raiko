@@ -1,0 +1,20 @@
+//! Compiles kernels/ to PTX. rustc writes it directly (--emit=asm), so no PTX linker and no CUDA toolkit is needed:
+//! the driver turns PTX into machine code when raiko starts.
+
+use std::env;
+use std::process::Command;
+
+fn main() {
+    println!("cargo::rerun-if-changed=kernels");
+    let out = format!("{}/kernels.ptx", env::var("OUT_DIR").unwrap());
+    let status = Command::new(env::var("RUSTC").unwrap())
+        .args(["--edition=2024", "--crate-name=kernels", "--crate-type=rlib", "--target=nvptx64-nvidia-cuda"])
+        .args(["-Ctarget-cpu=sm_70", "-Copt-level=3", "-Ccodegen-units=1", "-Cpanic=abort"])
+        // arrays only become registers once every loop over them is unrolled
+        .args(["-Cllvm-args=-unroll-threshold=100000"])
+        .arg(format!("--emit=asm={out}"))
+        .arg("kernels/lib.rs")
+        .status()
+        .expect("running rustc");
+    assert!(status.success(), "the kernels do not compile");
+}

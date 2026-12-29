@@ -1,0 +1,243 @@
+//! The part of the CUDA driver raiko needs, loaded at run time.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ptr::{null, null_mut};
+use std::rc::Rc;
+
+use anyhow::{Context, Result, bail, ensure};
+use libloading::Library;
+
+type Handle = *mut c_void;
+
+macro_rules! driver {
+    ($($name:ident($($ty:ty),*);)*) => {
+        #[allow(non_snake_case)]
+        struct Driver { $($name: unsafe extern "C" fn($($ty),*) -> c_int,)* _lib: Library }
+        impl Driver {
+            fn load() -> Result<Self> {
+                // SAFETY: the signatures are cuda.h's
+                unsafe {
+                    let lib = Library::new("libcuda.so.1").context("no CUDA driver")?;
+                    Ok(Self { $($name: *lib.get(concat!(stringify!($name), "\0").as_bytes())?,)* _lib: lib })
+                }
+            }
+        }
+    };
+}
+
+driver! {
+    cuInit(c_uint);
+    cuDeviceGet(*mut c_int, c_int);
+    cuDeviceGetName(*mut c_char, c_int, c_int);
+    cuDevicePrimaryCtxRetain(*mut Handle, c_int);
+    cuDevicePrimaryCtxRelease_v2(c_int);
+    cuCtxSetCurrent(Handle);
+    cuCtxSynchronize();
+    cuMemAlloc_v2(*mut u64, usize);
+    cuMemFree_v2(u64);
+    cuMemcpyHtoD_v2(u64, *const c_void, usize);
+    cuMemcpyDtoH_v2(*mut c_void, u64, usize);
+    cuModuleLoadData(*mut Handle, *const c_void);
+    cuModuleUnload(Handle);
+    cuModuleGetFunction(*mut Handle, Handle, *const c_char);
+    cuFuncGetAttribute(*mut c_int, c_int, Handle);
+    cuLaunchKernel(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut *mut c_void, *mut *mut c_void);
+    cuEventCreate(*mut Handle, c_uint);
+    cuEventDestroy_v2(Handle);
+    cuEventRecord(Handle, Handle);
+    cuEventSynchronize(Handle);
+    cuEventElapsedTime(*mut f32, Handle, Handle);
+    cuGetErrorName(c_int, *mut *const c_char);
+}
+
+impl Driver {
+    fn check(&self, code: c_int, what: &str) -> Result<()> {
+        if code == 0 {
+            return Ok(());
+        }
+        let mut name = null();
+        // SAFETY: the driver returns a static string
+        unsafe {
+            (self.cuGetErrorName)(code, &mut name);
+            bail!("{what}: {}", if name.is_null() { "unknown error".into() } else { CStr::from_ptr(name).to_string_lossy() })
+        }
+    }
+}
+
+struct Context_ {
+    driver: Driver,
+    device: c_int,
+}
+impl Drop for Context_ {
+    fn drop(&mut self) {
+        // SAFETY: retained in Gpu::open
+        unsafe { (self.driver.cuDevicePrimaryCtxRelease_v2)(self.device) };
+    }
+}
+
+#[derive(Clone)]
+pub struct Gpu(Rc<Context_>);
+
+/// Device memory, freed when dropped.
+pub struct Buffer {
+    gpu: Gpu,
+    pub ptr: u64,
+    pub bytes: usize,
+}
+
+pub struct Module {
+    gpu: Gpu,
+    raw: Handle,
+}
+
+pub struct Kernel<'a> {
+    module: &'a Module,
+    raw: Handle,
+}
+
+struct Event<'a>(&'a Gpu, Handle);
+
+impl Gpu {
+    pub fn open(index: i32) -> Result<Self> {
+        let d = Driver::load()?;
+        let (mut device, mut ctx) = (0, null_mut());
+        // SAFETY: plain driver calls on locals
+        unsafe {
+            d.check((d.cuInit)(0), "cuInit")?;
+            d.check((d.cuDeviceGet)(&mut device, index), "no such GPU")?;
+            d.check((d.cuDevicePrimaryCtxRetain)(&mut ctx, device), "opening the GPU")?;
+            d.check((d.cuCtxSetCurrent)(ctx), "opening the GPU")?;
+        }
+        Ok(Self(Rc::new(Context_ { driver: d, device })))
+    }
+
+    pub fn name(&self) -> Result<String> {
+        let mut s = [0u8; 100];
+        let d = &self.0.driver;
+        // SAFETY: the driver writes at most the length it is given, with a zero at the end
+        d.check(unsafe { (d.cuDeviceGetName)(s.as_mut_ptr().cast(), s.len() as c_int, self.0.device) }, "GPU name")?;
+        Ok(CStr::from_bytes_until_nul(&s)?.to_string_lossy().into_owned())
+    }
+
+    pub fn alloc(&self, bytes: usize) -> Result<Buffer> {
+        let d = &self.0.driver;
+        let mut ptr = 0;
+        // SAFETY: a plain allocation
+        d.check(unsafe { (d.cuMemAlloc_v2)(&mut ptr, bytes) }, "allocating GPU memory")?;
+        Ok(Buffer { gpu: self.clone(), ptr, bytes })
+    }
+
+    pub fn upload<T: Copy>(&self, v: &[T]) -> Result<Buffer> {
+        let b = self.alloc(size_of_val(v))?;
+        b.write(0, v)?;
+        Ok(b)
+    }
+
+    pub fn module(&self, ptx: &str) -> Result<Module> {
+        let d = &self.0.driver;
+        let (text, mut raw) = (CString::new(ptx)?, null_mut());
+        // SAFETY: zero-terminated PTX
+        d.check(unsafe { (d.cuModuleLoadData)(&mut raw, text.as_ptr().cast()) }, "loading the kernels")?;
+        Ok(Module { gpu: self.clone(), raw })
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        let d = &self.0.driver;
+        // SAFETY: no arguments
+        d.check(unsafe { (d.cuCtxSynchronize)() }, "running the kernels")
+    }
+
+    /// Milliseconds the GPU takes from the first to the last thing `f` launches.
+    pub fn time(&self, f: impl FnOnce() -> Result<()>) -> Result<f32> {
+        let d = &self.0.driver;
+        let event = || {
+            let mut e = null_mut();
+            // SAFETY: destroyed by Event's drop
+            d.check(unsafe { (d.cuEventCreate)(&mut e, 0) }, "event").map(|_| Event(self, e))
+        };
+        let (a, b) = (event()?, event()?);
+        let mut ms = 0.0;
+        // SAFETY: both events live to the end of this function
+        unsafe {
+            d.check((d.cuEventRecord)(a.1, null_mut()), "event")?;
+            f()?;
+            d.check((d.cuEventRecord)(b.1, null_mut()), "event")?;
+            d.check((d.cuEventSynchronize)(b.1), "running the kernels")?;
+            d.check((d.cuEventElapsedTime)(&mut ms, a.1, b.1), "event")?;
+        }
+        Ok(ms)
+    }
+}
+
+impl Drop for Event<'_> {
+    fn drop(&mut self) {
+        // SAFETY: made in Gpu::time
+        unsafe { (self.0.0.driver.cuEventDestroy_v2)(self.1) };
+    }
+}
+
+impl Buffer {
+    pub fn write<T: Copy>(&self, at: usize, v: &[T]) -> Result<()> {
+        let n = size_of_val(v);
+        ensure!(at + n <= self.bytes, "writing past the end of a GPU buffer");
+        let d = &self.gpu.0.driver;
+        // SAFETY: in bounds, and the copy is done when the call returns
+        d.check(unsafe { (d.cuMemcpyHtoD_v2)(self.ptr + at as u64, v.as_ptr().cast(), n) }, "copying to the GPU")
+    }
+    pub fn read_f32(&self, n: usize) -> Result<Vec<f32>> {
+        ensure!(n * 4 <= self.bytes, "reading past the end of a GPU buffer");
+        let mut v = vec![0f32; n];
+        let d = &self.gpu.0.driver;
+        // SAFETY: in bounds on both sides
+        d.check(unsafe { (d.cuMemcpyDtoH_v2)(v.as_mut_ptr().cast(), self.ptr, n * 4) }, "copying from the GPU")?;
+        Ok(v)
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: allocated in Gpu::alloc
+        unsafe { (self.gpu.0.driver.cuMemFree_v2)(self.ptr) };
+    }
+}
+
+impl Module {
+    pub fn kernel(&self, name: &str) -> Result<Kernel<'_>> {
+        let d = &self.gpu.0.driver;
+        let (c, mut raw) = (CString::new(name)?, null_mut());
+        // SAFETY: the kernel cannot outlive the module
+        d.check(unsafe { (d.cuModuleGetFunction)(&mut raw, self.raw, c.as_ptr()) }, name)?;
+        Ok(Kernel { module: self, raw })
+    }
+}
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: loaded in Gpu::module
+        unsafe { (self.gpu.0.driver.cuModuleUnload)(self.raw) };
+    }
+}
+
+impl Kernel<'_> {
+    /// (registers, stack bytes) a thread uses.
+    pub fn cost(&self) -> Result<(i32, i32)> {
+        let d = &self.module.gpu.0.driver;
+        let get = |id| {
+            let mut v = 0;
+            // SAFETY: NUM_REGS is 4, LOCAL_SIZE_BYTES 3
+            d.check(unsafe { (d.cuFuncGetAttribute)(&mut v, id, self.raw) }, "kernel attribute").map(|_| v)
+        };
+        Ok((get(4)?, get(3)?))
+    }
+
+    /// # Safety
+    /// `args` must be the kernel's parameters in order, 8 bytes each or less, and every pointer good for what it does.
+    pub unsafe fn launch(&self, blocks: usize, block: (u32, u32), shared: usize, args: &[u64]) -> Result<()> {
+        let d = &self.module.gpu.0.driver;
+        let mut p: Vec<*mut c_void> = args.iter().map(|a| (a as *const u64).cast_mut().cast()).collect();
+        let (x, y) = block;
+        // SAFETY: the caller's promise; the driver copies the parameters before it returns
+        let r = unsafe {
+            (d.cuLaunchKernel)(self.raw, blocks as c_uint, 1, 1, x, y, 1, shared as c_uint, null_mut(), p.as_mut_ptr(), null_mut())
+        };
+        d.check(r, "launching a kernel")
+    }
+}

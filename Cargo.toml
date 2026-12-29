@@ -8,6 +8,7 @@ description = "Qwen4-35B-A3B inference engine for one Tesla V100"
 [dependencies]
 anyhow = "1"
 half = "2"
+libloading = "0.8"
 memmap2 = "0.9"
 rayon = "1"
 

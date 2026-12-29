@@ -1,4 +1,6 @@
+mod bench;
 mod gguf;
+mod gpu;
 mod model;
 mod quant;
 mod reference;
@@ -15,7 +17,8 @@ use reference::Reference;
 
 const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
-raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values";
+raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
+raiko bench MODEL [-g GPU] [-p PTX]    times the dense kernels; -p adds others to compare with";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,6 +35,17 @@ fn main() -> Result<()> {
             }
             let ids = ids.split(',').map(|t| t.trim().parse().with_context(|| format!("token id {t:?}"))).collect::<Result<Vec<_>>>()?;
             run_reference(&Model::open(path)?, &ids, n, dump)
+        }
+        ["bench", path, ref rest @ ..] => {
+            let (mut gpu, mut other) = (0, None);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-p", v] => other = Some(*v),
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            bench::run(&Model::open(path)?, gpu, other)
         }
         _ => bail!("{USAGE}"),
     }
