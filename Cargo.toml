@@ -1,0 +1,18 @@
+[package]
+name = "raiko"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Qwen4-35B-A3B inference engine for one Tesla V100"
+
+[dependencies]
+anyhow = "1"
+half = "2"
+memmap2 = "0.9"
+rayon = "1"
+
+[profile.release]
+debug = "line-tables-only"
+
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"

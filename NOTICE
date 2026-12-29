@@ -1,0 +1,2 @@
+The Qwen4 layer math in src/reference.rs follows Strata (https://github.com/Niko1221/Strata):
+MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors
