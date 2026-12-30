@@ -9,7 +9,9 @@ mod draft;
 mod experts;
 mod mix;
 mod ngram;
+mod read;
 mod recurrent;
+mod tile;
 mod top;
 mod volta;
 

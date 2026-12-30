@@ -2,6 +2,7 @@
 
 mod experts;
 mod mix;
+mod tile;
 
 use anyhow::{Result, ensure};
 use half::f16;
@@ -111,6 +112,9 @@ pub fn run(m: &Model, index: i32, only: Option<&str>, other: Option<&str>) -> Re
     }
     if only.is_none_or(|o| o == "mix") {
         mix::run(&gpu, m, &gpu.module(PTX, Some(64))?, other.as_ref())?;
+    }
+    if only.is_none_or(|o| o == "tile") {
+        tile::run(&gpu, m, PTX)?;
     }
     if only.is_none_or(|o| o == "experts") {
         experts::run(&gpu, &experts::prepare(&gpu, m)?, &gpu.module(PTX, Some(128))?)?;

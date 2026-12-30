@@ -13,7 +13,7 @@ const INPUT: usize = Q * 2 * S + 2 * KV * S; // a query and a gate for each head
 const IQ: usize = 4;
 const IS: usize = 128;
 const POOL: usize = 4;
-const RING: usize = 16; // rows of raw index keys kept, a position's at position % RING
+const RING: usize = 2048; // rows of raw index keys kept, a position's at position % RING
 
 /// Shares of the tokens for each query and key/value head.
 const SHARES: usize = 32;
@@ -191,7 +191,7 @@ unsafe fn attend(
 
 /// A block of 256 threads for each token and head.
 #[inline(always)]
-unsafe fn gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {
+unsafe fn gather<const HALF: bool>(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {
     unsafe {
         let (t, b, sm) = (thread(), block(), shared());
         let (token, head) = (b / Q, b % Q);
@@ -214,7 +214,12 @@ unsafe fn gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut 
             i += 1;
         }
         let gate = load_f32(input.add(token * INPUT + (head * 2 + 1) * S + t));
-        let (q, s) = quantize(sum * inverse(total) * sigmoid(gate), 127.0);
+        let v = sum * inverse(total) * sigmoid(gate);
+        if HALF {
+            store_half_if(true, (y as *mut u16).add(b * S + t), v);
+            return;
+        }
+        let (q, s) = quantize(v, 127.0);
         store_byte_if(true, y.add(b * S + t), q);
         store_if(t % 32 == 0, y_scale.add((b * S + t) / 32), s);
     }
@@ -235,5 +240,10 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {
-    unsafe { gather(part, sums, input, y, y_scale) }
+    unsafe { gather::<false>(part, sums, input, y, y_scale) }
+}
+/// The same with y as f16.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn attention_gather_read(part: *const f32, sums: *const f32, input: *const f32, y: *mut u16) {
+    unsafe { gather::<true>(part, sums, input, y as *mut i8, core::ptr::null_mut()) }
 }

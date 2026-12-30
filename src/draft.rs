@@ -7,6 +7,7 @@ use crate::engine::{Engine, MAXT, PTX};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::{Model, N};
 use crate::pack::quantize_q8;
+use crate::read::MAXREAD;
 use crate::sample::{Draft, Sampler};
 
 const HIDDEN: usize = 3 * N;
@@ -181,11 +182,23 @@ impl<'a> Drafter<'a> {
 
     /// Takes the first `n` tokens of the engine's last pass.
     pub fn context(&mut self, e: &Engine, n: usize) -> Result<()> {
+        self.learn(e.taps_buffer().ptr, n, MAXT)
+    }
+    /// The same for the engine's last long pass, of which it can only use the end.
+    pub fn context_long(&mut self, e: &Engine, n: usize) -> Result<()> {
+        let first = n.saturating_sub(RING);
+        self.len += first;
+        for i in (first..n).step_by(MAXT) {
+            self.learn(e.long.1.taps.ptr + (i * N * 4) as u64, MAXT.min(n - i), MAXREAD)?;
+        }
+        Ok(())
+    }
+    fn learn(&mut self, taps: u64, n: usize, stride: usize) -> Result<()> {
         let w = &self.w;
         w.rope.write(0, &rope(self.len, n))?;
         // SAFETY: draft.rs's parameters
         unsafe {
-            self.k.fuse.launch(N / 8, (256, 1), 0, &[self.fuse.ptr, e.taps_buffer().ptr, w.y.ptr, n as u64])?;
+            self.k.fuse.launch(N / 8, (256, 1), 0, &[self.fuse.ptr, taps, w.y.ptr, n as u64, stride as u64])?;
             self.k.norm.launch(n, (256, 1), 32, &[&w.y, &self.fuse_norm, &w.x, &w.xq, &w.xs].map(|b| b.ptr))?;
             let rows = LAYERS * KV_ROWS;
             self.dense(&self.kv, n, &w.rows, rows)?;

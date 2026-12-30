@@ -6,6 +6,7 @@ use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
 use crate::dflash::TAPS;
 use crate::model::*;
+use crate::read;
 use crate::pack::{Planes, planes, split_q8, to_bf16};
 
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
@@ -16,22 +17,24 @@ pub const MAXT: usize = 8;
 pub const CONTEXT: usize = KEEP * POOL;
 
 /// Rows of a matrix made of several, all with the same input.
-const RECURRENT_ROWS: usize = NCH + NVH * HS;
-const ATTENTION_ROWS: usize = NQH * 2 * HD + 2 * NKV * HD;
-const INDEX_ROWS: usize = (IXH + 1) * IXD;
-const NGRAM_ROWS: usize = D + N;
+pub const RECURRENT_ROWS: usize = NCH + NVH * HS;
+pub const ATTENTION_ROWS: usize = NQH * 2 * HD + 2 * NKV * HD;
+pub const INDEX_ROWS: usize = (IXH + 1) * IXD;
+pub const NGRAM_ROWS: usize = D + N;
 /// Shares attention splits its tokens into (kernels/attention.rs).
-const SHARES: usize = 32;
+pub const SHARES: usize = 32;
 
 /// What a token does to a recurrent head's state (kernels/recurrent.rs).
 const LOG: usize = 2 * HS + 4;
+/// Shared memory of a block of `attend`: queries, keys, weights and their scales.
+pub const ATTEND_SHARED: usize = 8 * HD * 4 + 32 * (HD * 4 + 16) + 8 * 33 * 4;
 /// Lanes that share a row of logits (kernels/top.rs).
 const LANES: usize = 4096;
 
 /// The hyper-connection read's weights: norm, down with its inject rows, up.
-struct Mix([Buffer; 5]);
+pub struct Mix(pub [Buffer; 5]);
 
-enum Mixer {
+pub enum Mixer {
     Recurrent {
         input: [Buffer; 2],
         output: [Buffer; 2],
@@ -54,26 +57,26 @@ enum Mixer {
     },
 }
 
-struct Layer {
-    mix: [Mix; 2],
-    mixer: Mixer,
-    router: Buffer,
-    shared_gate_up: [Buffer; 2],
-    shared_down: [Buffer; 2],
-    gate_up: ([Buffer; 4], usize),
-    down: ([Buffer; 4], usize),
+pub struct Layer {
+    pub mix: [Mix; 2],
+    pub mixer: Mixer,
+    pub router: Buffer,
+    pub shared_gate_up: [Buffer; 2],
+    pub shared_down: [Buffer; 2],
+    pub gate_up: ([Buffer; 4], usize),
+    pub down: ([Buffer; 4], usize),
 }
 
-struct Ngram {
-    input: Buffer,
+pub struct Ngram {
+    pub input: Buffer,
     /// key, query, convolution
-    norms: [Buffer; 3],
-    conv: Buffer,
-    history: Buffer,
+    pub norms: [Buffer; 3],
+    pub conv: Buffer,
+    pub history: Buffer,
 }
 
 /// Kernels made for a number of tokens.
-struct Sized {
+pub struct Sized {
     dense_2048: Kernel,
     dense_4096: Kernel,
     exact: Kernel,
@@ -84,18 +87,18 @@ struct Sized {
     down: [Kernel; 2],
 }
 
-struct Kernels {
+pub struct Kernels {
     sized: Vec<Sized>,
-    prepare: Kernel,
-    attend: Kernel,
+    pub prepare: Kernel,
+    pub attend: Kernel,
     gather: Kernel,
-    ngram_gate: Kernel,
-    ngram_conv: Kernel,
+    pub ngram_gate: Kernel,
+    pub ngram_conv: Kernel,
     top: Kernel,
 }
 
 /// What passes from kernel to kernel.
-struct Work {
+pub struct Work {
     streams: Buffer,
     last: Buffer,
     inject: Buffer,
@@ -122,7 +125,7 @@ struct Work {
     hs: Buffer,
     plan: Buffer,
     words: Buffer,
-    out: Buffer,
+    pub out: Buffer,
     top: Buffer,
     /// inputs of the layers the drafter looks at: [TAPS][MAXT][N]
     taps: Buffer,
@@ -132,20 +135,23 @@ struct Work {
 pub type Tap<'a> = &'a mut dyn FnMut(&str, usize, Vec<f32>) -> Result<()>;
 
 pub struct Engine<'a> {
-    gpu: Gpu,
-    m: &'a Model,
-    k: Kernels,
-    w: Work,
-    layers: Vec<Layer>,
-    ngram: Ngram,
-    head: (Mix, [Buffer; 2]),
-    rope: Buffer,
-    tokens: Vec<usize>,
+    pub gpu: Gpu,
+    pub m: &'a Model,
+    pub k: Kernels,
+    pub w: Work,
+    pub layers: Vec<Layer>,
+    pub ngram: Ngram,
+    pub head: (Mix, [Buffer; 2]),
+    pub rope: Buffer,
+    pub tokens: Vec<usize>,
     /// tokens of the last pass that stay
-    kept: usize,
+    pub kept: usize,
+    /// of those, the ones whose updates recurrent states still wait for
+    pub logged: usize,
+    pub long: (read::Kernels, read::Work),
 }
 
-fn kernels(gpu: &Gpu) -> Result<Kernels> {
+fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
     // blocks of 1024 threads need the smaller of the two
     let (small, large): (Module, Module) = (gpu.module(PTX, Some(64))?, gpu.module(PTX, Some(128))?);
     let sized = |t: usize| -> Result<Sized> {
@@ -163,7 +169,8 @@ fn kernels(gpu: &Gpu) -> Result<Kernels> {
         s.mix.prefer_shared()?;
         Ok(s)
     };
-    Ok(Kernels {
+    let long = read::Kernels::new(gpu, &small, &large)?;
+    let short = Kernels {
         sized: (1..=MAXT).map(sized).collect::<Result<_>>()?,
         prepare: large.kernel("attention_prepare")?,
         attend: large.kernel("attention_attend")?,
@@ -171,7 +178,8 @@ fn kernels(gpu: &Gpu) -> Result<Kernels> {
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
         top: large.kernel("top")?,
-    })
+    };
+    Ok((short, long))
 }
 
 struct Loader<'a> {
@@ -227,8 +235,8 @@ impl Loader<'_> {
         Ok(([up(&p.low)?, up(&p.high)?, up(&p.scale)?, up(&p.top)?], p.bits))
     }
     fn mix(&self, norm: &Tensor, down: &Tensor, up: &Tensor) -> Result<Mix> {
-        // the head's has no inject rows
-        let [dq, ds] = self.q8(&[down], LR + HC - down.rows())?;
+        // the head's has no inject rows; read.rs wants whole tiles
+        let [dq, ds] = self.q8(&[down], read::LOW_ROWS - down.rows())?;
         let [uq, us] = self.q8(&[up], 0)?;
         Ok(Mix([self.upload(norm)?, dq, ds, uq, us]))
     }
@@ -252,11 +260,11 @@ impl Loader<'_> {
                 ],
                 k: self.gpu.zeros(CONTEXT * NKV * HD * 2)?,
                 v: self.gpu.zeros(CONTEXT * NKV * HD * 2)?,
-                raw: self.gpu.zeros(16 * IXD * 4)?,
+                raw: self.gpu.zeros(CONTEXT * IXD * 4)?,
                 pooled: self.gpu.zeros(CONTEXT / POOL * IXD * 2)?,
             }
         } else {
-            let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], 0)?;
+            let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], read::GATE_ROWS - 2 * NVH)?;
             Mixer::Recurrent {
                 input: self.q8(&[t("attn_qkv_gate.weight")?], 0)?,
                 output: self.q8(&[t("ssm_out.weight")?], 0)?,
@@ -299,7 +307,8 @@ impl Loader<'_> {
 
 impl<'a> Engine<'a> {
     pub fn new(gpu: Gpu, m: &'a Model) -> Result<Self> {
-        let k = kernels(&gpu)?;
+        let (k, long) = kernels(&gpu)?;
+        let long = (long, read::Work::new(&gpu)?);
         let load = Loader { gpu: &gpu, m };
         let t = |name: &str| m.gguf.tensor(name);
         let ple = |name: &str| m.layer(PLE_LAYER, &format!("ple_{name}.weight"));
@@ -313,7 +322,7 @@ impl<'a> Engine<'a> {
             input: load.bf16(&[ple("key")?, ple("value")?])?,
             norms: [load.upload(ple("norm_key")?)?, load.upload(ple("norm_query")?)?, load.upload(ple("norm_conv")?)?],
             conv: load.floats(ple("conv1d")?)?,
-            history: gpu.zeros(32 * D * 4)?,
+            history: gpu.zeros(CONTEXT * D * 4)?,
         };
         let head = (
             load.mix(t("output_hc_norm.weight")?, t("output_hc_down.weight")?, t("output_hc_up.weight")?)?,
@@ -359,7 +368,7 @@ impl<'a> Engine<'a> {
             top: floats(5 * LANES)?,
             taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0 })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0, logged: 0, long })
     }
 
     /// Forgets all tokens.
@@ -374,11 +383,14 @@ impl<'a> Engine<'a> {
         self.ngram.history.clear()?;
         self.tokens.clear();
         self.kept = 0;
+        self.logged = 0;
         Ok(())
     }
 
     /// Of the last pass, only the first `n` tokens stay.
     pub fn keep(&mut self, n: usize) {
+        assert!(n <= self.logged, "only the last short pass can be taken back");
+        self.logged = n;
         self.tokens.truncate(self.tokens.len() - self.kept + n);
         self.kept = n;
     }
@@ -410,7 +422,7 @@ impl<'a> Engine<'a> {
                 input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
                 let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys, log].map(|b| b.ptr).to_vec();
-                args.extend([self.kept as u64, pos]);
+                args.extend([self.logged as u64, pos]);
                 let passes = (t * 3 * HS).div_ceil(1024);
                 // SAFETY: recurrent.rs's parameters
                 unsafe { k.recurrent.launch(NVH, (1024, 1), passes * 4224 + t * (32 + HS * 4 + 128), &args)? };
@@ -427,7 +439,7 @@ impl<'a> Engine<'a> {
                     args.push(pos);
                     self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
                     let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, pos];
-                    self.k.attend.launch(t * NKV * SHARES, (256, 1), 8 * HD * 4 + 32 * (HD * 4 + 16) + 8 * 33 * 4, &args)?;
+                    self.k.attend.launch(t * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
                     self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;
                 }
@@ -551,6 +563,7 @@ impl<'a> Engine<'a> {
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
         self.tokens = all;
         self.kept = t;
+        self.logged = t;
         Ok(())
     }
 

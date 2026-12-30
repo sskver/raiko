@@ -6,7 +6,7 @@ use crate::volta::*;
 const N: usize = 2048;
 const HC: usize = 4;
 const D: usize = N * HC;
-const RING: usize = 32; // rows of history, a position's at position % RING
+const RING: usize = 2048; // rows of history, a position's at position % RING
 const THREADS: usize = 1024;
 
 /// A block of 1024 threads for each token and stream. Also does the write the last layer left to do.

@@ -8,6 +8,7 @@ mod gpu;
 mod model;
 mod pack;
 mod quant;
+mod read;
 mod reference;
 mod sample;
 
@@ -30,11 +31,13 @@ const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
 raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P] [--top-k K] [--seed S]
-               [--drafts drawn|likeliest] [--endless yes]
+               [--drafts drawn|likeliest] [--endless yes] [--slow yes]
                                       text on the GPU, for one or more prompts (IDS:IDS); DRAFTER: a DFlash 2
                                       model.safetensors; SURE: how likely a draft must be right to be tried
 raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
+raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
+raiko judge MODEL IDS [-g GPU]        compares both with the CPU
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
@@ -54,10 +57,11 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
+            let mut slow = false;
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
@@ -68,6 +72,7 @@ fn main() -> Result<()> {
                     ["--top-k", v] => sampler.top_k = v.parse().context("--top-k")?,
                     ["--seed", v] => sampler.seed = v.parse().context("--seed")?,
                     ["--drafts", v @ ("drawn" | "likeliest")] => likeliest = *v == "likeliest",
+                    ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = v.parse().context("-s")?,
                     ["-t", v] => sizes = numbers(v)?,
@@ -83,11 +88,17 @@ fn main() -> Result<()> {
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
+            if cmd == "read" {
+                return prompts.iter().try_for_each(|p| check::read(&mut e, p));
+            }
+            if cmd == "judge" {
+                return check::judge(&mut e, &m, ids);
+            }
             if cmd == "undo" {
                 return check::undo(&mut e, ids);
             }
             if cmd == "run" {
-                let mut o = Options { n, sampler, sure, likeliest, endless };
+                let mut o = Options { n, sampler, sure, likeliest, endless, slow };
                 let (mut tokens, mut time) = (0, 0.0);
                 for prompt in &prompts {
                     let (n, t) = generate(&mut e, &m, prompt, &mut o, &mut drafter)?;
@@ -131,6 +142,8 @@ struct Options {
     likeliest: bool,
     /// go on after the end of the text
     endless: bool,
+    /// read the prompt in short passes, as text is written
+    slow: bool,
 }
 
 fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafter: &mut Option<Drafter>) -> Result<(usize, f64)> {
@@ -141,10 +154,22 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
     if let Some(d) = drafter {
         d.reset();
     }
-    for t in prompt.chunks(engine::MAXT) {
-        e.forward(t, 1, None, None)?;
-        if let Some(d) = drafter {
-            d.context(e, t.len())?;
+    let mut left = prompt;
+    while !left.is_empty() {
+        let n = if o.slow { 0 } else { read::pass(left.len()) };
+        if n > 0 {
+            e.read(&left[..n], None)?;
+            if let Some(d) = drafter {
+                d.context_long(e, n)?;
+            }
+            left = &left[n..];
+        } else {
+            let n = left.len().min(engine::MAXT);
+            e.forward(&left[..n], 1, None, None)?;
+            if let Some(d) = drafter {
+                d.context(e, n)?;
+            }
+            left = &left[n..];
         }
     }
     let first = o.sampler.target(&e.top(1, picks)?[0]);

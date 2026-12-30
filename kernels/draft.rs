@@ -19,20 +19,20 @@ const RING: usize = 2048;
 const KEYS: usize = 128; // slots of the ring for one block
 const SHARES: usize = RING / KEYS + 1;
 
-/// y [T][N] = W x: W bf16 [N][TAPS][N], x [TAPS][MAXT][N]
+/// y [T][N] = W x: W bf16 [N][TAPS][N], x [TAPS][stride][N]
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn draft_fuse(w: *const u32, x: *const f32, y: *mut f32, t: u32) {
+pub unsafe extern "ptx-kernel" fn draft_fuse(w: *const u32, x: *const f32, y: *mut f32, t: u32, stride: u32) {
     unsafe {
         let (warp, lane) = (thread() / 32, thread() % 32);
         let row = block() * (threads() / 32) + warp;
         let mut sum = [0f32; MAXT];
-        let mut i = 0;
-        while i < TAPS {
+        let (mut i, taps) = (0, times(TAPS));
+        while i < taps {
             let w = load_bf16_row(w, row * TAPS + i, lane);
             let mut k = 0;
             while k < MAXT {
                 if k < t as usize {
-                    sum[k] += bf16_row(w, x.add((i * MAXT + k) * N), lane);
+                    sum[k] += bf16_row(w, x.add((i * stride as usize + k) * N), lane);
                 }
                 k += 1;
             }

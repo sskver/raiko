@@ -9,3 +9,6 @@ v100-ash (https://github.com/AikoKiss/v100-ash), MIT License, Copyright (c) 2026
 - kernels/volta.rs: shared memory sized at launch, from Rust
 
 DFlash 2: src/dflash.rs follows the authors' reference code, github.com/z-lab/dflash (MIT, Copyright (c) 2026 Z Lab).
+
+kernels/tile.rs follows the schedule of skver's grouped tensor-core kernel for Strata (iq_hmma_grouped.cuh): warps that
+unpack weights beside warps that multiply, with two stages of shared memory between them.

@@ -170,12 +170,33 @@ unsafe fn exact<const T: usize>(w: *const u32, x: *const f32, y: *mut f32, rows:
         let mut row = block() * (threads() / 32) + warp;
         while row < rows {
             let w = load_bf16_row(w, row, lane);
-            let mut k = 0;
-            while k < T {
+            let (mut k, tokens) = (0, times(T));
+            while k < tokens {
                 store_if(lane == 0, y.add(k * rows + row), lane_sum(bf16_row(w, x.add(k * 2048), lane), 32));
                 k += 1;
             }
             row += blocks() * (threads() / 32);
+        }
+    }
+}
+
+/// The same for any number of tokens, CHUNK a block: rows / 8 blocks of 256 threads for each chunk.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn exact_read(w: *const u32, x: *const f32, y: *mut f32, rows: u32, tokens: u32) {
+    const CHUNK: usize = 32;
+    unsafe {
+        let (warp, lane, rows, tokens) = (thread() / 32, thread() % 32, rows as usize, tokens as usize);
+        let blocks = rows.div_ceil(8);
+        core::hint::assert_unchecked(blocks > 0);
+        let row = block() % blocks * 8 + warp;
+        // a warp past the last row has nothing to store
+        let live = row < rows;
+        let w = load_bf16_row(w, if live { row } else { 0 }, lane);
+        let mut k = block() / blocks * CHUNK;
+        let end = if k + CHUNK < tokens { k + CHUNK } else { tokens };
+        while k < end {
+            store_if(live && lane == 0, y.add(k * rows + row), lane_sum(bf16_row(w, x.add(k * 2048), lane), 32));
+            k += 1;
         }
     }
 }

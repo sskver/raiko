@@ -230,6 +230,13 @@ pub fn hidden(x: usize) -> usize {
     v as usize
 }
 
+/// The end of a loop that is to stay a loop. All others are unrolled, which arrays in registers need; but a scheduler
+/// keeps only 12 KB of code at hand, and a loop over things in memory gains nothing.
+#[inline(always)]
+pub fn times(n: usize) -> usize {
+    hidden(n)
+}
+
 /// Sums over `lanes` neighbouring lanes, for P values (a power of two) at once: every lane ends up with one of the sums,
 /// and gets it with its number. The lanes whose number is a multiple of lanes / P hold them all, once each.
 /// About P / log P times fewer shuffles than `lane_sum` for each.
@@ -401,4 +408,10 @@ pub fn lane_max(mut v: f32) -> f32 {
         o /= 2;
     }
     v
+}
+
+/// Waits for the other lanes of the warp, and for what they wrote to shared memory.
+#[inline(always)]
+pub fn warp_sync() {
+    unsafe { asm!("bar.warp.sync 0xffffffff;", options(nostack)) }
 }

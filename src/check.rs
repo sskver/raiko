@@ -177,3 +177,119 @@ pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     ensure!(same == prompt.len(), "wrong tokens leave something behind");
     Ok(())
 }
+
+/// Reads the prompt in short passes and in long ones, and compares what comes after it, and after one more token.
+pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    let mut all: Vec<Vec<f32>> = vec![];
+    for long in [false, true, true] {
+        engine.reset()?;
+        let (start, mut left) = (std::time::Instant::now(), prompt);
+        let mut logits = vec![];
+        while !left.is_empty() {
+            let n = if long { crate::read::pass(left.len()) } else { 0 };
+            let taken = if n > 0 { n } else { left.len().min(MAXT) };
+            if n > 0 { engine.read(&left[..n], None)? } else { engine.forward(&left[..taken], 1, None, None)? }
+            left = &left[taken..];
+        }
+        let time = start.elapsed().as_secs_f64();
+        logits.extend(engine.logits(1)?);
+        engine.forward(&[prompt[0]], 1, None, None)?;
+        logits.extend(engine.logits(1)?);
+        println!("{} passes: {} tokens at {:.0} tok/s", if long { "long" } else { "short" }, prompt.len(), prompt.len() as f64 / time);
+        all.push(logits);
+    }
+    ensure!(all[1] == all[2], "two long passes over the same prompt differ");
+    for (name, r) in [("after the prompt", 0..VOCAB), ("one token later", VOCAB..2 * VOCAB)] {
+        let (a, b) = (&all[0][r.clone()], &all[1][r]);
+        let e = rms(a.iter().zip(b).map(|(a, b)| a - b)) / rms(a.iter().copied());
+        let best = |v: &[f32]| crate::reference::top(v, 3).into_iter().map(|i| (i, v[i])).collect::<Vec<_>>();
+        println!("{name}: logits off by {e:.1e}; best {:.2?} and {:.2?}", best(a), best(b));
+        // short passes round more; `judge` tells which are closer to the truth
+        if e.is_nan() || e > 0.5 {
+            return by_layer(engine, prompt);
+        }
+    }
+    Ok(())
+}
+
+/// Where long passes leave the short ones' way: every layer's results, in the order they are made.
+fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    type Seen = Vec<(String, usize, Vec<f32>)>;
+    let n = crate::read::pass(prompt.len());
+    engine.reset()?;
+    let mut short: Seen = vec![];
+    for part in prompt[..n].chunks(MAXT) {
+        let mut i = 0;
+        let mut tap = |name: &str, l: usize, v: Vec<f32>| {
+            if name != "experts" {
+                if short.len() == i {
+                    short.push((name.into(), l, vec![]));
+                }
+                short[i].2.extend(v);
+                i += 1;
+            }
+            Ok(())
+        };
+        engine.forward(part, 1, None, Some(&mut tap))?;
+    }
+    engine.reset()?;
+    let mut i = 0;
+    let mut tap = |name: &str, l: usize, v: Vec<f32>| {
+        let want = &short[i];
+        ensure!(want.0 == name && want.1 == l, "{name} {l} where {} {} should be", want.0, want.1);
+        i += 1;
+        let error = |(a, b): (&[f32], &[f32])| rms(a.iter().zip(b).map(|(a, b)| a - b)) / rms(b.iter().copied());
+        let errors: Vec<f64> = v.chunks_exact(N).zip(want.2.chunks_exact(N)).map(error).collect();
+        let mut sorted = errors.clone();
+        sorted.sort_by(f64::total_cmp);
+        if l < 4 || l == NL {
+            println!("  layer {l} {name:<9} middle {:.1e}, worst {:.1e}, first tokens {:.3?}", sorted[n / 2], sorted[n - 1], &errors[..4]);
+        }
+        Ok(())
+    };
+    engine.read(&prompt[..n], Some(&mut tap))?;
+    anyhow::bail!("the long passes compute something else")
+}
+
+/// Both ways of reading against the CPU's floats, by the last hidden state of every token. Slow: the CPU takes most of
+/// a second for a token.
+pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize]) -> Result<()> {
+    let prompt = &prompt[..crate::read::pass(prompt.len())];
+    let want = RefCell::new(vec![]);
+    let mut r = Reference::new(m);
+    r.tap = Some(Box::new(|name, _, v| {
+        if name == "final" {
+            want.borrow_mut().push(v.to_vec());
+        }
+    }));
+    for &t in prompt {
+        r.step(t)?;
+    }
+    r.tap = None;
+    let want = want.take();
+    for (name, long) in [("short", false), ("long", true)] {
+        engine.reset()?;
+        let mut got = vec![];
+        let mut tap = |name: &str, _: usize, v: Vec<f32>| {
+            if name == "final" {
+                got.extend(v);
+            }
+            Ok(())
+        };
+        if long {
+            engine.read(prompt, Some(&mut tap))?;
+        } else {
+            for part in prompt.chunks(MAXT) {
+                engine.forward(part, 1, None, Some(&mut tap))?;
+            }
+        }
+        let errors: Vec<f64> = got.chunks_exact(N).zip(&want).map(|(a, b)| rms(a.iter().zip(b).map(|(a, b)| a - b)) / rms(b.iter().copied())).collect();
+        let quarters = errors.chunks(errors.len().div_ceil(4)).map(|e| {
+            let mut e = e.to_vec();
+            e.sort_by(f64::total_cmp);
+            (e[e.len() / 2], e[e.len() * 9 / 10])
+        });
+        println!("{name} passes against the CPU, (middle, 90%) error in each quarter of {} tokens: {:.3?}", prompt.len(), quarters.collect::<Vec<_>>());
+    }
+    Ok(())
+}
