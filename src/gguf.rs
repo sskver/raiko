@@ -30,6 +30,7 @@ pub struct Gguf {
     nums: BTreeMap<String, f64>,
     strs: BTreeMap<String, String>,
     ints: BTreeMap<String, Vec<u64>>,
+    lists: BTreeMap<String, Vec<String>>,
 }
 
 struct Cursor<'a> {
@@ -117,15 +118,17 @@ impl Gguf {
                 }
                 ARRAY => {
                     let (ty, n) = (c.u32()?, c.len()?);
-                    let mut v = Vec::new();
+                    let (mut v, mut texts) = (Vec::new(), Vec::new());
                     for _ in 0..n {
                         match ty {
-                            STRING => drop(c.string()?),
+                            STRING => texts.push(c.string()?),
                             10 | 11 => v.push(c.u64()?), // exact: the n-gram hash needs every bit
                             _ => v.push(c.number(ty)? as i64 as u64),
                         }
                     }
-                    if ty != STRING {
+                    if ty == STRING {
+                        self.lists.insert(key, texts);
+                    } else {
                         self.ints.insert(key, v);
                     }
                 }
@@ -179,5 +182,8 @@ impl Gguf {
     }
     pub fn ints(&self, key: &str) -> Result<&[u64]> {
         self.ints.get(key).map(Vec::as_slice).with_context(|| format!("missing key {key}"))
+    }
+    pub fn list(&self, key: &str) -> Result<&[String]> {
+        self.lists.get(key).map(Vec::as_slice).with_context(|| format!("missing key {key}"))
     }
 }

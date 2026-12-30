@@ -1,5 +1,6 @@
 mod bench;
 mod cache;
+mod chat;
 mod check;
 mod copy;
 mod dspine;
@@ -7,15 +8,20 @@ mod engine;
 mod far;
 mod gguf;
 mod gpu;
+mod http;
 mod lab;
+mod mock;
 mod model;
 mod pack;
 mod quant;
 mod read;
 mod reference;
 mod sample;
+mod serve;
 mod spine;
 mod tensors;
+mod tokens;
+mod write;
 #[path = "../kernels/shape.rs"]
 mod shape;
 
@@ -47,6 +53,10 @@ all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
+raiko serve MODEL --mock yes [-c CONTEXT] [--host 127.0.0.1] [--port 8090] [--key-file FILE] [--reads N] [--writes N]
+                                      Anthropic's API. Only with a pretend model so far, that reads and writes N
+                                      tokens a second. Others than this machine need the key in FILE
+raiko prompt MODEL REQUEST...         the tokens that requests of Anthropic's API (JSON files) become, a line each
 raiko test MODEL [-d DRAFTER] [--truth FILE] [-g GPU]
                                       all of the checks below, about two minutes; for after every change
 raiko check MODEL IDS [-t SIZES] [-g GPU]
@@ -209,6 +219,43 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             check::run(&mut e, &m, ids, &sizes)
+        }
+        ["serve", path, ref rest @ ..] => {
+            let (mut host, mut port, mut key, mut mock, mut context) = ("127.0.0.1", 8090u16, None, false, 131072);
+            let (mut reads, mut writes) = (4500.0, 240.0);
+            for o in rest.chunks(2) {
+                match o {
+                    ["--host", v] => host = v,
+                    ["--port", v] => port = v.parse().context("--port")?,
+                    ["--key-file", v] => key = Some(std::fs::read_to_string(v).with_context(|| v.to_string())?.trim().to_string()),
+                    ["--mock", v] => mock = *v == "yes",
+                    ["-c", v] => context = v.parse().context("-c")?,
+                    ["--reads", v] => reads = v.parse().context("--reads")?,
+                    ["--writes", v] => writes = v.parse().context("--writes")?,
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            ensure!(mock, "the server does not have the real model yet: --mock yes");
+            ensure!(reads > 0.0 && writes > 0.0, "--reads and --writes have to be more than 0");
+            ensure!(key.as_ref().is_none_or(|k| !k.is_empty()), "the key file is empty");
+            let listener = std::net::TcpListener::bind((host, port)).with_context(|| format!("cannot listen on {host}:{port}"))?;
+            let at = listener.local_addr()?;
+            ensure!(key.is_some() || at.ip().is_loopback(), "{host} can be reached from other machines: --key-file FILE");
+            let g = gguf::Gguf::open(path)?;
+            let t = std::sync::Arc::new(tokens::Tokens::new(&g)?);
+            let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
+            let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize };
+            eprintln!("mock model, {context} tokens, listening on http://{at}");
+            serve::serve(&mut mock::Mock { t: t.clone(), context, reads, writes, seen: vec![] }, &t, &listener, o)
+        }
+        ["prompt", path, ref files @ ..] => {
+            let t = tokens::Tokens::new(&gguf::Gguf::open(path)?)?;
+            for file in files {
+                let r = serde_json::from_slice(&std::fs::read(file).with_context(|| file.to_string())?)?;
+                let ids = chat::Request::new(&r).and_then(|r| r.tokens(&t)).with_context(|| file.to_string())?;
+                println!("{}", ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+            }
+            Ok(())
         }
         ["test", path, ref rest @ ..] => {
             let (mut gpu, mut drafter, mut known) = (0, None, None);
