@@ -106,9 +106,23 @@ enum Rule {
     Clock,
 }
 
-/// How many blocks each pass has to fetch. At the start the slots have the newest blocks, as after reading. Blocks that
-/// the passes themselves finish are there without fetching. None if a pass wants more than there are slots.
+/// How many blocks each pass has to fetch, see `follow`.
 fn play(passes: &[Vec<u32>], start: usize, size: usize, slots: usize, rule: Rule) -> Option<Vec<usize>> {
+    Some(follow(passes, &[], start, size, slots, rule)?.into_iter().map(|p| p.fetched.len()).collect())
+}
+
+/// What a pass finds missing.
+struct Missing {
+    /// blocks that it has to fetch, in order
+    fetched: Vec<u32>,
+    /// and those somebody guessed that it wants, right or wrong
+    guessed: Vec<u32>,
+}
+
+/// At the start the slots have the newest blocks, as after reading. Blocks that the passes themselves finish are there
+/// without fetching. None if a pass wants more than there are slots. `guesses`: old blocks for each pass, or none at all;
+/// they change nothing, and are only looked up.
+fn follow(passes: &[Vec<u32>], guesses: &[Vec<u32>], start: usize, size: usize, slots: usize, rule: Rule) -> Option<Vec<Missing>> {
     const NOBODY: u32 = u32::MAX;
     let blocks = (start + passes.len() * size) / POOL + 2;
     let old = start / POOL;
@@ -131,12 +145,16 @@ fn play(passes: &[Vec<u32>], start: usize, size: usize, slots: usize, rule: Rule
             return None;
         }
         wanted.iter().for_each(|b| used[*b as usize] = now);
-        let mut fetched = 0;
+        let guess = now.checked_sub(2).and_then(|i| guesses.get(i)).map_or(&[][..], |g| g);
+        let guessed = guess.iter().copied().filter(|b| (*b as usize) < old && place[*b as usize] == usize::MAX).collect();
+        let mut fetched = vec![];
         for (block, fetch) in made.map(|b| (b as u32, false)).chain(wanted.iter().map(|b| (*b, true))) {
             let b = block as usize;
             used[b] = now;
             if place[b] == usize::MAX {
-                fetched += fetch as usize;
+                if fetch {
+                    fetched.push(block);
+                }
                 let at = match (free.pop(), rule) {
                     (Some(at), _) => at,
                     (None, Rule::Oldest) => loop {
@@ -161,10 +179,47 @@ fn play(passes: &[Vec<u32>], start: usize, size: usize, slots: usize, rule: Rule
             marked[place[b]] = true;
             order.push_back((block, now));
         }
-        out.push(fetched);
+        out.push(Missing { fetched, guessed });
     }
     out.remove(0);
     Some(out)
+}
+
+/// The blocks right before and after those of `list`, without themselves. All in order.
+fn beside(list: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = list.iter().flat_map(|b| [b.checked_sub(1), Some(b + 1)]).flatten().filter(|b| list.binary_search(b).is_err()).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Could the blocks that a layer has to fetch be known before it picks? For each way to guess: how many of them it names,
+/// and how many of the missing blocks it names are wanted at all.
+fn foretell(r: &Record, size: usize, slots: usize) {
+    let passes: Vec<_> = (0..r.picks.len()).map(|l| r.passes(l, size)).collect();
+    let late = |mut p: Vec<Vec<u32>>| {
+        p.insert(0, vec![]);
+        p
+    };
+    let near = |p: &[Vec<u32>]| p.iter().map(|p| beside(p)).collect::<Vec<_>>();
+    type Guess<'a> = (&'a str, &'a (dyn Fn(usize) -> Vec<Vec<u32>> + Sync));
+    let ways: [Guess; 3] = [
+        ("what the layer before picked in this pass", &|l| passes[l - 1].clone()),
+        ("what lies beside that", &|l| near(&passes[l - 1])),
+        ("what lies beside its own picks of the pass before", &|l| late(near(&passes[l]))),
+    ];
+    println!("guessing, {size} tokens a pass, {slots} slots, all but the first layer: the share of the fetched blocks it names, and of the missing ones it names that are wanted");
+    for (name, guess) in ways {
+        let sums = (1..passes.len()).into_par_iter().filter_map(|l| {
+            let all = follow(&passes[l], &guess(l), r.start, size, slots, Rule::Clock)?;
+            Some(all.iter().fold([0; 3], |[f, g, both], m| {
+                [f + m.fetched.len(), g + m.guessed.len(), both + m.guessed.iter().filter(|b| m.fetched.binary_search(b).is_ok()).count()]
+            }))
+        }).reduce(|| [0; 3], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+        let share = |n: usize, of: usize| if of > 0 { 100.0 * n as f64 / of as f64 } else { 0.0 };
+        let count = (passes[0].len() * (passes.len() - 1)) as f64;
+        println!("  {name:<50} {:>5.1}% {:>5.1}%, {:.1} fetched and {:.1} guessed a pass and layer", share(sums[2], sums[0]), share(sums[2], sums[1]), sums[0] as f64 / count, sums[1] as f64 / count);
+    }
 }
 
 pub fn report(records: &[Record]) {
@@ -176,7 +231,7 @@ pub fn report(records: &[Record]) {
         let whole = |blocks: f64| blocks * (LAYERS * BLOCK) as f64 / PCIE;
         println!("writing: blocks that a pass fetches in a layer, and ms for all {LAYERS} layers. The share of the old blocks that the slots hold");
         println!("  {:>6} {:>6}   {:^22} {:^22} {:^22}", "slots", "share", "1 token, oldest", "1 token, clock", "4 tokens, clock");
-        for slots in [1024, 2048, 4096, 8192, 12288, 16384, 24576] {
+        for slots in [2048, 4096, 8192, 16384, 24576, 32768, 49152, 57344] {
             let show = |size: usize, rule: Rule| {
                 let all: Option<Vec<f64>> = (0..r.picks.len()).into_par_iter().map(|l| {
                     let got = play(&r.passes(l, size), r.start, size, slots, rule)?;
@@ -189,6 +244,11 @@ pub fn report(records: &[Record]) {
                 })
             };
             println!("  {slots:>6} {:>5.0}%   {:^22} {:^22} {:^22}", 100.0 * (slots as f64 / old as f64).min(1.0), show(1, Rule::Oldest), show(1, Rule::Clock), show(4, Rule::Clock));
+        }
+        for slots in [8192, 24576] {
+            if slots < old {
+                foretell(r, 4, slots);
+            }
         }
         println!("reading: old blocks that so many tokens want together, of all old ones, and ms to fetch them for all {LAYERS} layers");
         for size in [2, 64, 256, 1024, read::MOST] {
@@ -216,6 +276,18 @@ mod tests {
         // 0 takes the place of 6 or 7, whichever the hand finds; the oldest is 6
         assert_eq!(play(&passes, 32, 1, 4, Rule::Oldest).unwrap(), [0, 1, 1, 0, 1]);
         assert_eq!(play(&[vec![1, 2, 3, 4, 5]], 32, 1, 4, Rule::Oldest), None);
+    }
+
+    #[test]
+    fn guesses_are_only_looked_up() {
+        // 4 to 7 are there. The first pass brings 0, so that the second finds it
+        let passes: Vec<Vec<u32>> = [&[0, 4][..], &[1, 4]].map(<[u32]>::to_vec).to_vec();
+        let guesses: Vec<Vec<u32>> = [&[0, 1, 5][..], &[0, 1, 2, 8]].map(<[u32]>::to_vec).to_vec();
+        let got = follow(&passes, &guesses, 32, 1, 4, Rule::Clock).unwrap();
+        assert_eq!(got.iter().map(|m| m.fetched.clone()).collect::<Vec<_>>(), [[0], [1]]);
+        // not 5, which is there, nor 8, which is no old one
+        assert_eq!(got.iter().map(|m| m.guessed.clone()).collect::<Vec<_>>(), [[0, 1], [1, 2]]);
+        assert_eq!(beside(&[0, 1, 5, 7]), [2, 4, 6, 8]);
     }
 
     #[test]
