@@ -242,3 +242,58 @@ lab_tile! {
     lab_tile_5_store_8: 5, 6, 2, false, true, true, 8;
     lab_tile_5_store_4: 5, 6, 2, false, true, true, 4;
 }
+
+/// Only what `mix` loads of its weights, 4 times 16 bytes a thread, in one of the orders of src/lab.rs. Block 1024.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn lab_load(w: *const u32, scales: *const u16, order: u32, more: *const f32, out: *mut f32) {
+    unsafe {
+        let (t, b) = (thread(), block());
+        let (warp, lane) = (t / 32, t % 32);
+        const LOADS: usize = 4;
+        let mut v = [[0u32; 4]; LOADS];
+        let mut s = [0f32; LOADS];
+        let mut x = [0f32; 9];
+        if order & 4 != 0 {
+            // as many floats as the streams and inputs of one token
+            let mut i = 0;
+            while i < 9 {
+                x[i] = load_f32(more.add(i * 65536 + (b % 64) * 1024 + t));
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < LOADS {
+            let at = if order & 3 == 0 {
+                // as mix.rs has it: down's rows [260][8192] in parts of 512, then up's [8192][256]
+                if i < 2 {
+                    (b % 4 * 64 + i * 32 + warp) * 8192 + b / 4 * 512 + lane * 16
+                } else {
+                    let r = warp * 4 + (i - 2) * 2 + lane / 16;
+                    260 * 8192 + (r / 32 * 2048 + b * 32 + r % 32) * 256 + lane % 16 * 16
+                }
+            } else if order & 3 == 1 {
+                // one after the other
+                ((b * LOADS + i) * threads() + t) * 16
+            } else {
+                // each block's lie together, but its loads take turns over the whole of it
+                ((b * LOADS + (i + warp) % LOADS) * threads() + t) * 16
+            };
+            v[i] = load4(w.byte_add(at));
+            if order & 8 != 0 {
+                s[i] = load_half(scales.add(at / 32));
+            }
+            i += 1;
+        }
+        let (mut sum, mut i) = (0u32, 0);
+        while i < LOADS {
+            sum ^= v[i][0] ^ v[i][1] ^ v[i][2] ^ v[i][3] ^ s[i].to_bits();
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 9 {
+            sum ^= x[i].to_bits();
+            i += 1;
+        }
+        store_if(sum == 0x1234_5678, out, 1.0);
+    }
+}

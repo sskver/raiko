@@ -447,6 +447,40 @@ The check of long passes against short ones failed after this, for it looked at 
 rounding that chooses another expert. Now it takes the middle one of 41: 0.147, with a limit of 0.2. With all positions of long
 passes one too high it is 0.246.
 
+### The clock at each step (`raiko stamps MODEL IDS -t 1,4`)
+
+A third build of the kernels in which `stamp(i)` writes a block's clock. The clocks of the cores are put next to each other with the
+card's timer, to about a microsecond. For all blocks of all launches of a pass, us from the first block's start on: the middle block /
+the last one.
+
+| mix | 1 token | 4 tokens | | route | 1 token | 4 tokens | | recurrent | 1 token | 4 tokens |
+|---|---|---|---|---|---|---|---|---|---|---|
+| start | 1.0 / 3.4 | 0.6 / 1.2 | | start | 0.8 / 2.4 | 0.4 / 0.7 | | start | 0.4 / 1.5 | 0.5 / 0.8 |
+| first weight | 6.7 / 9.4 | 8.1 / 9.2 | | first weight | 4.2 / 6.0 | 4.3 / 5.4 | | state | 4.0 / 5.2 | 5.5 / 6.2 |
+| last weight, inputs | 6.8 / 9.5 | 8.2 / 9.3 | | last weight | 4.2 / 6.1 | 4.3 / 5.6 | | convolution | 7.4 / 8.7 | 10.1 / 11.0 |
+| rounded | 7.5 / 10.1 | 9.3 / 10.4 | | rows done | 5.0 / 6.8 | 7.1 / 9.4 | | factors | 7.9 / 9.2 | 10.8 / 11.7 |
+| down done | 8.5 / 11.2 | 12.2 / 13.4 | | last block: all in | 6.7 | 10.2 | | tokens done | 8.7 / 10.1 | 13.6 / 14.5 |
+| all blocks met | 9.8 / 12.2 | 13.9 / 14.6 | | experts picked | 11.4 | 14.9 | | both halves met | 10.3 / 11.4 | 15.4 / 15.8 |
+| low done | 10.6 / 13.3 | 15.7 / 17.1 | | end | 11.7 | 15.2 | | end | 11.0 / 12.2 | 16.2 / 16.5 |
+| all blocks met | 12.1 / 14.5 | 17.6 / 18.2 | | | | | | | | |
+| low here | 12.6 / 15.1 | 18.2 / 19.0 | | | | | | | | |
+| up done | 13.1 / 15.6 | 19.8 / 20.7 | | | | | | | | |
+| end | 13.9 / 16.4 | 20.8 / 21.6 | | | | | | | | |
+
+No launch has more blocks than fit, and a block's loads come back together.
+
+- **What mix loads, alone** (`raiko lab -k load`): 4.19 MB in 8.2 us, 4.9 if the L2 has them. Of those 2 are for launching, and 880
+  GB/s would take 4.8. Each block's weights next to each other: 8.2. Warps that start at other places: 8.3. 80 blocks: 8.2. With the
+  scales 8.5. So there is some 1.4 us to gain at most, and no order of the weights gains it.
+- **mix loads the streams only where they are used**: with one token 31 of 32 warps loaded them for nothing. 3 tokens 1.70 -> 1.67 ms a
+  pass, and fewer spilled registers. The pass: 6.81, 8.11, 9.54, 10.49, 14.43, 23.89 -> 6.82, 8.09, 9.42, 10.44, 14.26, 23.73 ms.
+- **Picking the experts takes 4.7 us** in the last block, while all others are done. Sorting each lane's 8 and merging lists two by two
+  is fewer steps, but takes 7.2 us: route 0.62 -> 0.85 ms at 1 token. The merging as a loop 0.74; the old way with its inner loop as
+  a loop 0.64. Taken back. It gets worse with the size of the code (17.2, 21.5, 14.6 KB for the old, the loop and the last): perhaps
+  because this part runs in one block of 97, on another core each time. Not proven.
+- **recurrent asked for the convolution's inputs only after the state was there.** All asked for at the start: the end 0.3 to 1.2 us
+  earlier with stamps, but nothing in the pass (0.38 / 0.46 / 0.50 ms before and after). Taken back.
+
 ### Going from one kernel to another costs nothing (`raiko lab -k switch`)
 
 100 launches in a row, two or three kernels in turn against the mean of each alone, with shares of the L1 for shared memory from 1 to

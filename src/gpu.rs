@@ -58,6 +58,7 @@ driver! {
     cuEventRecord(Handle, Handle);
     cuEventSynchronize(Handle);
     cuEventElapsedTime(*mut f32, Handle, Handle);
+    cuModuleGetGlobal_v2(*mut u64, *mut usize, Handle, *const c_char);
     cuGetErrorName(c_int, *mut *const c_char);
 }
 
@@ -89,9 +90,9 @@ struct Context_ {
 pub struct Launch {
     pub name: String,
     raw: Handle,
-    blocks: usize,
-    block: (u32, u32),
-    shared: usize,
+    pub blocks: usize,
+    pub block: (u32, u32),
+    pub shared: usize,
     pub args: Vec<u64>,
 }
 impl Drop for Context_ {
@@ -518,6 +519,16 @@ impl Module {
         d.check(unsafe { (d.cuFuncSetAttribute)(raw, MAX_DYNAMIC_SHARED, 96 << 10) }, "kernel attribute")?;
         let params = self.0.params.get(name).with_context(|| format!("no parameters of {name} in the PTX"))?.clone();
         Ok(Kernel { module: self.0.clone(), raw, name: name.into(), params })
+    }
+}
+impl Module {
+    /// A static variable of the kernels, while the module is there. Nobody frees it.
+    pub fn global(&self, name: &str) -> Result<std::mem::ManuallyDrop<Buffer>> {
+        let (gpu, text) = (&self.0.gpu, CString::new(name)?);
+        let (mut ptr, mut bytes) = (0, 0);
+        // SAFETY: the module is loaded and the name ends with a zero
+        gpu.0.driver.check(unsafe { (gpu.0.driver.cuModuleGetGlobal_v2)(&mut ptr, &mut bytes, self.0.raw, text.as_ptr()) }, name)?;
+        Ok(std::mem::ManuallyDrop::new(Buffer { gpu: gpu.clone(), ptr, bytes }))
     }
 }
 impl Drop for Loaded {

@@ -282,7 +282,9 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let each = gates + T * 32; // [T][8]: what scales q.s, k.s and the change, and the factor
         let out = each + T * 32; // [T][COLUMNS]
 
+        stamp(1);
         let mut s = load_state(g.state, g.log, g.kept, h, column);
+        stamp_after(2, s[3][3].to_bits());
         if g.first == 0 {
             store_state(g.state, h, column, &s);
         }
@@ -326,6 +328,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
                 k += 1;
             }
         }
+        stamp(3);
         // beta and alpha of this head, a warp for a quarter row
         if hidden(warp) >= 8 {
             let at = (h + (warp - 8) / 4 * VALUES) * N + warp % 4 * 512 + lane * 16;
@@ -353,6 +356,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             }
         }
         barrier();
+        stamp(4);
         if hidden(t) < T {
             let (a, dt) = (load_f32(g.a.add(h)), load_f32(g.dt.add(h)));
             let beta = sigmoid(four(gates + t * 32));
@@ -368,6 +372,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             put_f32(at + 16, sum(2) * nq);
         }
         barrier();
+        stamp(5);
 
         // the state, token after token
         let (mut k, tokens) = (0, times(T));
@@ -414,6 +419,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             k += 1;
         }
         barrier();
+        stamp(6);
 
         // the norm is over both halves of the head
         let live = t < T * COLUMNS;
@@ -423,6 +429,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let squares = g.squares.add((k * VALUES + h) * 4);
         store_if(live && lane == 0, squares.add(half * 2 + c / 32), sum);
         grid_barrier(g.counter);
+        stamp(7);
         // and the other half has read the old log
         let logs = half == 0 && t < T * 64;
         let (token, i) = (if logs { t / 64 } else { 0 }, t % 64);
@@ -439,6 +446,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let at = (k * VALUES + h) * S + c;
         store_byte_if(live, g.y.add(at), q);
         store_if(live && lane == 0, g.y_scale.add(at / 32), s);
+        stamp(8);
     }
 }
 

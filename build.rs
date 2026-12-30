@@ -9,13 +9,15 @@ fn main() {
     compile("kernels", &[]);
     // the experiments, with the real kernels to compare them with
     compile("lab", &["--cfg=lab"]);
+    // the same kernels, telling the time as they go
+    compile("stamps", &["--cfg=stamps"]);
 }
 
 fn compile(name: &str, more: &[&str]) {
     let out = format!("{}/{name}.ptx", env::var("OUT_DIR").unwrap());
     let status = Command::new(env::var("RUSTC").unwrap())
         .args(["--edition=2024", "--crate-name=kernels", "--crate-type=rlib", "--target=nvptx64-nvidia-cuda"])
-        .args(["-Ctarget-cpu=sm_70", "-Copt-level=3", "-Ccodegen-units=1", "-Cpanic=abort", "--check-cfg=cfg(lab)"])
+        .args(["-Ctarget-cpu=sm_70", "-Copt-level=3", "-Ccodegen-units=1", "-Cpanic=abort", "--check-cfg=cfg(lab)", "--check-cfg=cfg(stamps)"])
         // arrays only become registers once every loop over them is unrolled
         .args(["-Cllvm-args=-unroll-threshold=100000"])
         .args(more)

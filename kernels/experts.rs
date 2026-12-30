@@ -252,11 +252,14 @@ unsafe fn route<const T: usize>(
         let (t, b, sm) = (thread(), block(), shared());
         let (warp, lane) = (t / 32, t % 32);
         const ROUTER: usize = EXPERTS / 8 + 1;
+        stamp(1);
         if b < ROUTER {
             let row = b * 8 + warp;
             let live = row <= EXPERTS;
             let from = if live { row } else { EXPERTS };
             let w = load_bf16_row(router, from, lane);
+            stamp_after(2, w[0][0]);
+            stamp_after(3, w[7][3]);
             let (mut k, tokens) = (0, times(T));
             while k < tokens {
                 store_if(live && lane == 0, logits.add(k * (EXPERTS + 1) + row), lane_sum(bf16_row(w, x.add(k * N), lane), 32));
@@ -274,6 +277,8 @@ unsafe fn route<const T: usize>(
                 s[i / 4][i % 4] = load_half(shared_s.add(at / 32));
                 i += 1;
             }
+            stamp_after(2, w[0][0][0]);
+            stamp_after(3, s[1][3].to_bits());
             let (mut k, tokens) = (0, times(T));
             while k < tokens {
                 let mut v = [0f32; 2];
@@ -296,6 +301,7 @@ unsafe fn route<const T: usize>(
                 k += 1;
             }
         }
+        stamp(4);
         // the experts somebody wants, a bit each
         let wanted = sm + 16;
         let ids = wanted + EXPERTS / 8; // [T * TOPK]
@@ -304,6 +310,7 @@ unsafe fn route<const T: usize>(
             return;
         }
 
+        stamp(5);
         // no pick yet
         let mut i = t;
         while i < T * TOPK * WIDE {
@@ -326,6 +333,7 @@ unsafe fn route<const T: usize>(
             round += 1;
         }
         barrier();
+        stamp(6);
 
         // the plan: one job for each different expert, in the experts' order: then a token adds up its picks in the same
         // order whatever else is in the pass, and the result is the same to the last bit
@@ -343,6 +351,7 @@ unsafe fn route<const T: usize>(
             store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(job * WIDE + t / TOPK), t as i32);
             store_int_if(t == 0, &raw mut (*plan).jobs, jobs as i32);
         }
+        stamp(7);
     }
 }
 

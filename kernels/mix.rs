@@ -73,6 +73,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         let stream = slice / HC;
         let row = |l: usize| group * (LR / GROUPS) + l * 32 + warp;
         let place = |row: usize| row * D + slice * SLICE + lane * 16;
+        stamp(1);
         let (mut dw, mut ds) = ([[0u32; 4]; 2], [0f32; 2]);
         let mut l = 0;
         while l < 2 {
@@ -95,13 +96,15 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
 
         // the streams and norms of this block's columns, a warp a token
         let (token, live, col) = (warp % T, warp < T, b * COLS + lane);
-        let new = load_f32(a.last.add(token * N + col));
-        let (mut streams, mut norm) = ([0f32; HC], [0f32; HC]);
-        let mut c = 0;
-        while c < HC {
-            streams[c] = read(a.r.add(token * D + c * N + col));
-            norm[c] = load_f32(a.norm.add(c * N + col));
-            c += 1;
+        let (mut new, mut streams, mut norm) = (0.0, [0f32; HC], [0f32; HC]);
+        if hidden(warp) < T {
+            new = load_f32(a.last.add(token * N + col));
+            let mut c = 0;
+            while c < HC {
+                streams[c] = read(a.r.add(token * D + c * N + col));
+                norm[c] = load_f32(a.norm.add(c * N + col));
+                c += 1;
+            }
         }
 
         if hidden(warp) == 0 {
@@ -126,7 +129,11 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             p += 1;
         }
         let slice_norm = load_f32(a.norm.add(slice * SLICE + t % SLICE));
+        stamp_after(2, dw[0][0]);
+        stamp_after(3, us[1].to_bits());
+        stamp_after(4, slice_norm.to_bits());
         barrier();
+        stamp(5);
         let mut c = 0;
         while c < HC {
             streams[c] = fma(new, get_f32(gain + (token * HC + c) * 4), streams[c]);
@@ -144,6 +151,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             p += 1;
         }
         barrier();
+        stamp(6);
         {
             let k = t % T;
             let (mut s, mut j) = (0.0, 0);
@@ -182,7 +190,9 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             let (k, sum) = lane_sums(v, lane, 32);
             store_if(k < T && lane.is_multiple_of(32 / P), a.parts.add((slice * T + k) * ROWS + LR + group), sum);
         }
+        stamp(7);
         grid_barrier(a.counter);
+        stamp(8);
 
         // now everybody has read the old streams. What stays in registers are the normed ones
         let mut c = 0;
@@ -229,7 +239,9 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         if hidden(t) < HC && b < T {
             store_if(true, a.inject.add(b * HC + t), total(b, LR + t));
         }
+        stamp(9);
         grid_barrier(a.counter);
+        stamp(10);
         if hidden(t) < T * LR / 8 {
             put4(lq + t * 16, read4_shared_l2(low_q.byte_add(t * 16) as *const u32));
         }
@@ -237,6 +249,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             put_f32(ls + t * 4, read_shared_l2(low_s.add(t)));
         }
         barrier();
+        stamp(11);
 
         // up
         let mut v = [0f32; P];
@@ -252,6 +265,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         let (l, k) = (i / (P / 2), i % (P / 2));
         put_f32_if(k < T, gate + (k * HC * COLS + ups(l)) * 4, sum);
         barrier();
+        stamp(12);
 
         let (mut sum, mut c) = (0.0, 0);
         while c < HC {
@@ -264,6 +278,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         let (q, s) = quantize(v, 127.0);
         store_byte_if(live, a.mixed_q.add(token * N + col), q);
         store_if(live && lane == 0, a.mixed_scale.add((token * N + col) / 32), s);
+        stamp(13);
     }
 }
 

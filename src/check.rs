@@ -794,6 +794,70 @@ pub fn replay(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
     Ok(())
 }
 
+/// The time at the places of a kernel that call `stamp`, for all blocks of all its launches in a pass. The pass before kept all
+/// its tokens, so recurrent states have a log to learn from.
+pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
+    const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/stamps.ptx"));
+    const ROW: usize = 16;
+    const MHZ: f64 = 1380.0;
+    e.reset()?;
+    let n = crate::read::pass(prompt.len() - 2 * WIDE, e.long.1.most);
+    e.read(&prompt[..n], None)?;
+    let gpu = e.gpu.clone();
+    e.forward(&prompt[n..n + t], t, None, None)?;
+    let all = gpu.record(|| e.forward(&prompt[n + t..n + 2 * t], t, None, None))?;
+    let modules = [gpu.module(PTX, Some(64))?, gpu.module(PTX, Some(128))?];
+    for (kind, places) in [
+        ("mix", &["", "start", "first weight", "last weight", "inputs", "met", "rounded", "down done", "GRID", "low done", "GRID", "low here", "up done", "end"][..]),
+        ("route", &["", "start", "first weight", "last weight", "rows done", "last: all in", "last: picked", "last: end"]),
+        ("recurrent", &["", "start", "state here", "conv done", "gates done", "factors", "tokens done", "GRID", "end"]),
+    ] {
+        // as in engine.rs
+        let module = &modules[(kind != "mix") as usize];
+        let (kernel, stamps) = (module.kernel(&format!("{kind}_{t}"))?, module.global("STAMPS")?);
+        let mut launches = vec![];
+        for l in all.iter().filter(|l| l.name == format!("{kind}_{t}")) {
+            stamps.clear()?;
+            // SAFETY: the same kernel with the same arguments
+            unsafe { kernel.launch(l.blocks, l.block, l.shared, &l.args)? };
+            gpu.sync()?;
+            let words = stamps.read_f32(l.blocks * ROW * 2)?;
+            let words: Vec<u64> = words.chunks_exact(2).map(|v| v[0].to_bits() as u64 | (v[1].to_bits() as u64) << 32).collect();
+            launches.push(words.chunks_exact(ROW).map(|r| r.to_vec()).collect::<Vec<_>>());
+        }
+        // a core's clock against the card's timer, which goes in steps: the largest difference is the nearest
+        let mut zero = std::collections::HashMap::<u64, f64>::new();
+        let us = |r: &[u64], i: usize| r[i] as f64 / MHZ;
+        for r in launches.iter().flatten() {
+            let ahead = r[ROW - 1] as f64 / 1e3 - us(r, 1);
+            zero.entry(r[0]).and_modify(|z| *z = z.max(ahead)).or_insert(ahead);
+        }
+        let mut seen: Vec<Vec<[f64; 4]>> = vec![vec![]; places.len()];
+        let mut late = 0;
+        for blocks in &launches {
+            let time = |r: &Vec<u64>, i: usize| us(r, i) + zero[&r[0]];
+            let first = blocks.iter().map(|r| time(r, 1)).fold(f64::INFINITY, f64::min);
+            for (i, seen) in seen.iter_mut().enumerate().skip(1) {
+                let mut at: Vec<f64> = blocks.iter().filter(|r| r[i] > 0).map(|r| time(r, i) - first).collect();
+                at.sort_by(f64::total_cmp);
+                if i == 1 {
+                    late += at.iter().filter(|a| **a > 5.0).count();
+                }
+                if let Some(last) = at.last() {
+                    seen.push([at[0], at[at.len() / 2], at[at.len() * 9 / 10], *last]);
+                }
+            }
+        }
+        println!("{kind}, {t} tokens: {} launches of {} blocks on {} cores, {} blocks a launch start after 5 us. us from the first start on: first block, middle, 90%, last", launches.len(), launches[0].len(), zero.len(), late / launches.len());
+        for (name, seen) in places.iter().zip(seen).skip(1) {
+            let mean = |i: usize| seen.iter().map(|s| s[i]).sum::<f64>() / seen.len().max(1) as f64;
+            println!("  {name:<14} {:>6.1} {:>6.1} {:>6.1} {:>6.1}", mean(0), mean(1), mean(2), mean(3));
+        }
+    }
+    e.broken = true;
+    Ok(())
+}
+
 /// How likely a drafter keeps `told` one after the other: for each min(1, its odds / the model's).
 fn chances(drafts: &[Draft], told: &[usize], model: &[f32]) -> Vec<(f32, f32)> {
     let of = |d: &Draft, token: usize| d.odds.iter().find(|o| o.0 == token).map_or(0.0, |o| o.1);

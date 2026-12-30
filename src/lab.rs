@@ -26,6 +26,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     if only.is_none_or(|o| o == "switch") {
         switch(gpu)?;
     }
+    if only.is_none_or(|o| o == "load") {
+        load(gpu)?;
+    }
     if only.is_none_or(|o| o == "copy") {
         copy(gpu)?;
     }
@@ -81,6 +84,44 @@ fn switch(gpu: &Gpu) -> Result<()> {
             let both = time(turns, blocks, n)?;
             println!("    {what:<28} {both:>6.2} against {alone:>6.2}: {:+.2}", both - alone);
         }
+    }
+    Ok(())
+}
+
+/// The loads that `mix` starts with, alone, of 81 pairs of matrices as in a pass.
+fn load(gpu: &Gpu) -> Result<()> {
+    const PAIRS: usize = 81;
+    const BYTES: usize = 4_300_000 / 4096 * 4096;
+    let (weights, scales) = (gpu.zeros(PAIRS * BYTES)?, gpu.zeros(PAIRS * BYTES / 16)?);
+    let (more, out) = (gpu.zeros(9 * 65536 * 4)?, gpu.zeros(4096)?);
+    let module = &gpu.module(PTX, Some(64))?;
+    let kernel = module.kernel("lab_load")?;
+    let time = |order: u64, blocks: usize, threads: u32, same: bool| -> Result<f32> {
+        let mut all = vec![];
+        for _ in 0..25 {
+            all.push(gpu.time(|| {
+                (0..PAIRS).try_for_each(|i| {
+                    let at = if same { 0 } else { i * BYTES };
+                    // SAFETY: lab.rs's parameters, and no order reads more than BYTES
+                    unsafe { kernel.launch(blocks, (threads, 1), 0, &[weights.ptr + at as u64, scales.ptr + at as u64 / 16, order, more.ptr, out.ptr]) }
+                })
+            })? * 1e3 / PAIRS as f32);
+        }
+        all.sort_by(f32::total_cmp);
+        Ok(all[all.len() / 2])
+    };
+    println!("us a launch, 4.19 MB of weights; at 880 GB/s 4.8, and an empty launch takes about 2");
+    println!("  {:<58} cold    in L2", "");
+    for (what, order, blocks, threads) in [
+        ("as mix has them", 0u64, 64, 1024u32),
+        ("each block's together", 1, 64, 1024),
+        ("each block's together, warps start at other places", 2, 64, 1024),
+        ("each block's together, on 80 blocks of 832", 1, 80, 832),
+        ("as mix, and the scales", 8, 64, 1024),
+        ("as mix, the scales, and a token's streams first", 12, 64, 1024),
+        ("each block's together, scales, streams first", 13, 64, 1024),
+    ] {
+        println!("  {what:<58} {:>4.1}    {:>4.1}", time(order, blocks, threads, false)?, time(order, blocks, threads, true)?);
     }
     Ok(())
 }

@@ -44,3 +44,5 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - After a failed build the old binary is still there, and tests of it pass. Look for "Finished" and the file's time.
 - Before writing a faster kernel, try those that raiko has for other sizes: the one for long passes was three times as fast.
 - A limit in a check needs a deliberate small bug to prove that it is tight enough.
+- A condition on the thread's number in a helper needs `hidden` too, or the block hangs (`stamp` did).
+- The first run of new kernels includes some 30 s of the driver's compiler. A short time limit looks like a hang.

@@ -497,3 +497,29 @@ pub unsafe fn put_bits_if(yes: bool, at: usize, bits: u32) {
 pub unsafe fn put_short(at: usize, v: i32) {
     unsafe { asm!("st.shared.u16 [{}], {};", in(reg32) at as u32, in(reg16) v as u16, options(nostack)) }
 }
+
+/// What `stamp` writes: for each block its core, then the core's clock at up to 14 places, and the card's timer.
+#[cfg(stamps)]
+#[unsafe(no_mangle)]
+pub static mut STAMPS: [u64; 16 * 512] = [0; 16 * 512];
+/// Only in the build for `raiko stamps`: writes the clock of a block's first thread as number `i`, 1 to 14, once `v` is
+/// there. 1 is for the start.
+#[inline(always)]
+pub fn stamp_after(i: usize, v: u32) {
+    #[cfg(stamps)]
+    unsafe {
+        if hidden(thread()) == 0 {
+            let at = (&raw mut STAMPS).cast::<u64>().add(block() * 16);
+            if i == 1 {
+                asm!("{{ .reg .b32 n; .reg .b64 w; .reg .b64 g; mov.u32 n, %smid; cvt.u64.u32 w, n; st.global.u64 [{0}], w; mov.u64 g, %globaltimer; st.global.u64 [{0}+120], g; }}", in(reg64) at, options(nostack));
+            }
+            asm!("{{ .reg .pred p; .reg .b64 c; setp.ne.u32 p, {1}, 2143363909; @p mov.u64 c, %clock64; @p st.global.u64 [{0}], c; }}", in(reg64) at.add(i), in(reg32) v, options(nostack));
+        }
+    }
+    #[cfg(not(stamps))]
+    let _ = (i, v);
+}
+#[inline(always)]
+pub fn stamp(i: usize) {
+    stamp_after(i, 0)
+}
