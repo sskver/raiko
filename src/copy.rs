@@ -11,24 +11,24 @@ const LEAST: usize = 3;
 /// Places looked at, latest first, and how far back they are compared.
 const PLACES: usize = 16;
 const FAR: usize = 64;
-/// What is believed of a copy after LEAST to 5, 6 to 11, 12 to 23 and more equal tokens, until this text shows better.
-/// Counts for as much as BELIEF real ones.
-const RATES: [f32; 4] = [0.5, 0.75, 0.9, 0.97];
-const BELIEF: f32 = 8.0;
+/// Equal tokens after which a copy is worth a wide pass.
+const SURE: usize = 12;
+/// Wide passes in a row of which all was right, after which the drafter is not asked any more. In real work (LAB.md) it keeps
+/// more than a copy does, however long the match; but not where a whole file is written again.
+const ROW: usize = 2;
 
 pub struct Copies {
     tokens: Vec<usize>,
     /// where the last LEAST tokens were seen last (the place after them), and for every place the one before it
     last: HashMap<[usize; LEAST], usize>,
     before: Vec<usize>,
-    /// for each kind of match, how many copied tokens were tried and how many were right
-    seen: [(f32, f32); RATES.len()],
-    kind: usize,
+    /// the last wide passes in a row of which all was right
+    row: usize,
 }
 
 impl Copies {
     pub fn new() -> Self {
-        Self { tokens: vec![], last: HashMap::new(), before: vec![], seen: [(0.0, 0.0); RATES.len()], kind: 0 }
+        Self { tokens: vec![], last: HashMap::new(), before: vec![], row: 0 }
     }
 
     pub fn extend(&mut self, tokens: &[usize]) {
@@ -40,55 +40,56 @@ impl Copies {
         }
     }
 
-    /// Up to `most` tokens that may come next, each with how likely it is to be right if those before it are.
-    pub fn draft(&mut self, most: usize) -> Vec<Draft> {
-        let n = self.tokens.len();
+    /// The place after the longest match of the text and `more`, and how many tokens are the same. `at`: the last place that
+    /// follows the same LEAST tokens.
+    fn longest(&self, more: &[usize], mut at: usize) -> (usize, usize) {
         let (mut best, mut same) = (0, 0);
-        let mut at = self.before.last().copied().unwrap_or(0);
         for _ in 0..PLACES {
             if at == 0 {
                 break;
             }
-            let equal = self.tokens[..at].iter().rev().zip(self.tokens.iter().rev()).take(FAR).take_while(|(a, b)| a == b).count();
+            let end = more.iter().rev().chain(self.tokens.iter().rev());
+            let equal = self.tokens[..at].iter().rev().zip(end).take(FAR).take_while(|(a, b)| a == b).count();
             if equal > same {
                 (best, same) = (at, equal);
             }
             at = self.before[at - 1];
         }
-        if same < LEAST {
+        (best, same)
+    }
+    /// What fills a wide pass after the drafter's drafts, if the text went the same way before: through all of them and some
+    /// tokens more.
+    pub fn further(&self, drafts: &[Draft]) -> Vec<Draft> {
+        let most = WIDE - 1 - drafts.len();
+        let tokens: Vec<usize> = drafts.iter().map(|d| d.token).collect();
+        let Some(at) = tokens.last_chunk().and_then(|end| self.last.get(end)) else { return vec![] };
+        let (best, same) = self.longest(&tokens, *at);
+        if same < SURE || best + most > self.tokens.len() {
             return vec![];
         }
-        self.kind = [6, 12, 24].iter().filter(|&&least| same >= least).count();
-        let (tried, right) = self.seen[self.kind];
-        let sure = (right + RATES[self.kind] * BELIEF) / (tried + BELIEF);
-        self.tokens[best..n.min(best + most)].iter().map(|&token| Draft { token, odds: vec![(token, 1.0)], sure }).collect()
+        copied(&self.tokens[best..best + most])
     }
 
-    /// Of the last draft `tried` tokens were tried, and the first `right` of them kept.
-    pub fn learn(&mut self, tried: usize, right: usize) {
-        let seen = &mut self.seen[self.kind];
-        // those after the first wrong one say nothing
-        *seen = (seen.0 + tried.min(right + 1) as f32, seen.1 + right as f32);
-        if seen.0 > 200.0 {
-            *seen = (seen.0 / 2.0, seen.1 / 2.0);
+    /// Tokens that may come next, for a pass without the drafter: a wide one if the match is long. With a drafter there are none,
+    /// unless copies were right for long enough.
+    pub fn draft(&self, drafter: bool) -> Vec<Draft> {
+        let (best, same) = self.longest(&[], self.before.last().copied().unwrap_or(0));
+        let there = &self.tokens[best..];
+        let wide = same >= SURE && there.len() >= WIDE - 1;
+        if same < LEAST || drafter && !(wide && self.row >= ROW) {
+            return vec![];
         }
+        copied(&there[..there.len().min(if wide { WIDE } else { MAXT } - 1)])
+    }
+
+    /// `right` of the pass's `drafts` were kept.
+    pub fn learn(&mut self, drafts: usize, right: usize) {
+        self.row = if drafts == WIDE - 1 && right == drafts { self.row + 1 } else { 0 };
     }
 }
 
-/// How many drafts will be kept, on average.
-pub fn expected(drafts: &[Draft]) -> f32 {
-    let mut chance = 1.0;
-    drafts.iter().map(|d| { chance *= d.sure; chance }).sum()
-}
-
-/// As many of them as a pass can take: a wide one takes WIDE_COST as long, so the tokens beyond MAXT must be worth it.
-pub fn fitting(mut drafts: Vec<Draft>) -> Vec<Draft> {
-    const WIDE_COST: f32 = 1.65;
-    let few = 1.0 + expected(&drafts[..drafts.len().min(MAXT - 1)]);
-    if drafts.len() + 1 < WIDE || 1.0 + expected(&drafts) < few * WIDE_COST {
-        drafts.truncate(MAXT - 1);
-    }
-    drafts
+fn copied(tokens: &[usize]) -> Vec<Draft> {
+    tokens.iter().map(|&token| Draft { token, odds: vec![(token, 1.0)], sure: 1.0 }).collect()
 }
 
 #[cfg(test)]
@@ -98,25 +99,44 @@ mod tests {
     #[test]
     fn copies_what_came_after_the_longest_match() {
         let mut c = Copies::new();
-        let next = |c: &mut Copies| c.draft(3).iter().map(|d| d.token).collect::<Vec<_>>();
+        let next = |c: &Copies| c.draft(false).iter().take(3).map(|d| d.token).collect::<Vec<_>>();
         c.extend(&[1, 2, 3, 4, 50, 51, 52, 9, 2, 3, 4, 60, 61, 62, 1, 2, 3]);
-        assert_eq!(next(&mut c), [4, 50, 51]);
+        assert_eq!(next(&c), [4, 50, 51]);
         c.extend(&[4]);
         // the later place has only three equal tokens, the earlier one four
-        assert_eq!(next(&mut c), [50, 51, 52]);
+        assert_eq!(next(&c), [50, 51, 52]);
         c.extend(&[7]);
-        assert!(next(&mut c).is_empty());
+        assert!(next(&c).is_empty());
         // a repetition may go on into itself
         c.extend(&[5, 5, 5, 5, 5]);
-        assert_eq!(next(&mut c), [5]);
+        assert_eq!(next(&c), [5]);
     }
 
     #[test]
-    fn learns_how_sure_it_can_be() {
+    fn goes_on_after_drafts_that_agree() {
         let mut c = Copies::new();
-        c.extend(&[1, 2, 3, 4, 1, 2, 3]);
-        let before = c.draft(1)[0].sure;
-        (0..50).for_each(|_| c.learn(1, 0));
-        assert!(before == RATES[0] && c.draft(1)[0].sure < 0.1);
+        c.extend(&(0..40).collect::<Vec<_>>());
+        c.extend(&[90, 91, 6, 7, 8, 9, 10]);
+        let drafts = |from: usize| (from..from + 7).map(|token| Draft { token, odds: vec![], sure: 1.0 }).collect::<Vec<_>>();
+        let next = |c: &Copies, d: Vec<Draft>| c.further(&d).iter().map(|d| d.token).collect::<Vec<_>>();
+        assert_eq!(next(&c, drafts(11)), (18..26).collect::<Vec<_>>());
+        // the token before them is another one there
+        assert!(next(&c, drafts(12)).is_empty());
+        // too little comes after
+        c.extend(&[32]);
+        assert!(next(&c, drafts(33)).is_empty());
+    }
+
+    #[test]
+    fn leaves_the_drafter_out_after_wide_passes() {
+        let mut c = Copies::new();
+        c.extend(&(0..60).chain(0..20).collect::<Vec<_>>());
+        assert!(c.draft(false).len() == 15 && c.draft(true).is_empty());
+        c.learn(15, 15);
+        assert!(c.draft(true).is_empty());
+        c.learn(15, 15);
+        assert_eq!(c.draft(true)[0].token, 20);
+        c.learn(15, 14);
+        assert!(c.draft(true).is_empty());
     }
 }

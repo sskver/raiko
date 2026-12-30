@@ -215,6 +215,44 @@ late. How far a match can be trusted is learned from the text. Temperature 0, to
 
 A pass of 8 tokens takes 19 ms, so 420 is the most there is. Longer passes would be next.
 
+### Copies on real work
+
+The prompts above were made up, and flattered copies. 15 steps from real sessions of an agent (27,000 to 59,000 tokens before them), 7 in
+which it edits a file and 8 others, up to 500 tokens each. `raiko walk` on what was written there at temperature 1; at the same
+places, tokens kept of 7:
+
+| equal tokens before | edit: copy | edit: DSpine 2 | other: copy | other: DSpine 2 |
+|---|---|---|---|---|
+| 3 to 5 | 1.65 | 3.87 | 1.40 | 3.63 |
+| 6 to 11 | 3.71 | 5.18 | 2.55 | 4.90 |
+| 12 to 19 | 5.04 | 6.32 | 3.28 | 5.06 |
+| 20 to 31 | 4.31 | 6.13 | 2.16 | 4.99 |
+
+**The drafter keeps more, however long the match.** Rules worked out on the same texts, tok/s for edit / other, the second pair if all
+wrong extensions that may happen do:
+
+| | | |
+|---|---|---|
+| drafter only | 247.9 / 240.9 | |
+| a copy instead from 6, 12, 20 equal tokens | 238 / 223, 244 / 237, 245 / 240 | |
+| 8 copied tokens after the drafter's 7, from 8 equal tokens (its 7 count) | 250.7 / 240.3 | 248.4 / 238.4 |
+| from 12 | 249.5 / 240.9 | 248.3 / 239.8 |
+| from 12, and no drafter after a wide pass that was all right | 247.4 / 240.4 | 246.3 / 239.5 |
+
+So: copies come after the drafter's 7 if 12 tokens are equal, and the drafter is left out only after two wide passes in a row were all
+right, until one is not. That happens where a whole file is written again. The learned rates are gone. Measured, temperature 0, the
+same texts token for token:
+
+| tok/s | before | no copies | now |
+|---|---|---|---|
+| real, edits a file | 281.0 | 282.4 | **286.6** |
+| real, others | 263.2 | **270.4** | 269.3 |
+| whole file again (2 made up prompts) | 657, 516 | | 654, 514 |
+| all 13 made up prompts | 289.3 | | 290.7 |
+
+The 7 edits had 40 longer passes, which kept 197 copied tokens (4.9 each); the 8 others 22 and 78 (3.5 each). 5 passes went without the
+drafter. One run each: differences below a percent say little.
+
 ## Three drafters
 
 All are DFlash 2 with the same files and settings, so they load as they are. tok/s, copies on:

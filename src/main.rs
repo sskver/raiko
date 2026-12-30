@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use cache::Cache;
 use copy::Copies;
@@ -66,6 +66,9 @@ raiko stamps MODEL IDS [-t SIZES]     the clock at each step of some kernels, in
 raiko walk MODEL TEXTS -d DRAFTER
                                       drafts at every token of texts that the model wrote, each the prompt's length and then
                                       all tokens, for walk.py: what a way to use drafts is worth, the same every time
+raiko work MODEL IDS:IDS -d DRAFTER [-n TOKENS]
+                                      the benchmark: writes after each prompt three times, and tells the medians, how long the passes
+                                      are, and where the time goes
 raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
 raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects that to cost drafts
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
@@ -90,7 +93,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
@@ -169,13 +172,18 @@ fn main() -> Result<()> {
             if cmd == "undo" {
                 return check::undo(&mut e, ids);
             }
+            if cmd == "work" {
+                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy, watch: false };
+                return work(&mut e, &m, &prompts, &mut o, spine.as_ref());
+            }
             if cmd == "run" {
-                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy };
+                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy, watch: false };
                 let (mut tokens, mut time) = (0, 0.0);
                 for prompt in &prompts {
-                    let (n, t) = generate(&mut e, &m, prompt, &mut o, spine.as_ref(), &mut cache)?;
-                    tokens += n;
-                    time += t;
+                    let w = generate(&mut e, &m, prompt, &mut o, spine.as_ref(), &mut cache)?;
+                    println!("{}", w.text.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+                    tokens += w.tokens;
+                    time += w.time;
                 }
                 eprintln!("all: wrote {tokens} at {:.1} tok/s", tokens as f64 / time);
                 return Ok(());
@@ -276,6 +284,64 @@ const ANSWER: usize = 5;
 /// Drafts end where all of them together are kept less often. Between 0.2 and 0.4 it hardly matters.
 const LEAST: f32 = 0.3;
 
+struct Written {
+    text: Vec<usize>,
+    /// the first one is from reading
+    tokens: usize,
+    time: f64,
+    rounds: Vec<Round>,
+}
+struct Round {
+    /// tokens in the pass
+    size: usize,
+    /// drafting, launching the pass, waiting for its logits, and choosing
+    ms: [f64; 4],
+    /// the GPU, from the first to the last thing of the drafts and of the pass
+    busy: [f64; 2],
+}
+
+/// The benchmark. A prompt is read once and written after three times, and once more to ask the GPU.
+fn work(e: &mut Engine, m: &Model, prompts: &[Vec<usize>], o: &mut Options, spine: Option<&Spine>) -> Result<()> {
+    const RUNS: usize = 3;
+    let seed = o.sampler.seed;
+    let mut cache = Some(Cache::new(&e.gpu, Place::Ram, 8_000_000_000));
+    let (mut tokens, mut time, mut most, mut least) = (0, 0.0, 0.0, 0.0);
+    let (mut rounds, mut watched) = (vec![], vec![]);
+    for prompt in prompts {
+        let mut runs = vec![];
+        for run in 0..=RUNS {
+            (o.watch, o.sampler.seed) = (run == RUNS, seed);
+            runs.push(generate(e, m, prompt, o, spine, &mut cache)?);
+        }
+        ensure!(runs.iter().all(|r| r.text == runs[0].text), "the runs differ in their texts");
+        watched.extend(runs.pop().unwrap().rounds);
+        runs.sort_by(|a, b| a.time.total_cmp(&b.time));
+        (least, most) = (least + runs[0].time, most + runs[RUNS - 1].time);
+        let median = runs.swap_remove(RUNS / 2);
+        println!("after {:>6}: {:>4} tokens at {:.1} tok/s", prompt.len(), median.tokens, median.tokens as f64 / median.time);
+        (tokens, time) = (tokens + median.tokens, time + median.time);
+        rounds.extend(median.rounds);
+    }
+    let speed = |time: f64| tokens as f64 / time;
+    println!("all: {tokens} tokens at {:.1} tok/s, {:.1} to {:.1}", speed(time), speed(most), speed(least));
+    println!("{} rounds. tokens in the pass, rounds, share of them, ms for the pass, for the round, share of the time", rounds.len());
+    for size in 1..=shape::WIDE {
+        let of: Vec<_> = rounds.iter().filter(|r| r.size == size).collect();
+        if !of.is_empty() {
+            let (n, all) = (of.len() as f64, of.iter().flat_map(|r| r.ms).sum::<f64>());
+            let pass = of.iter().map(|r| r.ms[1] + r.ms[2]).sum::<f64>();
+            let share = n / rounds.len() as f64;
+            println!("  {size:>2} {n:>5} {:>5.1}% {:>6.2} {:>6.2} {:>5.1}%", share * 1e2, pass / n, all / n, all / time / 10.0);
+        }
+    }
+    let mean = |of: &[Round], f: &dyn Fn(&Round) -> f64| of.iter().map(f).sum::<f64>() / of.len() as f64;
+    let [draft, launch, wait, choose] = [0, 1, 2, 3].map(|i| mean(&rounds, &|r| r.ms[i]));
+    println!("a round: drafts {draft:.3} ms, launching the pass {launch:.3}, waiting for it {wait:.3}, choosing {choose:.3}; all {:.3}", time * 1e3 / rounds.len() as f64);
+    let (d, p) = (mean(&watched, &|r| r.busy[0]), mean(&watched, &|r| r.busy[1]));
+    println!("the GPU, from first to last: drafts {d:.3} ms, pass {p:.3}");
+    Ok(())
+}
+
 struct Options {
     n: usize,
     sampler: Sampler,
@@ -285,13 +351,15 @@ struct Options {
     likeliest: bool,
     /// go on after the end of the text
     endless: bool,
+    /// ask the GPU how long it was busy
+    watch: bool,
     /// read the prompt in short passes, as text is written
     slow: bool,
     /// draft what came after the same words before
     copy: bool,
 }
 
-fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine: Option<&Spine>, cache: &mut Option<Cache>) -> Result<(usize, f64)> {
+fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine: Option<&Spine>, cache: &mut Option<Cache>) -> Result<Written> {
     let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
     let picks = o.sampler.top_k.max(1);
     let start = Instant::now();
@@ -315,24 +383,42 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine:
         c.extend(&out);
         c
     });
-    let (mut usual, mut copied) = (if spine.is_some() { 2.0 } else { 0.5 }, (0, 0, 0));
+    // passes with the drafter's and copied drafts after them, and how many of the latter were kept
+    let (mut extended, mut further) = (0, 0);
+    let mut copied = (0, 0, 0);
+    let gpu = e.gpu.clone();
+    let watched = |f: &mut dyn FnMut() -> Result<()>| if o.watch { gpu.time(f) } else { f().map(|_| 0.0) };
+    let mut rounds = vec![];
     while out.len() < o.n && (o.endless || !out.contains(&end)) {
         let pass = Instant::now();
         let anchor = out[out.len() - 1];
-        let mut drafts = copies.as_mut().map_or(vec![], |c| copy::fitting(c.draft(shape::WIDE - 1)));
-        // the drafter takes time, so it is only asked if it promises more
-        let copy = copy::expected(&drafts) > usual;
-        if !copy {
-            drafts.clear();
-        }
+        let mut drafts = copies.as_ref().map_or(vec![], |c| c.draft(spine.is_some()));
+        let copy = !drafts.is_empty();
+        let mut busy = [0.0; 2];
+        let mut laps = vec![pass.elapsed()];
         if let Some(s) = spine.filter(|_| !copy) {
             let least = o.sure.unwrap_or(LEAST);
-            drafts = s.drafts(e, anchor, How { sampler: &mut o.sampler, likeliest: o.likeliest, least, told: &[] })?;
+            let (sampler, likeliest) = (&mut o.sampler, o.likeliest);
+            busy[0] = watched(&mut || {
+                drafts = s.drafts(e, anchor, How { sampler: &mut *sampler, likeliest, least, told: &[] })?;
+                Ok(())
+            })?;
             drafting += pass.elapsed().as_secs_f64();
+            let more = copies.as_ref().filter(|_| drafts.len() == shape::SPINE_ROWS).map_or(vec![], |c| c.further(&drafts));
+            extended += !more.is_empty() as usize;
+            drafts.extend(more);
         }
         let tokens: Vec<usize> = std::iter::once(anchor).chain(drafts.iter().map(|d| d.token)).collect();
-        e.forward(&tokens, tokens.len(), None, None)?;
-        let rows: Vec<_> = e.top(tokens.len(), picks)?.iter().map(|best| o.sampler.target(best)).collect();
+        let mut best = vec![];
+        busy[1] = watched(&mut || {
+            laps.push(pass.elapsed());
+            e.forward(&tokens, tokens.len(), None, None)?;
+            laps.push(pass.elapsed());
+            best = e.top(tokens.len(), picks)?;
+            laps.push(pass.elapsed());
+            Ok(())
+        })?;
+        let rows: Vec<_> = best.iter().map(|best| o.sampler.target(best)).collect();
         let mut new = o.sampler.verify(&drafts, &rows);
         if let Some(i) = new.iter().position(|t| *t == end).filter(|_| !o.endless) {
             // what was drafted after the end is not part of the conversation
@@ -343,17 +429,18 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine:
         if copy {
             copied = (copied.0 + 1, copied.1 + drafts.len(), copied.2 + right);
         } else if spine.is_some() {
-            usual += (right as f32 - usual) * 0.05;
+            further += right.saturating_sub(shape::SPINE_ROWS);
         }
         if let Some(c) = &mut copies {
-            if copy {
-                c.learn(drafts.len(), right);
-            }
+            c.learn(drafts.len(), right);
             c.extend(&new);
         }
         drafted += drafts.len();
         kept[new.len() - 1] += 1;
         out.extend(new);
+        laps.push(pass.elapsed());
+        let ms = |i: usize| laps[i].as_secs_f64() * 1e3;
+        rounds.push(Round { size: tokens.len(), ms: [ms(1), ms(2) - ms(1), ms(3) - ms(2), ms(4) - ms(3)], busy: busy.map(f64::from) });
     }
     let wrote = start.elapsed().as_secs_f64();
     let mut kept_note = String::new();
@@ -367,17 +454,19 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine:
     if !o.endless {
         out.truncate(out.iter().position(|t| *t == end).map_or(out.len(), |i| i + 1));
     }
-    println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
     let new = prompt.len() - known;
     eprintln!("read {new} at {:.0} tok/s, {:.0} ms; wrote {n} at {:.1} tok/s{kept_note}", new as f64 / read, read * 1e3, n as f64 / wrote);
     eprintln!(
         "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
         wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
     );
+    if extended > 0 {
+        eprintln!("  copied after the drafter's in {extended} passes: {further} kept");
+    }
     if copied.0 > 0 {
         eprintln!("  copied in {} passes: {} drafts, {} kept", copied.0, copied.1, copied.2);
     }
-    Ok((n, wrote))
+    Ok(Written { text: out, tokens: n, time: wrote, rounds })
 }
 
 fn argmax(v: &[f32]) -> usize {
