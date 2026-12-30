@@ -330,6 +330,27 @@ much, because real rounds start right after a draft that was wrong.
 Real writing: at temperature 0 all 10 prompts give the text that raiko writes without drafts, with either drafter. 4 agent prompts
 246 (incoai) and 280 tok/s (DSpine2), 6 chat prompts 249 and 235. At temperature 1 DSpine2 writes 273 and 234. Peak 30.2 GB.
 
+**Is something wrong with chat?** DSpine2 gains 30% on agent prompts and next to nothing in chat. All checks so far gave Tencent's
+code the inputs that raiko made, so a wrong input would not have shown. Two tests, both with Tencent's code in f32:
+
+- *Each input broken on purpose* (agent / chat, tokens a pass): hidden of 5 tokens before -19 / -7%, the 5 mixer inputs -10 / -17%,
+  the last three inputs -10 / -16%, those three reversed -2 / -8%, states of 5 tokens before -2 / -3%, transposed -12 / -15%,
+  heads mixed up -8 / -12%, no states -4 / -6% (Tencent's report: 4.5% in chat), values shuffled -24 / -29%. Each one counts, and
+  nothing is better than what raiko gives.
+- *The original weights* (bf16, computed in f32, the layers of Hugging Face's transformers) over the same tokens, 14 texts.
+  The inputs mostly differ by 8 to 27% in chat (one by 38%), by up to 50% in one agent text; it starts at 1% with the first tokens and is
+  largest at single tokens, as the 4 bits of our model would do. Drafts from either (tokens a pass, places at every fifth token):
+
+| | raiko's inputs | the original's | the original's, judged by its odds |
+|---|---|---|---|
+| chat, thinking | 3.485 | 3.450 | 3.480 |
+| chat, no thinking | 3.877 | 3.877 | 3.959 |
+| agent | 5.956 | 5.887 | 6.037 |
+
+So the inputs are right, and 4 bits cost at most some 2%. The texts are raiko's, not the original's. Benchmarks at temperature 0, all
+7 drafts, the first 400 to 500 tokens of each answer: GSM8K 5.48 (10 prompts), MT-Bench (40) 3.26 thinking and 3.04 not. Tencent reports
+5.76 (math) and 3.96 (chat), counted at fixed places; writing gives some 10% less.
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.
