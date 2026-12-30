@@ -29,8 +29,8 @@ pub struct Options {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
-    /// the effort to use for "medium", which the model does not have
-    pub medium: &'static str,
+    /// for requests that think and name no effort, or "medium", which the model does not have
+    pub effort: &'static str,
 }
 
 struct Server<'a> {
@@ -91,14 +91,13 @@ impl Server<'_> {
             return reply.json(401, &error("authentication_error", "wrong or missing API key"));
         }
         match (&call.method[..], &call.path[..]) {
-            ("GET", "/v1/models") => {
-                let model = json!({"type": "model", "id": "raiko", "display_name": "Qwen4-35B-A3B on raiko", "max_input_tokens": self.context, "created_at": "2026-01-01T00:00:00Z"});
-                reply.json(200, &json!({"data": [model], "has_more": false, "first_id": "raiko", "last_id": "raiko"}))
-            }
+            ("GET", "/v1/models") => reply.json(200, &json!({"data": [self.model("raiko")], "has_more": false, "first_id": "raiko", "last_id": "raiko"})),
+            // there is only one, whatever a client calls it
+            ("GET", path) if let Some(name) = path.strip_prefix("/v1/models/") => reply.json(200, &self.model(name)),
             ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
                 let read = serde_json::from_slice(&call.body).context("the request is not JSON").and_then(|v| Request::new(&v)).map(|mut r| {
-                    if r.asked.as_deref() == Some("medium") {
-                        r.effort = self.o.medium;
+                    if r.effort != "off" && matches!(r.asked.as_deref(), None | Some("medium")) {
+                        r.effort = self.o.effort;
                     }
                     r
                 });
@@ -117,6 +116,23 @@ impl Server<'_> {
 
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the model can do, in Anthropic's words. "medium" and "max" work too, but as other efforts.
+    fn model(&self, id: &str) -> Value {
+        let is = |supported: bool| json!({"supported": supported});
+        let (yes, no) = (is(true), is(false));
+        json!({
+            "type": "model", "id": id, "display_name": "Qwen4-35B-A3B on raiko", "created_at": "1970-01-01T00:00:00Z",
+            "lifecycle": "active", "deprecated_at": null, "retires_at": null, "line": null,
+            "max_input_tokens": self.context - 1, "max_tokens": self.context - 1,
+            "capabilities": {
+                "effort": {"supported": true, "low": yes, "medium": no, "high": yes, "xhigh": yes, "max": no},
+                "thinking": {"supported": true, "types": {"adaptive": yes, "enabled": yes, "disabled": yes, "between_tools": yes}},
+                "image_input": no, "pdf_input": no, "batch": no, "citations": no, "code_execution": no, "structured_outputs": no,
+                "context_management": no, "server_tools": {"supported": false, "web_search": no, "code_execution": no},
+            },
+        })
     }
 
     fn message(&self, r: &Request, prompt: Vec<usize>, reply: &mut Reply) -> Sent<()> {

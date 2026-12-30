@@ -348,7 +348,8 @@ impl Memory {
 
 /// The model knows off, low, high and xhigh. Thinking is off unless asked for, as with Anthropic.
 fn effort(r: &Value) -> Result<&'static str> {
-    if matches!(r["thinking"]["type"].as_str(), None | Some("disabled")) {
+    // between_tools: only short notes between calls, which the model writes as text
+    if matches!(r["thinking"]["type"].as_str(), None | Some("disabled" | "between_tools")) {
         return Ok("off");
     }
     Ok(match r["output_config"]["effort"].as_str() {

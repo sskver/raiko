@@ -56,11 +56,11 @@ many a long pass takes, [--profile yes], what those spend their time on, and [-k
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
 raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
-               [--medium low|high|xhigh] [--stats yes]
+               [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
-                                      of RAM if not told otherwise. --medium: the effort to
-                                      take for `medium`, high if not told. --turn: with several
+                                      of RAM if not told otherwise. --effort: for requests
+                                      that name none, or `medium`, which the model does not have; high if not told. --turn: with several
                                       requests at once each is written for so long, then the next, N of them at the most (4);
                                       0, if not told, writes each to its end. --thoughts:
                                       ends thoughts after N tokens (28000), or three quarters of max_tokens, so that there is
@@ -235,7 +235,7 @@ fn main() -> Result<()> {
             let (mut host, mut port, mut key, mut mock, mut context) = ("127.0.0.1", 8090u16, None, false, 131072);
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
-            let (mut stats, mut medium) = (false, "high");
+            let (mut stats, mut effort) = (false, "high");
             let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
             for o in rest.chunks(2) {
                 match o {
@@ -248,7 +248,7 @@ fn main() -> Result<()> {
                     ["-d", v] => drafter = Some(*v),
                     ["-s", v] => sure = Some(v.parse().context("-s")?),
                     ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
-                    ["--medium", v] => medium = ["low", "high", "xhigh"].into_iter().find(|e| e == v).context("--medium low, high or xhigh")?,
+                    ["--effort", v] => effort = ["low", "high", "xhigh"].into_iter().find(|e| e == v).context("--effort low, high or xhigh")?,
                     ["--turn", v] => turn = v.parse::<f64>().context("--turn")?,
                     ["--parallel", v] => parallel = v.parse::<usize>().context("--parallel")?,
                     ["--thoughts", v] => thoughts = v.parse::<usize>().context("--thoughts")?,
@@ -273,7 +273,7 @@ fn main() -> Result<()> {
             };
             let options = |g: &gguf::Gguf| {
                 let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
-                let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, medium };
+                let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, effort };
                 look::say("server", &format!("unless a request says otherwise: temperature {}, top_p {}, top_k {}", o.temperature, o.top_p, o.top_k));
                 o
             };
