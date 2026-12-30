@@ -117,7 +117,8 @@ pub fn generate(
     e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine: Option<&Spine>, cache: &mut Option<Cache>, tell: &mut dyn FnMut(News) -> bool,
 ) -> Result<Option<Written>> {
     let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
-    let picks = o.sampler.top_k.max(1);
+    // without chance only the best one counts, and the 4-bit head is surer of one than of twenty
+    let picks = if o.sampler.temperature > 0.0 { o.sampler.top_k.max(1) } else { 1 };
     let start = Instant::now();
     let mut marks = o.marks.clone();
     marks.push(prompt.len().saturating_sub(ANSWER));
