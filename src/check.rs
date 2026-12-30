@@ -802,7 +802,7 @@ pub fn replay(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
 
 /// The time at the places of a kernel that call `stamp`, for all blocks of all its launches in a pass. The pass before kept all
 /// its tokens, so recurrent states have a log to learn from.
-pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
+pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize, spine: Option<&Spine>) -> Result<()> {
     const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/stamps.ptx"));
     const ROW: usize = 16;
     const MHZ: f64 = 1380.0;
@@ -811,18 +811,27 @@ pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     e.forward(&prompt[n..n + t], t, None, None)?;
-    let all = gpu.record(|| e.forward(&prompt[n + t..n + 2 * t], t, None, None))?;
+    let mut all = gpu.record(|| e.forward(&prompt[n + t..n + 2 * t], t, None, None))?;
+    if let Some(spine) = spine {
+        let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
+        all.extend(gpu.record(|| spine.drafts(e, prompt[n + 2 * t], How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] }).map(|_| ()))?);
+    }
     let modules = [gpu.module(PTX, Some(64))?, gpu.module(PTX, Some(128))?];
     for (kind, places) in [
         ("mix", &["", "start", "first weight", "last weight", "inputs", "met", "rounded", "down done", "GRID", "low done", "GRID", "low here", "up done", "end"][..]),
         ("route", &["", "start", "first weight", "last weight", "rows done", "last: all in", "last: picked", "last: end"]),
         ("recurrent", &["", "start", "state here", "conv done", "gates done", "factors", "tokens done", "GRID", "end"]),
+        ("spine_look", &["", "start", "queries", "keys here", "scores", "weights", "values here", "end"]),
     ] {
         // as in engine.rs
         let module = &modules[(kind != "mix") as usize];
-        let (kernel, stamps) = (module.kernel(&format!("{kind}_{t}"))?, module.global("STAMPS")?);
+        let name = if kind.starts_with("spine") { kind.to_string() } else { format!("{kind}_{t}") };
+        if !all.iter().any(|l| l.name == name) {
+            continue;
+        }
+        let (kernel, stamps) = (module.kernel(&name)?, module.global("STAMPS")?);
         let mut launches = vec![];
-        for l in all.iter().filter(|l| l.name == format!("{kind}_{t}")) {
+        for l in all.iter().filter(|l| l.name == name) {
             stamps.clear()?;
             // SAFETY: the same kernel with the same arguments
             unsafe { kernel.launch(l.blocks, l.block, l.shared, &l.args)? };
@@ -841,7 +850,14 @@ pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
         let mut seen: Vec<Vec<[f64; 4]>> = vec![vec![]; places.len()];
         let mut late = 0;
         for blocks in &launches {
-            let time = |r: &Vec<u64>, i: usize| us(r, i) + zero[&r[0]];
+            // all go on from a grid barrier at the same time, and that is closer than the timer
+            let met = places.iter().position(|p| *p == "GRID");
+            let middle = met.map_or(0.0, |g| {
+                let mut at: Vec<f64> = blocks.iter().map(|r| us(r, g) + zero[&r[0]]).collect();
+                at.sort_by(f64::total_cmp);
+                at[at.len() / 2]
+            });
+            let time = |r: &Vec<u64>, i: usize| us(r, i) + met.map_or(zero[&r[0]], |g| middle - us(r, g));
             let first = blocks.iter().map(|r| time(r, 1)).fold(f64::INFINITY, f64::min);
             for (i, seen) in seen.iter_mut().enumerate().skip(1) {
                 let mut at: Vec<f64> = blocks.iter().filter(|r| r[i] > 0).map(|r| time(r, i) - first).collect();
@@ -982,6 +998,19 @@ pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
     let start = std::time::Instant::now();
     (0..TIMES).try_for_each(|_| draft())?;
     let whole = start.elapsed().as_secs_f32() * 1e3 / TIMES as f32;
+    // the matrices they read
+    let mut bytes = std::collections::HashMap::<String, usize>::new();
+    for l in gpu.record(&mut draft)? {
+        let mut parts = l.name.split('_');
+        let (kind, after) = (parts.next().unwrap_or(""), l.name.contains("after"));
+        if let ("dense" | "coarse", Some(width)) = (kind, parts.find_map(|p| p.parse::<usize>().ok())) {
+            let values = l.args[5 + after as usize] as usize * width;
+            *bytes.entry(format!("{} in {}", l.name, l.blocks)).or_default() += values / if kind == "coarse" { 2 } else { 1 } + values / 16;
+        } else if l.name == "spine_dense_1" {
+            // bf16
+            *bytes.entry(format!("{} in {}", l.name, l.blocks)).or_default() += (l.args[4] * l.args[5]) as usize * 2;
+        }
+    }
     let mut rows: Vec<(String, usize, f32)> = vec![];
     for _ in 0..TIMES {
         for (name, ms) in gpu.watch(&mut draft)? {
@@ -992,9 +1021,10 @@ pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
         }
     }
     rows.sort_by(|a, b| b.2.total_cmp(&a.2));
-    println!("a draft that ends below {least}: ms, times, us each; kernels with their blocks");
+    println!("a draft that ends below {least}: ms, of which reading matrices at 880 GB/s, and the rest; times, us each; kernels with their blocks");
     for (name, count, ms) in &rows {
-        println!("  {:>7.3} {:>4} {:>7.1}  {name}", ms / TIMES as f32, count / TIMES, ms * 1e3 / *count as f32);
+        let (all, read) = (ms / TIMES as f32, bytes.get(name).map_or(0.0, |b| *b as f32 / 880e6));
+        println!("  {all:>7.3} {read:>6.3} {:>6.3} {:>4} {:>7.1}  {name}", all - read, count / TIMES, ms * 1e3 / *count as f32);
     }
     println!("  {:>7.3} {:>4}  watched; not watched {whole:.3}", rows.iter().map(|r| r.2).sum::<f32>() / TIMES as f32, rows.iter().map(|r| r.1).sum::<usize>() / TIMES);
     }

@@ -575,7 +575,7 @@ impl<'a> Spine<'a> {
             }
             let chance = if greedy { -1.0 } else { sampler.chance() };
             let how = [sharp.to_bits() as u64, sampler.top_k as u64, sampler.top_p.to_bits() as u64, chance.to_bits() as u64, told.get(s).map_or(u32::MAX, |t| *t as u32) as u64, self.kept.ptr + (s * SPINE_SURE * 4) as u64, least.to_bits() as u64];
-            self.run("spine_draw", 1, 256, SPINE_BEST * 8 + 32, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
+            self.run("spine_draw", 1, 256, SPINE_BEST * 8 + SPINE_CANDIDATES * 4, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
         }
         self.gpu.sync()?;
         let out = self.b["out"].read_f32((ROWS + 1) * SPINE_OUT)?;

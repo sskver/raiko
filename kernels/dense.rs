@@ -10,9 +10,10 @@ use crate::volta::*;
 /// Bytes one warp loads at once.
 const CHUNK: usize = 512;
 
+/// P: R * T or the next power of two: so many sums over the lanes are made together.
 /// CHUNKS: the width in chunks. Width 256 is `half`: a warp takes two rows, 16 lanes each.
 #[inline(always)]
-unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize>(
+unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P: usize>(
     half: bool,
     q: *const u32,
     d: *const u16,
@@ -57,7 +58,7 @@ unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize>(
                 }
                 r += 1;
             }
-            let mut acc = [[0f32; T]; R];
+            let mut acc = [0f32; P]; // [R][T]
             let mut c = 0;
             while c < CHUNKS {
                 let mut k = 0;
@@ -68,23 +69,16 @@ unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize>(
                     while r < R {
                         let w = w[r][c];
                         let sum = dot4(w[0], v[0], dot4(w[1], v[1], dot4(w[2], v[2], dot4(w[3], v[3], 0))));
-                        acc[r][k] = fma(s[r][c] * vs, sum as f32, acc[r][k]);
+                        acc[r * T + k] = fma(s[r][c] * vs, sum as f32, acc[r * T + k]);
                         r += 1;
                     }
                     k += 1;
                 }
                 c += 1;
             }
-            let mut r = 0;
-            while r < R {
-                let mut k = 0;
-                while k < T {
-                    let v = lane_sum(acc[r][k], lanes);
-                    store_if(xl == 0, y.add(k * rows + row + r * per + lane / lanes), v);
-                    k += 1;
-                }
-                r += 1;
-            }
+            let (i, v) = lane_sums(acc, lane, lanes);
+            let (r, k) = (i / T, i % T);
+            store_if(i < R * T && xl.is_multiple_of(lanes / P), y.add(k * rows + row + r * per + lane / lanes), v);
             row += blocks() * (threads() / 32) * R * per;
         }
     }
@@ -94,7 +88,7 @@ macro_rules! dense {
     ($($name:ident: $chunks:literal, $r:literal, $t:literal, $half:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32) {
-            unsafe { dense::<$chunks, $r, $t>($half, q, d, xq, xd, y, rows) }
+            unsafe { dense::<$chunks, $r, $t, { usize::next_power_of_two($r * $t) }>($half, q, d, xq, xd, y, rows) }
         }
     )*};
 }
@@ -136,7 +130,7 @@ dense! {
 /// `dense` for rows of 4 bits: a byte has a value of an even chunk above and its neighbour's of the next chunk below. Either
 /// half alone, moved up, is the value times 16 as int8. q: [rows][width / 2], d: f16 [rows][width / 32], with the 16.
 #[inline(always)]
-unsafe fn coarse<const PAIRS: usize, const CHUNKS: usize, const R: usize, const T: usize>(
+unsafe fn coarse<const PAIRS: usize, const CHUNKS: usize, const R: usize, const T: usize, const P: usize>(
     q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32,
 ) {
     unsafe {
@@ -171,7 +165,7 @@ unsafe fn coarse<const PAIRS: usize, const CHUNKS: usize, const R: usize, const 
                 }
                 r += 1;
             }
-            let mut acc = [[0f32; T]; R];
+            let mut acc = [0f32; P]; // [R][T]
             let mut c = 0;
             while c < CHUNKS {
                 let mut k = 0;
@@ -183,23 +177,16 @@ unsafe fn coarse<const PAIRS: usize, const CHUNKS: usize, const R: usize, const 
                         let w = w[r][c / 2];
                         let half = |w: u32| (if c % 2 == 0 { w } else { w << 4 }) & 0xf0f0_f0f0;
                         let sum = dot4(half(w[0]), v[0], dot4(half(w[1]), v[1], dot4(half(w[2]), v[2], dot4(half(w[3]), v[3], 0))));
-                        acc[r][k] = fma(s[r][c] * vs, sum as f32, acc[r][k]);
+                        acc[r * T + k] = fma(s[r][c] * vs, sum as f32, acc[r * T + k]);
                         r += 1;
                     }
                     k += 1;
                 }
                 c += 1;
             }
-            let mut r = 0;
-            while r < R {
-                let mut k = 0;
-                while k < T {
-                    let v = lane_sum(acc[r][k], 32);
-                    store_if(lane == 0, y.add(k * rows + row + r), v);
-                    k += 1;
-                }
-                r += 1;
-            }
+            let (i, v) = lane_sums(acc, lane, 32);
+            let (r, k) = (i / T, i % T);
+            store_if(i < R * T && lane.is_multiple_of(32 / P), y.add(k * rows + row + r), v);
             row += blocks() * (threads() / 32) * R;
         }
     }
@@ -208,7 +195,7 @@ macro_rules! coarse {
     ($($name:ident: $pairs:literal, $chunks:literal, $r:literal, $t:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32) {
-            unsafe { coarse::<$pairs, $chunks, $r, $t>(q, d, xq, xd, y, rows) }
+            unsafe { coarse::<$pairs, $chunks, $r, $t, { usize::next_power_of_two($r * $t) }>(q, d, xq, xd, y, rows) }
         }
     )*};
 }
@@ -221,7 +208,7 @@ macro_rules! coarse_after {
         ) {
             unsafe {
                 if load_u32(before) != u32::MAX {
-                    coarse::<$pairs, $chunks, $r, 1>(q, d, xq, xd, y, rows)
+                    coarse::<$pairs, $chunks, $r, 1, { usize::next_power_of_two($r) }>(q, d, xq, xd, y, rows)
                 }
             }
         }

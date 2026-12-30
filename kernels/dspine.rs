@@ -425,6 +425,7 @@ pub unsafe extern "ptx-kernel" fn spine_look(
                 i += 1;
             }
         };
+        stamp(1);
         put_f32(scores + (t / 16 * 20 + t % 16) * 4, t as u32 as f32);
         barrier();
         // which of the 16 x 16 values of a piece this lane has, the hardware tells
@@ -439,8 +440,10 @@ pub unsafe extern "ptx-kernel" fn spine_look(
             put2(queries + (r * PITCH + d) * 2, [pack(v[0], v[1]), pack(v[2], v[3])]);
             i += 1;
         }
+        stamp(2);
         fetch(keys);
         barrier();
+        stamp(3);
         let (rows, side) = (warp / 2 * 16, warp % 2);
         let mut s = [[0f32; 8]; 2];
         let mut d = 0;
@@ -460,6 +463,7 @@ pub unsafe extern "ptx-kernel" fn spine_look(
             i += 1;
         }
         barrier();
+        stamp(4);
         // four lanes a row
         let (row, first) = (t / 4, t % 4 * 16);
         let mut v = [f32::NEG_INFINITY; 16];
@@ -484,8 +488,10 @@ pub unsafe extern "ptx-kernel" fn spine_look(
         let one = t % 4 == 0 && row < QUERIES;
         store_if(one, sums.add((place + if one { row } else { 0 }) * 2), most);
         store_if(one, sums.add((place + if one { row } else { 0 }) * 2 + 1), sum);
+        stamp(5);
         fetch(values);
         barrier();
+        stamp(6);
         let mut o = [[0f32; 8]; 8];
         let mut c = 0;
         while c < CELLS / 16 {
@@ -497,14 +503,22 @@ pub unsafe extern "ptx-kernel" fn spine_look(
             }
             c += 1;
         }
+        // a lane has values all over a piece. In shared memory, where queries and cells were, they come together again: writing
+        // each to where it belongs took longer than all the rest
+        barrier();
         let mut i = 0;
         while i < 64 {
             let e = hidden(mine[i % 8]);
-            let row = rows + e / 16;
-            let live = row < QUERIES;
-            store_if(live, part.add((place + if live { row } else { 0 }) * HD + side * 128 + i / 8 * 16 + e % 16), o[i / 8][i % 8]);
+            put_f32(queries + ((rows + e / 16) * HD + side * 128 + i / 8 * 16 + e % 16) * 4, o[i / 8][i % 8]);
             i += 1;
         }
+        barrier();
+        let (mut e, end) = (t, hidden(QUERIES * HD / 4));
+        while e < end {
+            store4(part.add(place * HD + e * 4), get4_f32(queries + e * 16));
+            e += threads();
+        }
+        stamp(7);
     }
 }
 /// Finishes a head of a row: the shares, the rows up to this one, and nothing; gated, as int8. raw: [ROWS][QKV values], the
@@ -710,6 +724,34 @@ pub unsafe extern "ptx-kernel" fn spine_score(
         store_if(lane == 0, y.add(i), if live { sum } else { f32::NEG_INFINITY });
     }
 }
+
+/// A number whose order as an integer is that of the float.
+#[inline(always)]
+fn ordered(v: f32) -> u32 {
+    let bits = (v + 0.0).to_bits();
+    if bits >> 31 == 0 { bits | 1 << 31 } else { !bits }
+}
+/// How many of the `n` keys at `at` in shared memory come before number `mine`: the larger ones, and of the same the ones at
+/// lower places.
+#[inline(always)]
+unsafe fn rank(at: usize, n: usize, mine: u32) -> u32 {
+    unsafe {
+        let key = get(at + mine as usize * 4);
+        let (mut before, mut j, n, mut at) = (0u32, 0u32, times(n) as u32, at as u32);
+        while j < n {
+            let other = get4(at as usize);
+            let mut i = 0;
+            while i < 4 {
+                before += (other[i as usize] + (j + i < mine) as u32 > key) as u32;
+                i += 1;
+            }
+            j += 4;
+            at += 16;
+        }
+        before
+    }
+}
+
 /// Draws the next token from the best `top_k` candidates that make up `top_p`, or takes the best if `chance` is negative.
 /// `told`: the token that is taken instead, for tests, or u32::MAX. out: [OUT], the token, how sure the best is, how likely it is that all drafts up to this one are kept, then BEST
 /// tokens and the odds of each; before it the same of the draft before. `table`: [SURE], how often a draft at this depth is kept
@@ -727,17 +769,14 @@ pub unsafe extern "ptx-kernel" fn spine_draw(
             store_if(t == 0, out, f32::from_bits(u32::MAX));
             return;
         }
-        let small = sm + BEST * 8; // before it [BEST][score, candidate]
-        let mut v = load_f32(scores.add(t));
-        let (mut n, count) = (0, times(BEST));
-        while n < count {
-            let most = whole_block(small, lane_max(v), larger);
-            put_if(v == most, sm + n * 8 + 4, t as u32);
-            put_f32_if(t == 0, sm + n * 8, most);
-            barrier();
-            v = if get(sm + n * 8 + 4) as usize == t { f32::NEG_INFINITY } else { v };
-            n += 1;
-        }
+        // each candidate counts how many come before it, and so knows its place. Before it [BEST][score, candidate]
+        let keys = sm + BEST * 8;
+        let v = load_f32(scores.add(t));
+        put(keys + t * 4, ordered(v));
+        barrier();
+        let place = rank(keys, threads(), t as u32) as usize;
+        put_if(place < BEST, sm + place * 8, v.to_bits());
+        put_if(place < BEST, sm + place * 8 + 4, t as u32);
         barrier();
         let first = get_f32(sm);
         let mut p = [0f32; BEST];

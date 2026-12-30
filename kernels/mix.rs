@@ -139,7 +139,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             streams[c] = fma(new, get_f32(gain + (token * HC + c) * 4), streams[c]);
             c += 1;
         }
-        let mut p = 0;
+        let (mut squares, mut p) = ([0f32; 4], 0);
         while p < even / 2 {
             let e = p * THREADS + t;
             let r = fma(parts[p].1, get_f32(gain + (from(p).0 * HC + stream) * 4), parts[p].0);
@@ -147,8 +147,15 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             put_byte(xq + e, high);
             put_byte(xq + even * SLICE + e, low);
             put_f32(xs + e / 32 * 4, s);
-            put_f32(sq + e / 32 * 4, lane_sum(r * r, 32));
+            squares[p] = r * r;
             p += 1;
+        }
+        // of all tokens together: 6 swaps between lanes, not 5 for each
+        if T > 2 {
+            let (p, sum) = lane_sums(squares, lane, 32);
+            put_f32_if(p < even / 2 && lane.is_multiple_of(8), sq + (p * THREADS + t) / 32 * 4, sum);
+        } else {
+            put_f32(sq + t / 32 * 4, lane_sum(squares[0], 32));
         }
         barrier();
         stamp(6);
@@ -178,17 +185,12 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         let (i, sum) = lane_sums(v, lane, 32);
         let (l, k) = (i / (P / 2), i % (P / 2));
         store_if(k < T && lane.is_multiple_of(32 / P), a.parts.add((slice * T + k) * ROWS + row(l)), sum);
-        if hidden(warp) == 0 {
+        // the inject row, a warp a token: one warp for all of them kept the others waiting
+        if hidden(warp) < T {
             let (w, scale) = (get4(extra + lane * 16), get_f32(extra + SLICE + lane / 2 * 4));
-            let mut v = [0f32; P];
-            let mut k = 0;
-            while k < T {
-                let (high, low, s) = input(k);
-                v[k] = scale * s * dot16(w, high, low);
-                k += 1;
-            }
-            let (k, sum) = lane_sums(v, lane, 32);
-            store_if(k < T && lane.is_multiple_of(32 / P), a.parts.add((slice * T + k) * ROWS + LR + group), sum);
+            let (high, low, s) = input(token);
+            let sum = lane_sum(scale * s * dot16(w, high, low), 32);
+            store_if(lane == 0, a.parts.add((slice * T + token) * ROWS + LR + group), sum);
         }
         stamp(7);
         grid_barrier(a.counter);

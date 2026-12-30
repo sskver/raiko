@@ -62,7 +62,7 @@ raiko pairs MODEL IDS, raiko chunks MODEL IDS
 raiko passes MODEL IDS [-d DRAFTER]
                                       what the passes that write text spend their time on, or what its drafts do
 raiko replay MODEL IDS [-t SIZES]     the same passes with their kernels in another order: what does it cost that all is cold?
-raiko stamps MODEL IDS [-t SIZES]     the clock at each step of some kernels, in all their blocks
+raiko stamps MODEL IDS [-t SIZES] [-d DRAFTER]     the clock at each step of some kernels, in all their blocks
 raiko walk MODEL TEXTS -d DRAFTER
                                       drafts at every token of texts that the model wrote, each the prompt's length and then
                                       all tokens, for walk.py: what a way to use drafts is worth, the same every time
@@ -155,7 +155,7 @@ fn main() -> Result<()> {
                 return check::passes(&mut e, ids);
             }
             if cmd == "stamps" {
-                return sizes.iter().try_for_each(|t| check::stamps(&mut e, ids, *t));
+                return sizes.iter().try_for_each(|t| check::stamps(&mut e, ids, *t, spine.as_ref()));
             }
             if cmd == "replay" {
                 return sizes.iter().try_for_each(|t| check::replay(&mut e, ids, *t));

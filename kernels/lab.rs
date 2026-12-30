@@ -112,6 +112,38 @@ pub unsafe extern "ptx-kernel" fn lab_float(out: *mut f32, n: u32) {
     }
 }
 
+/// Swaps between lanes, 8 a round, with or without an addition after each.
+#[inline(always)]
+unsafe fn shuffles<const ADD: bool>(out: *mut f32, n: u32) {
+    unsafe {
+        let mut v = [0f32; 8];
+        let mut j = 0;
+        while j < 8 {
+            v[j] = (thread() * 8 + j) as f32;
+            j += 1;
+        }
+        let mut i = 0;
+        while i < n as usize {
+            let mut j = 0;
+            while j < 8 {
+                let other = value_from_lane(v[j], 1 << (j % 5));
+                v[j] = if ADD { v[j] + other } else { other };
+                j += 1;
+            }
+            i += 1;
+        }
+        keep(v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7], out);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn lab_shuffle(out: *mut f32, n: u32) {
+    unsafe { shuffles::<false>(out, n) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn lab_shuffle_add(out: *mut f32, n: u32) {
+    unsafe { shuffles::<true>(out, n) }
+}
+
 /// Reads shared memory, 16 bytes a lane or 4.
 #[inline(always)]
 unsafe fn read_shared<const SIZE: usize>(out: *mut f32, n: u32) {
@@ -127,6 +159,31 @@ unsafe fn read_shared<const SIZE: usize>(out: *mut f32, n: u32) {
                     16 => get4_f32(sm + e % 2048 * 16)[3],
                     8 => f32::from_bits(get2(sm + e % 4096 * 8)[1]),
                     _ => get_f32(sm + e % 8192 * 4),
+                };
+                j += 1;
+            }
+            i += 1;
+        }
+        keep(sum[0] + sum[1] + sum[2] + sum[3], out);
+    }
+}
+
+/// The same 8 KB of global memory again and again, from the L1 cache.
+#[inline(always)]
+unsafe fn read_l1<const SIZE: usize>(from: *const u32, out: *mut f32, n: u32) {
+    unsafe {
+        let t = thread();
+        let mut sum = [0f32; 4];
+        let mut i = 0;
+        while i < n as usize {
+            let mut j = 0;
+            while j < 4 {
+                let e = (i * 4 + j) * 32 + t;
+                sum[j] += match SIZE {
+                    16 => f32::from_bits(load4(from.byte_add(e % 512 * 16))[3]),
+                    8 => f32::from_bits(load2(from.byte_add(e % 1024 * 8))[1]),
+                    4 => load_f32(from.byte_add(e % 2048 * 4).cast()),
+                    _ => load_half(from.byte_add(e % 4096 * 2).cast()),
                 };
                 j += 1;
             }
@@ -210,6 +267,10 @@ lab! {
     lab_tensor_2(out: *mut f32, n: u32) = tensor_shared::<2>;
     lab_tensor_4(out: *mut f32, n: u32) = tensor_shared::<4>;
     lab_tensor_6(out: *mut f32, n: u32) = tensor_shared::<6>;
+    lab_l1_16(from: *const u32, out: *mut f32, n: u32) = read_l1::<16>;
+    lab_l1_8(from: *const u32, out: *mut f32, n: u32) = read_l1::<8>;
+    lab_l1_4(from: *const u32, out: *mut f32, n: u32) = read_l1::<4>;
+    lab_l1_2(from: *const u32, out: *mut f32, n: u32) = read_l1::<2>;
     lab_shared_16(out: *mut f32, n: u32) = read_shared::<16>;
     lab_shared_8(out: *mut f32, n: u32) = read_shared::<8>;
     lab_shared_4(out: *mut f32, n: u32) = read_shared::<4>;

@@ -275,6 +275,50 @@ rounded differently and the texts go other ways: 5,749 tokens instead of 5,491, 
 280.7, though passes of every size are faster. With the shares above and the times measured in each benchmark a round went from 15.69 to
 15.57 ms (0.8%); on the same tokens (`raiko passes`) a pass gained 1.7%.
 
+### What a token more costs: counted, and measured
+
+Limits, `raiko lab -k limits`: a core does 1.00 swap between lanes a clock (a warp's), and two int8 products of 4 a lane. L1 cache and
+shared memory give some 128 bytes a clock with 8 or 16 bytes a lane; L1 with 4 bytes a lane 60% of that, with 2 bytes 23%.
+
+- **dense and coarse now add up all sums of a warp together** (`lane_sums`, 16 swaps for 16 sums, not 80; the same additions in the same
+  order, so the same bits). Counted, 0.14 ms at 8 tokens for dense_2048 alone; measured 0.03, and 0.3 at 16. The swaps hid behind
+  other waits.
+- Twice the rows for each input read from shared memory: nothing. What grows is the products: 25 million for a token, 0.93 of 1.5 us.
+- **mix: one warp did the inject row for all tokens** while 31 waited; now a warp a token. And the squares of all tokens are added up
+  together. 1.77 -> 1.70 ms at 4 tokens, 2.01 -> 1.82 at 5, and nothing at 8 (2.10 -> 2.14). A pass of real work, new, old, new: 11.86,
+  11.99, 11.87 ms.
+- **No block starts late.** `raiko stamps` said so at 8 tokens because it took the clock for 1380 MHz, which it is not under load. The
+  clocks are now set by the grid barrier, from which all go on together: all blocks start within 0.4 us.
+
+mix at 8 tokens, us, the middle block: first weight 8.4, inputs rounded 10.5, down done 16.3, met 18.0, low done 20.3, met 21.8, up done
+25.7, end 26.7. For down 5.8 were measured and 3.8 counted (products 1.5, shared memory 1.9, swaps 0.4), before the inject row's change.
+
+### The kernels of a draft
+
+265 launches, 3.04 ms, of which reading matrices 0.92. (Watched, each launch takes some 1.9 us more; "the CPU, before a copy" is only
+that.)
+
+- **spine_look, 50 us five times.** Half of it was the end: each lane wrote 64 single values to places far apart. Now they meet in shared
+  memory and are written 16 bytes at a time: 41 us.
+- **spine_draw** looked for the 20 best of 256 one after the other. Now each candidate counts how many are better: 16 -> 12 us. What did
+  not work for the experts works here, for there is only one row.
+- A draft 3.04 -> 2.97 ms.
+- `raiko work`, all of today's kernels: the same 5,749 tokens, a round 15.49 -> 15.16 ms (drafts 3.33 -> 3.14, pass 12.11 -> 11.94), 276.1 -> **282.1
+  tok/s** (runs 281.5 to 283.3).
+- **Score fewer tokens?** The head takes 0.43 ms. Simulated on the walks: a token outside the list cannot be drafted, the model can still
+  write it. The list: what Qwen4 wrote and read in the logs, then what is common in code, then the lowest numbers. tok/s (tokens a
+  round):
+
+| list | 7 edits | 8 other steps | 4 Hungarian answers |
+|---|---|---|---|
+| all 248K | 247.0 (3.58) | 238.0 (3.40) | 177.0 (2.10) |
+| 64K | 250.0 (3.55) | 237.0 (3.32) | 177.4 (2.05) |
+| 100K | 249.8 (3.56) | 239.2 (3.36) | 180.1 (2.09) |
+| 131K | 248.9 (3.56) | 238.3 (3.36) | 179.6 (2.09) |
+
+  Words from a Hungarian dictionary in the list change nothing. Half to one percent for one more thing that can be wrong: not built. Two of
+  the 15 steps come from the logs that the list was made of, which flatters it a little.
+
 ## Three drafters
 
 All are DFlash 2 with the same files and settings, so they load as they are. tok/s, copies on:

@@ -149,6 +149,13 @@ fn limits(gpu: &Gpu) -> Result<()> {
             say(&format!("{what}, {threads} threads a block"), warps * per_warp * n as f64, "T/s", ms);
         }
     }
+    println!("warps' swaps between lanes, a clock and core at 1380 MHz");
+    for (name, what) in [("lab_shuffle", "alone"), ("lab_shuffle_add", "each with an addition")] {
+        let (kernel, blocks, n) = (module.kernel(name)?, 160, 20000u64);
+        // SAFETY: lab.rs's parameters
+        let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), 32 * 1024, &[out.ptr, n]) })?;
+        println!("  {what:<58} {:>7.2}", blocks as f64 * 8.0 * 8.0 * n as f64 / 80.0 / (ms as f64 * 1.38e6));
+    }
     println!("reading (GB/s)");
     for (name, bytes, what) in [("lab_shared_16", 16.0, "shared memory, 16 bytes a lane"), ("lab_shared_8", 8.0, "shared memory, 8 bytes a lane"), ("lab_shared_4", 4.0, "shared memory, 4 bytes a lane"),
         ("lab_shared_store_16", 16.0, "storing 16 bytes a lane"), ("lab_shared_store_8", 8.0, "storing 8"), ("lab_shared_store_4", 4.0, "storing 4")] {
@@ -157,6 +164,14 @@ fn limits(gpu: &Gpu) -> Result<()> {
         // SAFETY: lab.rs's parameters
         let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), 32 * 1024, &[out.ptr, n]) })?;
         say(what, (blocks * 256) as f64 * 4.0 * bytes * n as f64 * 1e3, "GB/s", ms);
+    }
+    let small = gpu.zeros(8192)?;
+    for bytes in [16, 8, 4, 2] {
+        let (kernel, blocks, n) = (module.kernel(&format!("lab_l1_{bytes}"))?, 320, 4000u64);
+        // SAFETY: lab.rs's parameters
+        let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), 0, &[small.ptr, out.ptr, n]) })?;
+        let loads = blocks as f64 * 8.0 * 4.0 * n as f64 / 80.0 / (ms as f64 * 1.38e6);
+        say(&format!("L1 cache, {bytes} bytes a lane; {loads:.2} loads of a warp a clock and core"), (blocks * 256) as f64 * 4.0 * bytes as f64 * n as f64 * 1e3, "GB/s", ms);
     }
     let memory = gpu.alloc(24 << 30)?;
     for (what, bytes, rounds, apart) in [
