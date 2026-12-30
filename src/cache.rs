@@ -51,6 +51,11 @@ fn common(a: &[usize], b: &[usize]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 
+/// Bytes of a chunk.
+fn chunk_size(e: &Engine) -> usize {
+    e.token_rows().iter().map(|r| r.1 * CHUNK).sum()
+}
+
 impl Snapshot {
     /// Are the tokens before it the first ones of `prompt`?
     fn fits(&self, prompt: &[usize]) -> bool {
@@ -107,14 +112,34 @@ impl Cache {
             s.minor &= minor;
             return Ok(());
         }
-        let rows = e.token_rows();
-        let size: usize = rows.iter().map(|r| r.1 * CHUNK).sum();
         let parts = e.state(len, e.logged);
         let state_size = parts.iter().map(|p| p.bytes).sum();
-        if len.div_ceil(CHUNK) * size + state_size > self.limit {
+        if len.div_ceil(CHUNK) * chunk_size(e) + state_size > self.limit {
             // it would push out all others and still not fit
             return Ok(());
         }
+        if !self.save_rows(e)? {
+            return Ok(());
+        }
+        let Some(state) = self.store(state_size)? else {
+            return Ok(());
+        };
+        let mut at = 0;
+        for p in &parts {
+            state.save(at, p.buffer, p.at, p.bytes)?;
+            at += p.bytes;
+        }
+        let chunks = self.live[..len.div_ceil(CHUNK)].to_vec();
+        self.snapshots.push(Snapshot { len, chunks, state, logged: e.logged, minor, used: self.clock });
+        Ok(())
+    }
+
+    /// Saves the keys and values of the conversation on the GPU as far as they are not saved yet. Says no if there is no
+    /// room for them.
+    ///
+    /// In a chunk the rows of a buffer are all together, CHUNK of them, and the buffers come in the order of `token_rows`.
+    fn save_rows(&mut self, e: &Engine) -> Result<bool> {
+        let (rows, size) = (e.token_rows(), chunk_size(e));
         for (i, want) in e.tokens.chunks(CHUNK).enumerate() {
             let mut known = self.live.get(i).map_or(0, |c| common(&c.tokens.borrow(), want));
             if known == want.len() {
@@ -126,7 +151,7 @@ impl Cache {
                 let old = self.live.split_off(i);
                 self.release(old);
                 let Some(store) = self.store(size)? else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 self.live.push(Rc::new(Chunk { tokens: vec![].into(), store }));
                 known = 0;
@@ -142,16 +167,21 @@ impl Cache {
             }
             *chunk.tokens.borrow_mut() = want.to_vec();
         }
-        let Some(state) = self.store(state_size)? else {
-            return Ok(());
-        };
-        let mut at = 0;
-        for p in &parts {
-            state.save(at, p.buffer, p.at, p.bytes)?;
-            at += p.bytes;
+        Ok(true)
+    }
+
+    /// Gets memory before anybody waits for it, for a conversation of so many tokens and the snapshots that reading it takes.
+    pub fn prepare(&mut self, e: &Engine, tokens: usize) -> Result<()> {
+        let state = e.state(0, 0).iter().map(|p| p.bytes).sum();
+        // what reading leaves on its way, at the end of the prompt, and of the answer
+        let (chunks, states) = (tokens.div_ceil(CHUNK), tokens / FAR + 2);
+        for bytes in std::iter::repeat_n(chunk_size(e), chunks).chain(std::iter::repeat_n(state, states)) {
+            if self.taken + bytes > self.limit {
+                break;
+            }
+            self.free.push(self.gpu.store(self.place, bytes)?);
+            self.taken += bytes;
         }
-        let chunks = self.live[..len.div_ceil(CHUNK)].to_vec();
-        self.snapshots.push(Snapshot { len, chunks, state, logged: e.logged, minor, used: self.clock });
         Ok(())
     }
 

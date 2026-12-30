@@ -291,7 +291,10 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
-            let cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
+            let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
+            if let Some(cache) = &mut cache {
+                cache.prepare(&e, context)?;
+            }
             look::say("engine", &format!("loaded in {:.1} s, room for {context} tokens", start.elapsed().as_secs_f32()));
             if room > 0.0 {
                 look::say("cache", &format!("up to {room} GB of RAM for conversations"));
