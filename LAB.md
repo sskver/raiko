@@ -233,6 +233,22 @@ chat at temperature 1. It stays 0.35.
 Prompts of fewer than 56 tokens are now read in short passes: 35 tokens 85 ms, not 117. At 60 the long pass is ahead, 132 ms
 against 139, at 200 it is 169 against 437.
 
+**DSpine2, before porting it** (tencent/Qwen4-35B-A3B-DSpine2-b8 of Dec 25, their MLX code on the 5080). Our model wrote texts at
+temperature 1 (top-p 0.95, top-k 20). At every fifth token both drafters gave their odds for the 7 tokens that then came, and
+the product of min(1, theirs / the model's) up to each depth is the chance that so many are kept: the same places, no dice.
+DSpine2 read raiko's own states, with all that int8 and Q4 do to them.
+
+| tokens a pass with all 7 drafts | places, texts | incoai | DSpine2 | | 90% of resampled texts |
+|---|---|---|---|---|---|
+| agent prompts with tools | 402, 12 | 4.02 | **4.80** | +19% | +7 .. +35 |
+| after 16K tokens | 189, 4 | 4.45 | **5.21** | +17% | +13 .. +22 |
+| after 60K tokens | 60, 2 | 4.21 | **5.27** | +25% | two texts only |
+| editing files | 150, 3 | 5.74 | **6.93** | +21% | +8 .. +41 |
+| chat | 240, 6 | **3.36** | 3.09 | -8% | -12 .. -4 |
+
+A pass of 8 with drafting is about 17 ms, so on agent prompts DSpine2 may take 3 ms longer to draft than incoai before nothing is
+left of the gain. Editing gains less than it looks, as copied drafts already do much of that.
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.
