@@ -493,3 +493,7 @@ pub unsafe fn put_bits_if(yes: bool, at: usize, bits: u32) {
             in(reg32) yes as u32, in(reg32) at as u32, in(reg32) bits, options(nostack));
     }
 }
+#[inline(always)]
+pub unsafe fn put_short(at: usize, v: i32) {
+    unsafe { asm!("st.shared.u16 [{}], {};", in(reg32) at as u32, in(reg16) v as u16, options(nostack)) }
+}

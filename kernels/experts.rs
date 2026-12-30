@@ -10,7 +10,7 @@
 //!   top    4 bytes for 8 groups: the f16 scale of the scales, and that of the mins
 
 use crate::dense::{bf16_row, load_bf16_row};
-use crate::shape::{DOWN_ROWS, FF, MAXT, N, NEXP as EXPERTS, PLAN, TOPK};
+use crate::shape::{DOWN_ROWS, FF, N, NEXP as EXPERTS, PLAN, TOPK, WIDE};
 use crate::volta::*;
 
 /// Rows of gate_up a warp holds at once.
@@ -31,9 +31,9 @@ struct Plan {
     jobs: i32,
     /// so that four picks can be loaded at once
     pad: [i32; PLAN - 1],
-    expert: [i32; MAXT * TOPK],
+    expert: [i32; WIDE * TOPK],
     /// [job][token]: which pick of that token it is, as token * TOPK + pick, or -1
-    pick: [[i32; MAXT]; MAXT * TOPK],
+    pick: [[i32; WIDE]; WIDE * TOPK],
 }
 
 /// One group of weights, a byte a value. Unpacked as soon as it is loaded: unpacked again for each token, the compiler
@@ -48,12 +48,21 @@ const NONE: Group = Group { q: [0; 8], scale: [0.0; 2], min: 0.0 };
 
 /// The picks of a job, one for each token, -1 if it has none. At once: one after the other, each is a wait.
 #[inline(always)]
-unsafe fn picks_of<const T: usize>(plan: *const Plan, job: usize) -> [i32; 8] {
+unsafe fn picks_of<const T: usize>(plan: *const Plan, job: usize) -> [i32; WIDE] {
     unsafe {
-        let at = (&raw const (*plan).pick).cast::<u32>().add(job * MAXT);
-        let a = load4(at);
-        let b = if T > 4 { load4(at.add(4)) } else { [0; 4] };
-        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]].map(|p| p as i32)
+        let at = (&raw const (*plan).pick).cast::<u32>().add(job * WIDE);
+        let mut picks = [-1; WIDE];
+        let mut i = 0;
+        while i < T.div_ceil(4) {
+            let four = load4(at.add(i * 4));
+            let mut k = 0;
+            while k < 4 {
+                picks[i * 4 + k] = four[k] as i32;
+                k += 1;
+            }
+            i += 1;
+        }
+        picks
     }
 }
 
@@ -108,7 +117,8 @@ fn unpack<const BITS: usize>(p: Packed) -> Group {
     }
 }
 
-/// An int8 input vector in shared memory: bytes, a scale for each 32, the sum of each 16.
+/// An int8 input vector in shared memory: bytes, a scale for each 32, the sum of each 16. In
+/// 16 bits, as 144 vectors of FF would not fit otherwise; `quantize` gives 127 at most, so a sum is 2032 at most.
 #[derive(Clone, Copy)]
 struct Input {
     q: usize,
@@ -117,7 +127,7 @@ struct Input {
 }
 /// Bytes of shared memory for a vector of `width`.
 const fn input_bytes(width: usize) -> usize {
-    width + width / 8 + width / 4
+    width + width / 8 + width / 8
 }
 #[inline(always)]
 fn input_at(at: usize, width: usize) -> Input {
@@ -130,7 +140,7 @@ unsafe fn stage(x: Input, q: *const i8, s: *const f32, t: usize) {
         let v = load4(q.add(t * 16) as *const u32);
         put4(x.q + t * 16, v);
         const ONES: u32 = 0x0101_0101;
-        put(x.sum + t * 4, dot4(v[0], ONES, dot4(v[1], ONES, dot4(v[2], ONES, dot4(v[3], ONES, 0)))) as u32);
+        put_short(x.sum + t * 2, dot4(v[0], ONES, dot4(v[1], ONES, dot4(v[2], ONES, dot4(v[3], ONES, 0)))));
         put_f32(x.s + t / 2 * 4, load_f32(s.add(t / 2)));
     }
 }
@@ -140,7 +150,8 @@ unsafe fn stage(x: Input, q: *const i8, s: *const f32, t: usize) {
 unsafe fn dot_group<const BITS: usize>(w: Group, x: Input, g: usize) -> f32 {
     unsafe {
         let (a, b) = (get4(x.q + g * 32), get4(x.q + g * 32 + 16));
-        let (sa, sb) = (get(x.sum + g * 8) as i32, get(x.sum + g * 8 + 4) as i32);
+        let both = get(x.sum + g * 4);
+        let (sa, sb) = (both as i16 as i32, both as i32 >> 16);
         let (mut p, mut q, mut i) = (0, 0, 0);
         while i < 4 {
             p = dot4(w.q[i], a[i], p);
@@ -295,20 +306,24 @@ unsafe fn route<const T: usize>(
 
         // no pick yet
         let mut i = t;
-        while i < T * TOPK * MAXT {
+        while i < T * TOPK * WIDE {
             store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(i), -1);
             i += threads();
         }
         // picks: a warp a token, lane l holds experts l + 32 i. The lower number wins a tie
-        if hidden(warp) < T {
-            let first_weight = weight;
-            let (ids, weight) = (ids + warp * TOPK * 4, weight.add(warp * TOPK));
-            pick(logits.add(warp * (EXPERTS + 1)), weight, |k, id| {
-                put(ids + k * 4, id);
-                put_bits_if(lane == 0, wanted + id as usize / 32 * 4, 1 << (id % 32));
-            });
-            let gate = read_shared_l2(logits.add(warp * (EXPERTS + 1) + EXPERTS));
-            store_if(lane == 0, first_weight.add(T * TOPK + warp), sigmoid(gate));
+        let mut round = 0;
+        while round < T.div_ceil(8) {
+            let token = round * 8 + hidden(warp);
+            if token < T {
+                let logits = logits.add(token * (EXPERTS + 1));
+                let ids = ids + token * TOPK * 4;
+                pick(logits, weight.add(token * TOPK), |k, id| {
+                    put(ids + k * 4, id);
+                    put_bits_if(lane == 0, wanted + id as usize / 32 * 4, 1 << (id % 32));
+                });
+                store_if(lane == 0, weight.add(T * TOPK + token), sigmoid(read_shared_l2(logits.add(EXPERTS))));
+            }
+            round += 1;
         }
         barrier();
 
@@ -325,7 +340,7 @@ unsafe fn route<const T: usize>(
                 i += 1;
             }
             store_int_if(true, (&raw mut (*plan).expert).cast::<i32>().add(job), id as i32);
-            store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(job * MAXT + t / TOPK), t as i32);
+            store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(job * WIDE + t / TOPK), t as i32);
             store_int_if(t == 0, &raw mut (*plan).jobs, jobs as i32);
         }
     }
@@ -412,13 +427,18 @@ unsafe fn gate_up<const BITS: usize, const R: usize, const T: usize>(
                 pass += 1;
             }
             barrier();
-            if hidden(warp) < T {
-                let pick = load_u32((&raw const (*plan).pick).cast::<u32>().add(job * MAXT + warp)) as i32;
-                if pick >= 0 {
-                    let at = results + (warp * 64 + lane) * 4;
-                    let (gate, up) = (get_f32(at), get_f32(at + 32 * 4));
-                    store_h(gate * sigmoid(gate) * up, h, hs, pick as usize, first);
+            let mut round = 0;
+            while round < T.div_ceil(8) {
+                let token = round * 8 + hidden(warp);
+                if token < T {
+                    let pick = load_u32((&raw const (*plan).pick).cast::<u32>().add(job * WIDE + token)) as i32;
+                    if pick >= 0 {
+                        let at = results + (token * 64 + lane) * 4;
+                        let (gate, up) = (get_f32(at), get_f32(at + 32 * 4));
+                        store_h(gate * sigmoid(gate) * up, h, hs, pick as usize, first);
+                    }
                 }
+                round += 1;
             }
             barrier();
             item += blocks();
@@ -550,4 +570,5 @@ kernels! {
     6: route_6 gate_up_4_6 gate_up_5_6 down_5_6 down_6_6;
     7: route_7 gate_up_4_7 gate_up_5_7 down_5_7 down_6_7;
     8: route_8 gate_up_4_8 gate_up_5_8 down_5_8 down_6_8;
+    16: route_16 gate_up_4_16 gate_up_5_16 down_5_16 down_6_16;
 }

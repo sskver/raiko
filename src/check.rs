@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::cache::{Cache, read_prompt};
 use crate::dflash::{DraftModel, DraftReference};
 use crate::draft::Drafter;
-use crate::engine::Engine;
+use crate::engine::{Engine, fit};
 use crate::gpu::Place;
 use crate::model::*;
 use crate::reference::Reference;
@@ -57,10 +57,11 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     let (mut picks, mut other) = (0, vec![]);
     let (mut at, mut pass) = (0, 0);
     while at < prompt.len() {
-        let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at).min(MAXT);
+        let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at);
+        let t = fit(t);
         pass += 1;
         let inputs: Vec<Vec<f32>> = (0..=m.layers.len()).map(|l| (at..at + t).flat_map(|p| seen[p].0[l].clone()).collect()).collect();
-        let mut output = [0f64; MAXT];
+        let mut output = [0f64; WIDE];
         let mut tap = |name: &str, l: usize, got: Vec<f32>| {
             let i = NAMES.iter().position(|n| *n == name).unwrap_or(0);
             if i == EXPERTS {
@@ -126,7 +127,8 @@ pub fn drafts(engine: &mut Engine, gpu: &mut Drafter, cpu: &mut DraftReference, 
     engine.reset()?;
     let (mut at, mut pass, mut same, mut all, mut worst) = (0, 0, 0, 0, 0f32);
     while at < prompt.len() {
-        let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at).min(MAXT);
+        let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at);
+        let t = fit(t);
         pass += 1;
         engine.forward(&prompt[at..at + t], 1, None, None)?;
         at += t;
@@ -148,19 +150,21 @@ pub fn drafts(engine: &mut Engine, gpu: &mut Drafter, cpu: &mut DraftReference, 
     Ok(())
 }
 
-/// Reads the prompt once in whole passes and once in uneven ones with wrong tokens to take back after each. Both must
-/// expect the same.
+/// Reads the prompt in passes of MAXT, in passes of WIDE, and in both by turns with wrong tokens to take back after each. All
+/// must expect the same.
 pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     let mut all: Vec<Vec<Vec<(usize, f32)>>> = vec![];
-    for wrong in [false, true] {
+    for (size, wrong) in [(MAXT, false), (WIDE, false), (WIDE, true)] {
         engine.reset()?;
         let (mut at, mut pass, mut best) = (0, 0, vec![]);
         while at < prompt.len() {
             pass += 1;
-            let t = if wrong { pass * 5 % MAXT + 1 } else { MAXT }.min(prompt.len() - at);
+            let size = if wrong && pass % 3 == 0 { MAXT } else { size };
+            let left = prompt.len() - at;
+            let t = if wrong { (pass * 7 % size + 1).min(left) } else { fit(left.min(size)) };
             let mut tokens = prompt[at..at + t].to_vec();
             if wrong {
-                tokens.resize(MAXT, 1000 + pass);
+                tokens.resize(size, 1000 + pass);
             }
             let rows = tokens.len();
             engine.forward(&tokens, rows, None, None)?;
@@ -177,9 +181,11 @@ pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         }
         all.push(best);
     }
-    let same = all[0].iter().zip(&all[1]).take_while(|(a, b)| a == b).count();
-    println!("wrong tokens taken back: the top 20 logits of {same} of {} tokens are the same to the last bit", prompt.len());
-    ensure!(same == prompt.len(), "wrong tokens leave something behind");
+    for (other, what) in all[1..].iter().zip(["passes of 16", "wrong tokens taken back"]) {
+        let same = all[0].iter().zip(other).take_while(|(a, b)| a == b).count();
+        println!("{what}: the top 20 logits of {same} of {} tokens are the same to the last bit as in passes of {MAXT}", prompt.len());
+        ensure!(same == prompt.len(), "not the same: {what}");
+    }
     Ok(())
 }
 
@@ -192,7 +198,7 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         let mut logits = vec![];
         while !left.is_empty() {
             let n = if long { crate::read::pass(left.len(), engine.long.1.most) } else { 0 };
-            let taken = if n > 0 { n } else { left.len().min(MAXT) };
+            let taken = if n > 0 { n } else { fit(left.len()) };
             // with somebody to look at it, the last layer does all tokens, and not only the last
             let mut look = |_: &str, _: usize, _: Vec<f32>| Ok(());
             if n > 0 { engine.read(&left[..n], if i == 2 { Some(&mut look) } else { None })? } else { engine.forward(&left[..taken], 1, None, None)? }
@@ -554,15 +560,15 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
     Ok(())
 }
 
-/// What short passes of 1 to MAXT tokens spend their time on, after a prompt. No check, but it belongs to them.
+/// What short passes of 1 to WIDE tokens spend their time on, after a prompt. No check, but it belongs to them.
 pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     const TIMES: usize = 20;
     e.reset()?;
-    let n = crate::read::pass(prompt.len() - MAXT, e.long.1.most);
+    let n = crate::read::pass(prompt.len() - WIDE, e.long.1.most);
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     let mut rows: Vec<(String, usize, Vec<f32>)> = vec![];
-    let sizes = [1, 2, 4, MAXT];
+    let sizes = [1, 2, 4, MAXT, WIDE];
     let mut totals = vec![];
     for (i, &t) in sizes.iter().enumerate() {
         let next = &prompt[n..n + t];
@@ -590,7 +596,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     }
     let last = sizes.len() - 1;
     rows.sort_by(|a, b| b.2[last].total_cmp(&a.2[last]));
-    println!("ms a pass, for {sizes:?} tokens after {n}; launches; us a launch for 1 and {MAXT}");
+    println!("ms a pass, for {sizes:?} tokens after {n}; launches; us a launch for 1 and {WIDE}");
     for (name, count, ms) in &rows {
         let count = (count / TIMES).max(1);
         let each = |ms: f32| ms * 1e3 / count as f32;
@@ -620,11 +626,12 @@ pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&Dra
     let keep = e.keep;
     // few enough that attention has to choose among the blocks of a short prompt
     e.keep = 3;
-    report("layers against the CPU, and taking tokens back", run(e, m, short, &[8, 3, 8]));
+    report("layers against the CPU, and taking tokens back", run(e, m, short, &[16, 3, 8]));
     e.keep = keep;
     if let (Some(gpu), Some(file)) = (d.as_mut(), file) {
         gpu.reset();
-        report("drafts against the CPU", DraftReference::new(file, m).and_then(|mut cpu| drafts(e, gpu, &mut cpu, short, &[8, 3, 8])));
+        // one near tie makes up to 7 drafts others: with few tokens that is already too many
+        report("drafts against the CPU", DraftReference::new(file, m).and_then(|mut cpu| drafts(e, gpu, &mut cpu, &prompt[..90], &[8, 3, 16])));
         gpu.reset();
     }
     report("long passes against short ones", read(e, &prompt[..3003]));

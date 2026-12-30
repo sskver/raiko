@@ -27,10 +27,11 @@ pub struct Args {
     state: *mut f32,       // [VALUES][S columns][S rows]
     y: *mut i8,            // [T][VALUES * S]
     y_scale: *mut f32,
-    log: *mut f32,         // [T][VALUES][LOG], of the pass before, then of this one
+    log: *mut f32,         // [tokens][VALUES][LOG], of the pass before, then of this one
     squares: *mut f32,     // [T][VALUES][4], for the two halves of a head to add up
     counter: *mut u32,     // grid_barrier's
-    kept: usize,           // tokens of the pass before that stay
+    kept: usize,           // logged tokens that the state has yet to learn of
+    first: usize,          // the second half of a pass starts there, and leaves the state as it was before the pass
     position: usize,       // of the first token
 }
 
@@ -282,7 +283,11 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let out = each + T * 32; // [T][COLUMNS]
 
         let mut s = load_state(g.state, g.log, g.kept, h, column);
-        store_state(g.state, h, column, &s);
+        if g.first == 0 {
+            store_state(g.state, h, column, &s);
+        }
+        // where this launch's tokens go
+        let logs_at = g.log.add(g.first * VALUES * LOG);
 
         // all that needs no state, for all tokens. First the convolution and silu: warps 0 .. 4 a channel of q and one of k
         // a lane, warps 4 .. 6 one of v
@@ -395,7 +400,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             let delta = (value - ks * scale_k) * scale;
             // q . the new state, without waiting for it
             put_f32_if(part == 0, out + (k * COLUMNS + t / 8) * 4, fma(qs, scale_q, delta * both));
-            store_if(part == 0, g.log.add((k * VALUES + h) * LOG + S + column), delta);
+            store_if(part == 0, logs_at.add((k * VALUES + h) * LOG + S + column), delta);
             // as load_state does it, or taking tokens back would leave a trace
             let mut i = 0;
             while i < 4 {
@@ -421,7 +426,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         // and the other half has read the old log
         let logs = half == 0 && t < T * 64;
         let (token, i) = (if logs { t / 64 } else { 0 }, t % 64);
-        let log = g.log.add((token * VALUES + h) * LOG);
+        let log = logs_at.add((token * VALUES + h) * LOG);
         store_if(logs, log.add(i), get_f32(qk + ((token * 2 + 1) * S + i) * 4));
         store_if(logs, log.add(64 + i), get_f32(qk + ((token * 2 + 1) * S + 64 + i) * 4));
         store_if(logs && i == 0, log.add(2 * S), get_f32(each + token * 32 + 12));
@@ -443,11 +448,11 @@ macro_rules! recurrent {
         pub unsafe extern "ptx-kernel" fn $name(
             input: *const f32, x: *const f32, gates_q: *const u32, gates_s: *const u16, conv: *const f32, a: *const f32,
             dt: *const f32, norm: *const f32, history: *mut f32, state: *mut f32, y: *mut i8, y_scale: *mut f32, log: *mut f32,
-            squares: *mut f32, counter: *mut u32, kept: u32, position: u32,
+            squares: *mut f32, counter: *mut u32, kept: u32, first: u32, position: u32,
         ) {
             unsafe {
                 recurrent::<$t>(Args {
-                    input, x, gates_q, gates_s, conv, a, dt, norm, history, state, y, y_scale, log, squares, counter, kept: kept as usize, position: position as usize,
+                    input, x, gates_q, gates_s, conv, a, dt, norm, history, state, y, y_scale, log, squares, counter, kept: kept as usize, first: first as usize, position: position as usize,
                 })
             }
         }

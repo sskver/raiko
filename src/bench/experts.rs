@@ -126,7 +126,7 @@ pub fn run(gpu: &Gpu, layers: &Loaded, module: &Module) -> Result<()> {
     let zero = |n: usize| gpu.upload(&vec![0u32; n]);
     let rows = MAXT * (TOPK + 1);
     let (logits, weight, plan, counter, y) =
-        (zero(MAXT * (NEXP + 1))?, zero(rows)?, zero(PLAN + MAXT * TOPK * (1 + MAXT))?, zero(1)?, zero(MAXT * N)?);
+        (zero(MAXT * (NEXP + 1))?, zero(rows)?, zero(PLAN + WIDE * TOPK * (1 + WIDE))?, zero(1)?, zero(MAXT * N)?);
     let (h, hs, shared_h) = (zero(rows * FF / 4)?, zero(rows * FF / 32)?, zero(MAXT * FF)?);
 
     println!("experts, 1 to {MAXT} tokens: route + gate and up + down = all");
@@ -151,11 +151,11 @@ pub fn run(gpu: &Gpu, layers: &Loaded, module: &Module) -> Result<()> {
                         }
                         1 => {
                             let args = [ptr(&l.gate_up), vec![x[1], x[2], shared_h.ptr, h.ptr, hs.ptr, plan.ptr]].concat();
-                            gate_up.launch((t * TOPK * 16).min(320), (256, 1), t * (N * 11 / 8 + 256), &args)
+                            gate_up.launch((t * TOPK * 16).min(320), (256, 1), t * (N * 5 / 4 + 256), &args)
                         }
                         _ => {
                             let args = [ptr(&l.down), vec![h.ptr, hs.ptr, weight.ptr, plan.ptr, y.ptr]].concat();
-                            down.launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 11 / 8 + 4), &args)
+                            down.launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 5 / 4 + 4), &args)
                         }
                     }
                 }
@@ -163,11 +163,11 @@ pub fn run(gpu: &Gpu, layers: &Loaded, module: &Module) -> Result<()> {
             for l in &set {
                 (0..3).try_for_each(|p| run(p, l))?;
                 gpu.sync()?;
-                let plan = plan.read_f32(PLAN + MAXT * TOPK * (1 + MAXT))?;
+                let plan = plan.read_f32(PLAN + WIDE * TOPK * (1 + WIDE))?;
                 let plan: Vec<i32> = plan.iter().map(|v| v.to_bits() as i32).collect();
                 for k in 0..t {
                     for p in 0..TOPK {
-                        let job = (0..plan[0] as usize).find(|j| plan[PLAN + MAXT * TOPK + j * MAXT + k] == (k * TOPK + p) as i32);
+                        let job = (0..plan[0] as usize).find(|j| plan[PLAN + WIDE * TOPK + j * WIDE + k] == (k * TOPK + p) as i32);
                         let got = job.map(|j| plan[PLAN + j]);
                         let want = l.picks[k][p] as i32;
                         ensure!(got == Some(want), "layer {}, {t} tokens: pick {p} of token {k} is {got:?}, not {want}", l.l);

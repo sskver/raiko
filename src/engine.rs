@@ -135,7 +135,7 @@ pub struct Work {
     top: Buffer,
     /// where `top` lands: new memory for it each time would take longer than the copy
     landing: RefCell<Store>,
-    /// inputs of the layers the drafter looks at: [TAPS][MAXT][N]
+    /// inputs of the layers the drafter looks at: [TAPS][WIDE][N]
     taps: Buffer,
 }
 
@@ -184,8 +184,8 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
             dense_2048: k("dense_2048")?,
             dense_4096: k("dense_4096")?,
             exact: k("exact")?,
-            mix: small.kernel(&format!("mix_{t}"))?,
-            recurrent: k("recurrent")?,
+            mix: small.kernel(&format!("mix_{}", t.min(MAXT)))?,
+            recurrent: large.kernel(&format!("recurrent_{}", t.min(MAXT)))?,
             route: k("route")?,
             gate_up: [k("gate_up_4")?, k("gate_up_5")?],
             down: [k("down_5")?, k("down_6")?],
@@ -195,7 +195,7 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
     };
     let long = read::Kernels::new(gpu, &large)?;
     let short = Kernels {
-        sized: (1..=MAXT).map(sized).collect::<Result<_>>()?,
+        sized: (1..=MAXT).chain([WIDE]).map(sized).collect::<Result<_>>()?,
         prepare: large.kernel("attention_prepare")?,
         attend: large.kernel("attention_attend")?,
         score: large.kernel("choose_score")?,
@@ -207,6 +207,22 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         top: large.kernel("top")?,
     };
     Ok((short, long))
+}
+
+impl Kernels {
+    fn of(&self, t: usize) -> &Sized {
+        &self.sized[if t > MAXT { MAXT } else { t - 1 }]
+    }
+}
+
+/// How many of `n` tokens a short pass takes.
+pub fn fit(n: usize) -> usize {
+    if n >= WIDE { WIDE } else { n.min(MAXT) }
+}
+
+/// The parts of a pass, each with its first token and how many it has, for kernels that take no more than MAXT.
+fn halves(t: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..t).step_by(MAXT).map(move |first| (first, MAXT.min(t - first)))
 }
 
 struct Loader<'a> {
@@ -324,7 +340,7 @@ impl Loader<'_> {
                 ],
                 history: self.gpu.zeros(HISTORY * NCH * 4)?,
                 state: self.gpu.zeros(NVH * HS * HS * 4)?,
-                log: self.gpu.zeros(MAXT * NVH * LOG * 4)?,
+                log: self.gpu.zeros(WIDE * NVH * LOG * 4)?,
             }
         };
         // each expert's gate rows, then its up rows
@@ -385,7 +401,7 @@ impl<'a> Engine<'a> {
             .collect();
         let rope = gpu.upload(&rope)?;
 
-        let floats = |n: usize| gpu.zeros(n * MAXT * 4);
+        let floats = |n: usize| gpu.zeros(n * WIDE * 4);
         let picks = TOPK + 1;
         let w = Work {
             streams: floats(D)?,
@@ -393,16 +409,16 @@ impl<'a> Engine<'a> {
             inject: floats(HC)?,
             nothing: floats(N)?,
             x: floats(N)?,
-            xq: gpu.zeros(MAXT * N)?,
+            xq: gpu.zeros(WIDE * N)?,
             xs: floats(N / 32)?,
             // [slices][token][rows], square sums, then the low-rank vectors (kernels/mix.rs)
             parts: floats(16 * (LR + HC + 1) + LR / 32 + LR / 2)?,
             counter: gpu.zeros(8)?,
             route_counter: gpu.zeros(4)?,
-            shared_h: gpu.zeros(MAXT * FF * 4)?,
+            shared_h: gpu.zeros(WIDE * FF * 4)?,
             rows: floats(RECURRENT_ROWS)?,
             index: floats(INDEX_ROWS)?,
-            y: gpu.zeros(MAXT * NVH * HS)?,
+            y: gpu.zeros(WIDE * NVH * HS)?,
             ys: floats(NVH * HS / 32)?,
             q: floats(NQH * HD)?,
             iq: floats(IXH * IXD)?,
@@ -410,13 +426,13 @@ impl<'a> Engine<'a> {
             sums: floats(NQH * SHARES * 2)?,
             logits: floats(NEXP + 1)?,
             weight: floats(picks)?,
-            h: gpu.zeros(MAXT * picks * FF)?,
+            h: gpu.zeros(WIDE * picks * FF)?,
             hs: floats(picks * FF / 32)?,
-            plan: gpu.zeros((PLAN + MAXT * TOPK * (1 + MAXT)) * 4)?,
+            plan: gpu.zeros((PLAN + WIDE * TOPK * (1 + WIDE)) * 4)?,
             words: floats(NGRAM_ROWS)?,
             out: floats(VOCAB)?,
             top: floats(5 * LANES)?,
-            landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * MAXT * 4)?),
+            landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
             taps: floats(TAPS.len() * N)?,
         };
         Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, spy: None, laps: None })
@@ -506,14 +522,21 @@ impl<'a> Engine<'a> {
     fn mix(&self, t: usize, w: &Mix, fresh: bool) -> Result<()> {
         let s = &self.w;
         let [norm, dq, ds, uq, us, _] = &w.0;
-        let (last, inject) = if fresh { (&s.nothing, &s.nothing) } else { (&s.last, &s.inject) };
-        let args = [&s.streams, last, inject, norm, dq, ds, uq, us, &s.x, &s.xq, &s.xs, &s.inject, &s.parts, &s.counter].map(|b| b.ptr);
-        // SAFETY: mix.rs's parameters, for at most MAXT tokens
-        unsafe { self.k.sized[t - 1].mix.launch(64, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args) }
+        for (first, t) in halves(t) {
+            let at = |b: &Buffer, bytes: usize| b.ptr + (first * bytes) as u64;
+            let (last, inject) = if fresh { (s.nothing.ptr, s.nothing.ptr) } else { (at(&s.last, N * 4), at(&s.inject, HC * 4)) };
+            let args = [
+                at(&s.streams, D * 4), last, inject, norm.ptr, dq.ptr, ds.ptr, uq.ptr, us.ptr, at(&s.x, N * 4), at(&s.xq, N), at(&s.xs, N / 8),
+                at(&s.inject, HC * 4), s.parts.ptr, s.counter.ptr,
+            ];
+            // SAFETY: mix.rs's parameters, for at most MAXT tokens
+            unsafe { self.k.of(t).mix.launch(64, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args)? };
+        }
+        Ok(())
     }
 
     fn mixer(&self, t: usize, l: usize) -> Result<()> {
-        let (s, k) = (&self.w, &self.k.sized[t - 1]);
+        let (s, k) = (&self.w, &self.k.of(t));
         let pos = self.tokens.len() as u64;
         let input = |w: &[Buffer; 2], rows: usize| {
             let args = [w[0].ptr, w[1].ptr, s.xq.ptr, s.xs.ptr, s.rows.ptr, rows as u64];
@@ -523,16 +546,23 @@ impl<'a> Engine<'a> {
         let output = |w: &[Buffer; 2]| {
             let args = [w[0].ptr, w[1].ptr, s.y.ptr, s.ys.ptr, s.last.ptr, N as u64];
             // SAFETY: dense.rs's parameters
-            unsafe { k.dense_4096.launch(160, (256, 1), t * NVH * HS * 9 / 8, &args) }
+            unsafe { k.dense_4096.launch(if t > MAXT { 80 } else { 160 }, (256, 1), t * NVH * HS * 9 / 8, &args) }
         };
         match &self.layers[l].mixer {
             Mixer::Recurrent { input: i, output: o, rest, history, state, log } => {
                 input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
-                let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys, log, &s.parts, &s.counter].map(|b| b.ptr).to_vec();
-                args.extend([self.logged as u64, pos]);
-                // SAFETY: recurrent.rs's parameters
-                unsafe { k.recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
+                for (first, t) in halves(t) {
+                    let at = |b: &Buffer, bytes: usize| b.ptr + (first * bytes) as u64;
+                    // the second half goes on from what the first has logged: the state itself must not know what may be taken back
+                    let kept = if first == 0 { self.logged } else { first };
+                    let args = [
+                        at(&s.rows, RECURRENT_ROWS * 4), at(&s.x, N * 4), gq.ptr, gs.ptr, conv.ptr, a.ptr, dt.ptr, norm.ptr, history.ptr, state.ptr,
+                        at(&s.y, NVH * HS), at(&s.ys, NVH * HS / 8), log.ptr, s.parts.ptr, s.counter.ptr, kept as u64, first as u64, pos + first as u64,
+                    ];
+                    // SAFETY: recurrent.rs's parameters
+                    unsafe { self.k.of(t).recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
+                }
                 output(o)
             }
             Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
@@ -587,7 +617,7 @@ impl<'a> Engine<'a> {
     }
 
     fn experts(&self, t: usize, l: &Layer) -> Result<()> {
-        let (s, k) = (&self.w, &self.k.sized[t - 1]);
+        let (s, k) = (&self.w, &self.k.of(t));
         let ptr = |b: &[Buffer]| b.iter().map(|b| b.ptr).collect::<Vec<_>>();
         // SAFETY: experts.rs's parameters
         unsafe {
@@ -595,18 +625,18 @@ impl<'a> Engine<'a> {
             let args = [&l.router, gq, gs, &s.x, &s.xq, &s.xs, &s.logits, &s.weight, &s.shared_h, &s.plan, &s.route_counter].map(|b| b.ptr);
             k.route.launch(ROUTE_BLOCKS, (256, 1), 1024, &args)?;
             let args = [ptr(&l.gate_up.0), [&s.xq, &s.xs, &s.shared_h, &s.h, &s.hs, &s.plan].map(|b| b.ptr).to_vec()].concat();
-            k.gate_up[l.gate_up.1 - 4].launch((t * TOPK * 16).min(320), (256, 1), t * (N * 11 / 8 + 256), &args)?;
+            k.gate_up[l.gate_up.1 - 4].launch((t * TOPK * 16).min(320), (256, 1), t * (N * 5 / 4 + 256), &args)?;
             let args = [ptr(&l.down.0), ptr(&l.shared_down), [&s.h, &s.hs, &s.weight, &s.plan, &s.last].map(|b| b.ptr).to_vec()].concat();
-            k.down[l.down.1 - 5].launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 11 / 8 + 4), &args)
+            k.down[l.down.1 - 5].launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 5 / 4 + 4), &args)
         }
     }
 
     /// The experts `route` chose, TOPK a token.
     fn picks(&self, t: usize) -> Result<Vec<f32>> {
-        let plan: Vec<i32> = self.w.plan.read_f32(PLAN + MAXT * TOPK * (1 + MAXT))?.iter().map(|v| v.to_bits() as i32).collect();
+        let plan: Vec<i32> = self.w.plan.read_f32(PLAN + WIDE * TOPK * (1 + WIDE))?.iter().map(|v| v.to_bits() as i32).collect();
         let mut picks = vec![-1.0; t * TOPK];
         for job in 0..plan[0] as usize {
-            for p in &plan[PLAN + MAXT * TOPK + job * MAXT..][..MAXT] {
+            for p in &plan[PLAN + WIDE * TOPK + job * WIDE..][..WIDE] {
                 if let Some(pick) = usize::try_from(*p).ok().and_then(|p| picks.get_mut(p)) {
                     *pick = plan[PLAN + job] as f32;
                 }
@@ -619,7 +649,7 @@ impl<'a> Engine<'a> {
         let (s, n, pos) = (&self.w, &self.ngram, self.tokens.len() as u64);
         // SAFETY: the parameters of dense.rs's `exact` and of ngram.rs
         unsafe {
-            self.k.sized[t - 1].exact.launch(640, (256, 1), 0, &[n.input.ptr, s.words.ptr, s.rows.ptr, NGRAM_ROWS as u64])?;
+            self.k.of(t).exact.launch(640, (256, 1), 0, &[n.input.ptr, s.words.ptr, s.rows.ptr, NGRAM_ROWS as u64])?;
             let [kn, qn, cn] = &n.norms;
             let mut args = [&s.streams, &s.last, &s.inject, &s.rows, kn, qn, cn, &n.history].map(|b| b.ptr).to_vec();
             args.push(pos);
@@ -628,11 +658,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Takes 1 to MAXT more tokens and leaves the logits after the last `rows` of them on the GPU. With `inputs`, every layer starts from those
+    /// Takes 1 to MAXT or WIDE more tokens and leaves the logits after the last `rows` of them on the GPU. With `inputs`, every layer starts from those
     /// streams instead of the ones the layer before made; `tap` sees what the layers do.
     pub fn forward(&mut self, tokens: &[usize], rows: usize, inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<()> {
         let t = tokens.len();
-        ensure!((1..=MAXT).contains(&t) && (1..=t).contains(&rows), "{t} tokens in one pass");
+        ensure!(fit(t) == t && (1..=t).contains(&rows), "{t} tokens in one pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         let (mut streams, mut words) = (vec![], vec![]);
         // all that an n-gram needs
@@ -679,7 +709,7 @@ impl<'a> Engine<'a> {
             self.mix(t, &layer.mix[0], fresh)?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
             if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
-                self.w.taps.copy(i * MAXT * N * 4, &self.w.x, t * N * 4)?;
+                self.w.taps.copy(i * WIDE * N * 4, &self.w.x, t * N * 4)?;
             }
             self.mixer(t, l)?;
             see(&mut tap, "mixer_out", l, &self.w.last, N)?;
@@ -719,7 +749,7 @@ impl<'a> Engine<'a> {
     pub unsafe fn head(&self, xq: u64, xs: u64, rows: usize) -> Result<()> {
         let [q, s] = &self.head.1;
         // SAFETY: dense.rs's parameters
-        unsafe { self.k.sized[rows - 1].dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
+        unsafe { self.k.of(rows).dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
     }
 
     pub fn taps_buffer(&self) -> &Buffer {
@@ -752,8 +782,8 @@ impl<'a> Engine<'a> {
 
     /// What the drafter wants to know of the last pass's first `n` tokens: [n][TAPS][N].
     pub fn taps(&self, n: usize) -> Result<Vec<f32>> {
-        let all = self.w.taps.read_f32(TAPS.len() * MAXT * N)?;
-        Ok((0..n).flat_map(|k| (0..TAPS.len()).flat_map(move |i| (i * MAXT + k) * N..(i * MAXT + k + 1) * N)).map(|i| all[i]).collect())
+        let all = self.w.taps.read_f32(TAPS.len() * WIDE * N)?;
+        Ok((0..n).flat_map(|k| (0..TAPS.len()).flat_map(move |i| (i * WIDE + k) * N..(i * WIDE + k + 1) * N)).map(|i| all[i]).collect())
     }
 }
 

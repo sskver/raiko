@@ -10,10 +10,9 @@ use std::rc::Rc;
 use anyhow::{Result, ensure};
 
 use crate::draft::Drafter;
-use crate::engine::{Engine, Part};
+use crate::engine::{Engine, Part, fit};
 use crate::gpu::{Gpu, Place, Store};
 use crate::read;
-use crate::shape::MAXT;
 
 /// Tokens of a chunk.
 const CHUNK: usize = 1024;
@@ -233,7 +232,7 @@ pub fn read_prompt(
         let mark = marks.iter().copied().find(|m| cache.is_some() && *m > last + NEAR && *m >= at && *m < prompt.len());
         let left = mark.unwrap_or(prompt.len()) - at;
         let n = if slow { 0 } else { read::pass(left, e.long.1.most) };
-        let taken = if n > 0 { n } else { left.min(MAXT) };
+        let taken = if n > 0 { n } else { fit(left) };
         let there = mark.is_some() && left - taken < if n > 0 { NEAR } else { 1 };
         let save = cache.is_some() && (there || n > 0 && at + n - last > FAR);
         let tokens = &prompt[at..at + taken];

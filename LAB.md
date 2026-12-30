@@ -375,6 +375,24 @@ and up 0.24 (480). 35 launches take under 8 us, 0.2 ms together. The model has f
 the same. Now only the first row is sent, the table of positions is not worked out anew for each draft, and the two kernels with
 one block a row have 1024 threads. All of that is worth 0.3%: 235.8 -> 236.6 tok/s in chat.
 
+### Passes of 16
+
+Only 1 to 8 or exactly 16. The matrices, the experts, the router and attention take all 16 at once, the hyper-connections and the
+recurrent layers run twice over 8. The second half of a recurrent layer reads what the first half has logged and does not store
+the state, or the first 8 tokens could not be taken back. The convolution's ring has 32 rows now, as 16 new ones would write over
+the 3 that taking back needs. `down` has 144 input vectors: with their sums in 16 bits they take 93 KB of the 96.
+
+| ms a pass, after 4,984 tokens | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| | 7.2 | 8.6 | 11.2 | 15.4 | **25.6** |
+
+- The same to the last bit as passes of 8 over 600 tokens, also when 1 to 16 of them are kept and the rest taken back.
+- Copied drafts ask for 16 if that promises 1.65 times as many tokens: rewriting a file 526 -> **600** tok/s, adding comments
+  473 -> **516**, explaining a file 236 -> 234. The same text.
+- Prompts are read in short passes up to 103 tokens (55 before): 60 tokens in 95 ms (123 in a long pass), 86 in 126 (143), 100 in
+  146 (149), 120 in 172 (161).
+- For the output matrix 80 blocks (2.20 ms a pass) are better than 160 (2.48): two of them do not fit a core.
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every

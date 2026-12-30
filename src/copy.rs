@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::sample::Draft;
+use crate::shape::{MAXT, WIDE};
 
 /// Tokens that have to be the same before a place counts.
 const LEAST: usize = 3;
@@ -78,6 +79,16 @@ impl Copies {
 pub fn expected(drafts: &[Draft]) -> f32 {
     let mut chance = 1.0;
     drafts.iter().map(|d| { chance *= d.sure; chance }).sum()
+}
+
+/// As many of them as a pass can take: a wide one takes WIDE_COST as long, so the tokens beyond MAXT must be worth it.
+pub fn fitting(mut drafts: Vec<Draft>) -> Vec<Draft> {
+    const WIDE_COST: f32 = 1.65;
+    let few = 1.0 + expected(&drafts[..drafts.len().min(MAXT - 1)]);
+    if drafts.len() + 1 < WIDE || 1.0 + expected(&drafts) < few * WIDE_COST {
+        drafts.truncate(MAXT - 1);
+    }
+    drafts
 }
 
 #[cfg(test)]

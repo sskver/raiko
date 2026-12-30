@@ -82,7 +82,7 @@ fn main() -> Result<()> {
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
         [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "cache"), path, ids, ref rest @ ..] => {
-            let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
+            let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
@@ -261,7 +261,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
     let read = start.elapsed().as_secs_f64();
 
     let start = Instant::now();
-    let (mut kept, mut drafting, mut drafted) = (vec![0; shape::MAXT], 0.0, 0);
+    let (mut kept, mut drafting, mut drafted) = (vec![0; shape::WIDE], 0.0, 0);
     // copied drafts, and how many of the drafter's are kept in a pass of late
     let mut copies = o.copy.then(|| {
         let mut c = Copies::new();
@@ -273,7 +273,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
     while out.len() < o.n && (o.endless || !out.contains(&end)) {
         let pass = Instant::now();
         let anchor = out[out.len() - 1];
-        let mut drafts = copies.as_mut().map_or(vec![], |c| c.draft(shape::MAXT - 1));
+        let mut drafts = copies.as_mut().map_or(vec![], |c| copy::fitting(c.draft(shape::WIDE - 1)));
         // the drafter takes time, so it is only asked if it promises more
         let copy = copy::expected(&drafts) > usual;
         if !copy {

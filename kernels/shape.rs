@@ -69,11 +69,13 @@ pub const DRAFT_SHARES: usize = DRAFT_WINDOW / DRAFT_KEYS + 1;
 
 /// Tokens a short pass can take.
 pub const MAXT: usize = 8;
+/// Or exactly this many: the matrices take them at once, all else in two halves.
+pub const WIDE: usize = 2 * MAXT;
 /// Rows of the rings with the last tokens' n-gram values and raw index keys, a position's at position % RING.
 pub const RING: usize = 2048;
 /// The same for the recurrent layers' convolutions. Nothing has to move this way, and dropping the last few tokens takes
 /// no work.
-pub const HISTORY: usize = 16;
+pub const HISTORY: usize = 32;
 /// What a token does to a recurrent head's state: its key, delta for every column, and the factor.
 pub const LOG: usize = 2 * HS + 4;
 /// Rows for a GPU block of the experts' `down`, 16 threads each: 79 blocks for 80 cores.
@@ -113,6 +115,6 @@ const _: () = {
     assert!(NQH == 8 * NKV && HD == 256, "8 query heads of two tokens fill the tensor cores' 16 rows");
     assert!(IXH == 4 && IXD == 128, "kernels/choose.rs puts 4 heads into a matrix");
     assert!(NEXP <= 256 && TOPK == 8, "an expert's number is a byte, and a lane has a pick");
-    assert!(HISTORY >= MAXT + 3 && CHUNK == 64, "three rows of history before a short pass; 8 warps in kernels/chunks.rs");
+    assert!(HISTORY >= WIDE + 3 && CHUNK == 64, "three rows of history before a short pass; 8 warps in kernels/chunks.rs");
     assert!(NVH == 2 * NKH, "chunk_solve does two value heads at once");
 };

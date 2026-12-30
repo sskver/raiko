@@ -8,7 +8,7 @@ use crate::dflash::*;
 use crate::engine::{Engine, PTX, Part};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::{Model, N};
-use crate::shape::{DRAFT_FF as HIDDEN, DRAFT_KEYS as KEYS, DRAFT_SHARES as SHARES, DRAFT_WINDOW as RING, MAXT};
+use crate::shape::{DRAFT_FF as HIDDEN, DRAFT_KEYS as KEYS, DRAFT_SHARES as SHARES, DRAFT_WINDOW as RING, MAXT, WIDE};
 use crate::pack::quantize_q8;
 use crate::sample::{Draft, Sampler};
 
@@ -188,7 +188,7 @@ impl<'a> Drafter<'a> {
 
     /// Takes the first `n` tokens of the engine's last pass.
     pub fn context(&mut self, e: &Engine, n: usize) -> Result<()> {
-        self.learn(e.taps_buffer().ptr, n, MAXT)
+        (0..n).step_by(MAXT).try_for_each(|i| self.learn(e.taps_buffer().ptr + (i * N * 4) as u64, MAXT.min(n - i), WIDE))
     }
     /// The same for the engine's last long pass. `after`: tokens that will follow before the next draft; what those push
     /// out of the window is left out.
