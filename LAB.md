@@ -256,6 +256,32 @@ ms a pass at 5K tokens. Memory: the bytes a kernel has to read (and write) at 88
 | all, watched | 375 | 8.34 | 3.7 | 19.5 | 6.8 | |
 | the pass as it is | | 7.67 | | 18.9 | | |
 
+### route and down, evened out
+
+us a launch in `raiko bench MODEL -k experts`, for 1 and 8 tokens:
+
+| route | 1 | 8 | |
+|---|---|---|---|
+| launching and counting blocks | 3 | 3 | |
+| the router alone | 5 | 13 | |
+| the shared expert's gate and up alone | 10 | **50** | on 16 blocks: 64 of the 80 cores had nothing of it |
+| top 8 and the plan alone | 8 | 11 | |
+| all of it | 21 | 64 | |
+| shared expert on 64 blocks, weights loaded once for all tokens, gate_up rounds its h, the plan from a bitmap | 13 | **22** | |
+
+| down, Q5 / Q6 | 1 | 8 | |
+|---|---|---|---|
+| 128 blocks of 16 rows | 17 | 81 / 80 | at 8 tokens the inputs take 50 KB, two blocks do not fit a core: two rounds (7 tokens: 51) |
+| 79 blocks of 26 rows | 16 | 51 / 51 | |
+| the next expert's weights on their way during this one | 15 | 50 / 49 | |
+| a job's picks loaded at once | 15 | **46 / 47** | |
+
+A pass: 7.67 -> 7.31 ms for 1 token, 18.88 -> 16.14 for 8. The same text to the last token.
+Writing: chat 199 -> 215 tok/s at temperature 0, 200 -> 210 at 1; agent prompts 209 -> 230; editing 287 -> 322.
+
+The hyper-connections, cut short after each part (8 tokens, us): inputs 6.5, down 13.6, sums and silu 16.7, all 29.8. The cut
+ones do not load up's weights, so the last part may be charged for those too. One token: 3.3, 7.1, 10.1, 14.8.
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every

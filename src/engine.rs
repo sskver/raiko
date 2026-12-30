@@ -115,6 +115,8 @@ pub struct Work {
     /// for the grid barriers of `mix`, which never reset it, and for `route`, which does
     counter: Buffer,
     route_counter: Buffer,
+    /// the shared expert's h before it is rounded
+    shared_h: Buffer,
     rows: Buffer,
     index: Buffer,
     y: Buffer,
@@ -397,6 +399,7 @@ impl<'a> Engine<'a> {
             parts: floats(16 * (LR + HC + 1) + LR / 32 + LR / 2)?,
             counter: gpu.zeros(8)?,
             route_counter: gpu.zeros(4)?,
+            shared_h: gpu.zeros(MAXT * FF * 4)?,
             rows: floats(RECURRENT_ROWS)?,
             index: floats(INDEX_ROWS)?,
             y: gpu.zeros(MAXT * NVH * HS)?,
@@ -409,7 +412,7 @@ impl<'a> Engine<'a> {
             weight: floats(picks)?,
             h: gpu.zeros(MAXT * picks * FF)?,
             hs: floats(picks * FF / 32)?,
-            plan: gpu.zeros((1 + MAXT * TOPK * (1 + MAXT)) * 4)?,
+            plan: gpu.zeros((PLAN + MAXT * TOPK * (1 + MAXT)) * 4)?,
             words: floats(NGRAM_ROWS)?,
             out: floats(VOCAB)?,
             top: floats(5 * LANES)?,
@@ -590,23 +593,23 @@ impl<'a> Engine<'a> {
         // SAFETY: experts.rs's parameters
         unsafe {
             let [gq, gs] = &l.shared_gate_up;
-            let args = [&l.router, gq, gs, &s.x, &s.xq, &s.xs, &s.logits, &s.weight, &s.h, &s.hs, &s.plan, &s.route_counter].map(|b| b.ptr);
-            k.route.launch(49, (256, 1), 1024, &args)?;
-            let args = [ptr(&l.gate_up.0), [&s.xq, &s.xs, &s.h, &s.hs, &s.plan].map(|b| b.ptr).to_vec()].concat();
+            let args = [&l.router, gq, gs, &s.x, &s.xq, &s.xs, &s.logits, &s.weight, &s.shared_h, &s.plan, &s.route_counter].map(|b| b.ptr);
+            k.route.launch(ROUTE_BLOCKS, (256, 1), 1024, &args)?;
+            let args = [ptr(&l.gate_up.0), [&s.xq, &s.xs, &s.shared_h, &s.h, &s.hs, &s.plan].map(|b| b.ptr).to_vec()].concat();
             k.gate_up[l.gate_up.1 - 4].launch((t * TOPK * 16).min(320), (256, 1), t * (N * 11 / 8 + 256), &args)?;
             let args = [ptr(&l.down.0), ptr(&l.shared_down), [&s.h, &s.hs, &s.weight, &s.plan, &s.last].map(|b| b.ptr).to_vec()].concat();
-            k.down[l.down.1 - 5].launch(N / 16, (256, 1), t * (TOPK + 1) * (FF * 11 / 8 + 4), &args)
+            k.down[l.down.1 - 5].launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 11 / 8 + 4), &args)
         }
     }
 
     /// The experts `route` chose, TOPK a token.
     fn picks(&self, t: usize) -> Result<Vec<f32>> {
-        let plan: Vec<i32> = self.w.plan.read_f32(1 + MAXT * TOPK * (1 + MAXT))?.iter().map(|v| v.to_bits() as i32).collect();
+        let plan: Vec<i32> = self.w.plan.read_f32(PLAN + MAXT * TOPK * (1 + MAXT))?.iter().map(|v| v.to_bits() as i32).collect();
         let mut picks = vec![-1.0; t * TOPK];
         for job in 0..plan[0] as usize {
-            for p in &plan[1 + MAXT * TOPK + job * MAXT..][..MAXT] {
+            for p in &plan[PLAN + MAXT * TOPK + job * MAXT..][..MAXT] {
                 if let Some(pick) = usize::try_from(*p).ok().and_then(|p| picks.get_mut(p)) {
-                    *pick = plan[1 + job] as f32;
+                    *pick = plan[PLAN + job] as f32;
                 }
             }
         }

@@ -76,6 +76,12 @@ pub const RING: usize = 2048;
 pub const HISTORY: usize = 16;
 /// What a token does to a recurrent head's state: its key, delta for every column, and the factor.
 pub const LOG: usize = 2 * HS + 4;
+/// Rows for a GPU block of the experts' `down`, 16 threads each: 79 blocks for 80 cores.
+pub const DOWN_ROWS: usize = 26;
+/// Ints before the experts in what `route` leaves for the other two kernels.
+pub const PLAN: usize = 4;
+/// GPU blocks of `route`: 8 rows each of the router and the shared expert's gate, then of its two matrices.
+pub const ROUTE_BLOCKS: usize = NEXP / 8 + 1 + FF / 8;
 /// Tokens that `chunk_run` takes at once.
 pub const CHUNK: usize = 64;
 /// GPU blocks that share the cells of a token and a key/value head: 32 with cells, and one for the newest.

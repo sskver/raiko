@@ -10,7 +10,7 @@
 //!   top    4 bytes for 8 groups: the f16 scale of the scales, and that of the mins
 
 use crate::dense::{bf16_row, load_bf16_row};
-use crate::shape::{FF, MAXT, N, NEXP as EXPERTS, TOPK};
+use crate::shape::{DOWN_ROWS, FF, MAXT, N, NEXP as EXPERTS, PLAN, TOPK};
 use crate::volta::*;
 
 /// Rows of gate_up a warp holds at once.
@@ -29,6 +29,8 @@ pub struct Weights {
 #[repr(C)]
 struct Plan {
     jobs: i32,
+    /// so that four picks can be loaded at once
+    pad: [i32; PLAN - 1],
     expert: [i32; MAXT * TOPK],
     /// [job][token]: which pick of that token it is, as token * TOPK + pick, or -1
     pick: [[i32; MAXT]; MAXT * TOPK],
@@ -44,15 +46,45 @@ struct Group {
 }
 const NONE: Group = Group { q: [0; 8], scale: [0.0; 2], min: 0.0 };
 
+/// The picks of a job, one for each token, -1 if it has none. At once: one after the other, each is a wait.
 #[inline(always)]
-unsafe fn load_group<const BITS: usize>(w: Weights, g: usize) -> Group {
+unsafe fn picks_of<const T: usize>(plan: *const Plan, job: usize) -> [i32; 8] {
     unsafe {
-        let low = load4(w.low.add(g * 4));
+        let at = (&raw const (*plan).pick).cast::<u32>().add(job * MAXT);
+        let a = load4(at);
+        let b = if T > 4 { load4(at.add(4)) } else { [0; 4] };
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]].map(|p| p as i32)
+    }
+}
+
+/// A group as it lies in memory.
+#[derive(Clone, Copy)]
+struct Packed {
+    low: [u32; 4],
+    high: [u32; 2],
+    scale: u32,
+    top: u32,
+}
+
+#[inline(always)]
+unsafe fn load_packed<const BITS: usize>(w: Weights, g: usize) -> Packed {
+    unsafe {
         let high = match BITS {
             5 => [load_u32(w.high.add(g)), 0],
             6 => load2(w.high.add(g * 2)),
             _ => [0; 2],
         };
+        Packed { low: load4(w.low.add(g * 4)), high, scale: load_u16(w.scale.add(g)), top: load_u32(w.top.add(g / 8)) }
+    }
+}
+#[inline(always)]
+unsafe fn load_group<const BITS: usize>(w: Weights, g: usize) -> Group {
+    unsafe { unpack::<BITS>(load_packed::<BITS>(w, g)) }
+}
+#[inline(always)]
+fn unpack<const BITS: usize>(p: Packed) -> Group {
+    {
+        let Packed { low, high, scale: s, top } = p;
         let mut q = [0; 8];
         let mut i = 0;
         while i < 8 {
@@ -65,7 +97,6 @@ unsafe fn load_group<const BITS: usize>(w: Weights, g: usize) -> Group {
                 };
             i += 1;
         }
-        let (s, top) = (load_u16(w.scale.add(g)), load_u32(w.top.add(g / 8)));
         let (a, b) = (s & 255, s >> 8);
         if BITS == 6 {
             let d = half(top);
@@ -125,11 +156,11 @@ unsafe fn dot_group<const BITS: usize>(w: Group, x: Input, g: usize) -> f32 {
     }
 }
 
-/// 32 values of h from gate and up results, a warp's work, to pick p's row.
+/// 32 values of h, a warp's work, to pick p's row.
 #[inline(always)]
-unsafe fn store_h(gate: f32, up: f32, h: *mut i8, hs: *mut f32, p: usize, at: usize) {
+unsafe fn store_h(v: f32, h: *mut i8, hs: *mut f32, p: usize, at: usize) {
     unsafe {
-        let (q, s) = quantize(gate * sigmoid(gate) * up, 127.0);
+        let (q, s) = quantize(v, 127.0);
         store_byte_if(true, h.add(p * FF + at + thread() % 32), q);
         store_if(thread().is_multiple_of(32), hs.add((p * FF + at) / 32), s);
     }
@@ -190,8 +221,8 @@ pub unsafe extern "ptx-kernel" fn read_pick(logits: *const f32, stride: u32, ids
     }
 }
 
-/// Blocks 0..33 do the router and the shared expert's gate, 8 rows each; blocks 33..49 its gate and up rows (Q8_0
-/// planes), 32 of each; the last to finish picks and plans. 256 threads.
+/// Blocks 0..33 do the router and the shared expert's gate, 8 rows each; blocks 33..97 its gate and up rows (Q8_0
+/// planes), 8 of each; the last to finish picks and plans. 256 threads.
 #[inline(always)]
 unsafe fn route<const T: usize>(
     router: *const u32,      // bf16 [EXPERTS + 1][N], the shared expert's gate last
@@ -202,8 +233,7 @@ unsafe fn route<const T: usize>(
     xs: *const f32,
     logits: *mut f32,        // [T][EXPERTS + 1]
     weight: *mut f32,        // [T][TOPK], then the shared expert's [T]
-    h: *mut i8,              // [T * TOPK + T][FF]: the picks, then the shared expert's
-    hs: *mut f32,            // [T * TOPK + T][FF / 32]
+    shared_h: *mut f32,      // [T][FF]: the shared expert's h, which gate_up rounds
     plan: *mut Plan,
     counter: *mut u32,
 ) {
@@ -222,109 +252,95 @@ unsafe fn route<const T: usize>(
                 k += 1;
             }
         } else {
-            // each warp has 4 gate rows and the same 4 up rows
-            let first = (b - ROUTER) * 32;
-            let results = sm + 16; // [2][32]
+            // each warp has a gate row and the same up row, for all tokens
+            let row = (b - ROUTER) * 8 + warp;
             let mut w = [[[0u32; 4]; 4]; 2];
             let mut s = [[0f32; 4]; 2];
-            let row = |r: usize, half: usize| half * FF + first + warp * 4 + r;
+            let mut i = 0;
+            while i < 8 {
+                let at = (i / 4 * FF + row) * N + i % 4 * 512 + lane * 16;
+                w[i / 4][i % 4] = load4(shared_q.byte_add(at));
+                s[i / 4][i % 4] = load_half(shared_s.add(at / 32));
+                i += 1;
+            }
             let (mut k, tokens) = (0, times(T));
             while k < tokens {
-                let mut half = 0;
-                while half < 2 {
-                    let mut pass = 0;
-                    let mut v = [0f32; 4];
-                    while pass < 4 {
-                        let mut r = 0;
-                        while r < 4 {
-                            let at = row(r, half) * N + pass * 512 + lane * 16;
-                            w[half][r] = load4(shared_q.byte_add(at));
-                            s[half][r] = load_half(shared_s.add(at / 32));
-                            r += 1;
-                        }
-                        let at = k * N + pass * 512 + lane * 16;
-                        let (q, d) = (load4(xq.add(at) as *const u32), load_f32(xs.add(at / 32)));
-                        let mut r = 0;
-                        while r < 4 {
-                            let w = w[half][r];
-                            let dot = dot4(w[0], q[0], dot4(w[1], q[1], dot4(w[2], q[2], dot4(w[3], q[3], 0))));
-                            v[r] = fma(s[half][r] * d, dot as f32, v[r]);
-                            r += 1;
-                        }
-                        pass += 1;
+                let mut v = [0f32; 2];
+                let mut i = 0;
+                while i < 4 {
+                    let at = k * N + i * 512 + lane * 16;
+                    let (q, d) = (load4(xq.add(at) as *const u32), load_f32(xs.add(at / 32)));
+                    let mut half = 0;
+                    while half < 2 {
+                        let w = w[half][i];
+                        let dot = dot4(w[0], q[0], dot4(w[1], q[1], dot4(w[2], q[2], dot4(w[3], q[3], 0))));
+                        v[half] = fma(s[half][i] * d, dot as f32, v[half]);
+                        half += 1;
                     }
-                    let (r, v) = lane_sums(v, lane, 32);
-                    put_f32_if(lane.is_multiple_of(8), results + (half * 32 + warp * 4 + r) * 4, v);
-                    half += 1;
+                    i += 1;
                 }
-                barrier();
-                if hidden(warp) == 0 {
-                    let (g, u) = (get_f32(results + lane * 4), get_f32(results + (32 + lane) * 4));
-                    store_h(g, u, h, hs, T * TOPK + k, first);
-                }
-                barrier();
+                let gate = lane_sum(v[0], 32);
+                let up = lane_sum(v[1], 32);
+                store_if(lane == 0, shared_h.add(k * FF + row), gate * sigmoid(gate) * up);
                 k += 1;
             }
         }
+        // the experts somebody wants, a bit each
+        let wanted = sm + 16;
+        let ids = wanted + EXPERTS / 8; // [T * TOPK]
+        put_if(t < EXPERTS / 32, wanted + t % (EXPERTS / 32) * 4, 0);
         if !last_block(counter, sm) {
             return;
         }
 
-        // picks: a warp a token, lane l holds experts l + 32 i. The lower number wins a tie
-        let ids = sm + 16; // [T * TOPK]
-        if hidden(warp) < T {
-            let first_weight = weight;
-            let (ids, weight) = (ids + warp * TOPK * 4, weight.add(warp * TOPK));
-            pick(logits.add(warp * (EXPERTS + 1)), weight, |k, id| put(ids + k * 4, id));
-            let gate = read_shared_l2(logits.add(warp * (EXPERTS + 1) + EXPERTS));
-            store_if(lane == 0, first_weight.add(T * TOPK + warp), sigmoid(gate));
-        }
-        barrier();
-
-        // the plan: one job for each different expert
-        let first = ids + T * TOPK * 4; // [T * TOPK]: the first pick of the same expert
-        if hidden(t) < T * TOPK {
-            let id = get(ids + t * 4);
-            let (mut f, mut i) = (t, times(T * TOPK));
-            while i > 0 {
-                i -= 1;
-                f = if get(ids + i * 4) == id { i } else { f };
-            }
-            put(first + t * 4, f as u32);
-        }
         // no pick yet
         let mut i = t;
         while i < T * TOPK * MAXT {
             store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(i), -1);
             i += threads();
         }
+        // picks: a warp a token, lane l holds experts l + 32 i. The lower number wins a tie
+        if hidden(warp) < T {
+            let first_weight = weight;
+            let (ids, weight) = (ids + warp * TOPK * 4, weight.add(warp * TOPK));
+            pick(logits.add(warp * (EXPERTS + 1)), weight, |k, id| {
+                put(ids + k * 4, id);
+                put_bits_if(lane == 0, wanted + id as usize / 32 * 4, 1 << (id % 32));
+            });
+            let gate = read_shared_l2(logits.add(warp * (EXPERTS + 1) + EXPERTS));
+            store_if(lane == 0, first_weight.add(T * TOPK + warp), sigmoid(gate));
+        }
         barrier();
+
+        // the plan: one job for each different expert, in the experts' order: then a token adds up its picks in the same
+        // order whatever else is in the pass, and the result is the same to the last bit
         if hidden(t) < T * TOPK {
-            // jobs are in the experts' order: then a token adds up its picks in the same order whatever else is in the
-            // pass, and the result is the same to the last bit
-            let (f, id) = (get(first + t * 4) as usize, get(ids + t * 4));
-            let (mut job, mut jobs, mut i, picks) = (0, 0, 0, times(T * TOPK));
-            while i < picks {
-                let new = (get(first + i * 4) as usize == i) as usize;
-                job += if get(ids + i * 4) < id { new } else { 0 };
-                jobs += new;
+            let id = get(ids + t * 4) as usize;
+            let (mut job, mut jobs, mut i) = (0, 0, 0);
+            while i < EXPERTS / 32 {
+                let bits = get(wanted + i * 4);
+                let below = if i < id / 32 { bits } else if i == id / 32 { bits & ((1 << (id % 32)) - 1) } else { 0 };
+                job += below.count_ones() as usize;
+                jobs += bits.count_ones();
                 i += 1;
             }
-            store_int_if(f == t, (&raw mut (*plan).expert).cast::<i32>().add(job), id as i32);
+            store_int_if(true, (&raw mut (*plan).expert).cast::<i32>().add(job), id as i32);
             store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(job * MAXT + t / TOPK), t as i32);
             store_int_if(t == 0, &raw mut (*plan).jobs, jobs as i32);
         }
     }
 }
 
-/// h of every pick. An item is 32 gate rows and the same 32 up rows of a job; blocks of 256 threads share them out.
+/// h of every pick. An item is 32 gate rows and the same 32 up rows of a job; blocks of 256 threads share them out. The
+/// first 16 T blocks (there must be so many) also round 32 values of the shared expert's.
 #[inline(always)]
 unsafe fn gate_up<const BITS: usize, const R: usize, const T: usize>(
     w: Weights, // [EXPERTS][2 FF][N], an expert's gate rows first
     xq: *const i8,
     xs: *const f32,
-    h: *mut i8,
-    hs: *mut f32,
+    shared_h: *const f32,
+    h: *mut i8, // [T * TOPK + T][FF]: the picks, then the shared expert's
+    hs: *mut f32, // [T * TOPK + T][FF / 32]
     plan: *const Plan,
 ) {
     const ITEMS: usize = FF / 32;
@@ -342,11 +358,21 @@ unsafe fn gate_up<const BITS: usize, const R: usize, const T: usize>(
             k += 1;
         }
         let items = load_u32((&raw const (*plan).jobs).cast()) as usize * ITEMS;
+        if hidden(warp) == 0 && block() < T * ITEMS {
+            let (token, first) = (block() / ITEMS, block() % ITEMS * 32);
+            store_h(load_f32(shared_h.add(token * FF + first + lane)), h, hs, T * TOPK + token, first);
+        }
         barrier();
         let mut item = block();
         while item < items {
             let (job, first) = (item / ITEMS, item % ITEMS * 32);
             let expert = load_u32((&raw const (*plan).expert).cast::<u32>().add(job)) as usize;
+            let picks = picks_of::<T>(plan, job);
+            let (mut some, mut k) = (0u32, 0);
+            while k < T {
+                some |= ((picks[k] >= 0) as u32) << k;
+                k += 1;
+            }
             let (mut pass, passes) = (0, times(passes));
             while pass < passes {
                 // gate rows are 0 .. 32 of the item, up rows 32 .. 64
@@ -367,7 +393,7 @@ unsafe fn gate_up<const BITS: usize, const R: usize, const T: usize>(
                 }
                 let mut k = 0;
                 while k < tokens {
-                    if load_u32((&raw const (*plan).pick).cast::<u32>().add(job * MAXT + k)) as i32 >= 0 {
+                    if some >> k & 1 != 0 {
                         let mut v = [0f32; R];
                         let mut r = 0;
                         while r < R {
@@ -390,7 +416,8 @@ unsafe fn gate_up<const BITS: usize, const R: usize, const T: usize>(
                 let pick = load_u32((&raw const (*plan).pick).cast::<u32>().add(job * MAXT + warp)) as i32;
                 if pick >= 0 {
                     let at = results + (warp * 64 + lane) * 4;
-                    store_h(get_f32(at), get_f32(at + 32 * 4), h, hs, pick as usize, first);
+                    let (gate, up) = (get_f32(at), get_f32(at + 32 * 4));
+                    store_h(gate * sigmoid(gate) * up, h, hs, pick as usize, first);
                 }
             }
             barrier();
@@ -399,8 +426,8 @@ unsafe fn gate_up<const BITS: usize, const R: usize, const T: usize>(
     }
 }
 
-/// y = the weighted sum of all picks and the shared expert. 128 blocks of 256 threads make 16 values each: half a warp a
-/// row. A lane keeps its part of a row's sum over all the experts, so the lanes are added up only once.
+/// y = the weighted sum of all picks and the shared expert. A block makes DOWN_ROWS values, half a warp each: then every
+/// core has one block and the same work, whatever the experts are. A lane keeps its part of a row's sum over all the experts, so the lanes are added up only once.
 #[inline(always)]
 unsafe fn down<const BITS: usize, const T: usize>(
     w: Weights,           // [EXPERTS][N][FF]
@@ -416,7 +443,10 @@ unsafe fn down<const BITS: usize, const T: usize>(
     unsafe {
         let (t, sm) = (thread(), shared());
         let l = t % LANES;
-        let row = block() * 16 + t / LANES;
+        let row = block() * DOWN_ROWS + t / LANES;
+        // the last block has a few rows too many
+        let live = row < N;
+        let row = if live { row } else { 0 };
         let x = |p: usize| input_at(sm + p * input_bytes(FF), FF);
         let weights = sm + (T * TOPK + T) * input_bytes(FF);
         let mut i = t;
@@ -443,14 +473,19 @@ unsafe fn down<const BITS: usize, const T: usize>(
 
         let mut sum = [0f32; T];
         let mut job = 0;
+        // the next expert's weights are on their way while this one's are used
+        let fetch = |job: usize| {
+            let expert = load_u32((&raw const (*plan).expert).cast::<u32>().add(if job < jobs { job } else { 0 })) as usize;
+            (load_packed::<BITS>(w, (expert * N + row) * LANES + l), picks_of::<T>(plan, if job < jobs { job } else { 0 }))
+        };
+        let mut next = fetch(0);
         while job < jobs {
-            let expert = load_u32((&raw const (*plan).expert).cast::<u32>().add(job)) as usize;
-            let g = load_group::<BITS>(w, (expert * N + row) * LANES + l);
+            let (g, picks) = (unpack::<BITS>(next.0), next.1);
+            next = fetch(job + 1);
             let mut k = 0;
             while k < T {
-                let pick = load_u32((&raw const (*plan).pick).cast::<u32>().add(job * MAXT + k)) as i32;
-                if pick >= 0 {
-                    let p = pick as usize;
+                if picks[k] >= 0 {
+                    let p = picks[k] as usize;
                     sum[k] = fma(get_f32(weights + p * 4), dot_group::<BITS>(g, x(p), l), sum[k]);
                 }
                 k += 1;
@@ -467,7 +502,7 @@ unsafe fn down<const BITS: usize, const T: usize>(
                 sum[k] = fma(get_f32(weights + p * 4) * s[i] * get_f32(x(p).s + l * 4), dot as f32, sum[k]);
                 i += 1;
             }
-            store_if(l == 0, y.add(k * N + row), lane_sum(sum[k], LANES));
+            store_if(live && l == 0, y.add(k * N + row), lane_sum(sum[k], LANES));
             k += 1;
         }
     }
@@ -478,9 +513,9 @@ macro_rules! kernels {
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $route(
             router: *const u32, shared_q: *const u32, shared_s: *const u16, x: *const f32, xq: *const i8, xs: *const f32,
-            logits: *mut f32, weight: *mut f32, h: *mut i8, hs: *mut f32, plan: *mut i32, counter: *mut u32,
+            logits: *mut f32, weight: *mut f32, shared_h: *mut f32, plan: *mut i32, counter: *mut u32,
         ) {
-            unsafe { route::<$t>(router, shared_q, shared_s, x, xq, xs, logits, weight, h, hs, plan.cast(), counter) }
+            unsafe { route::<$t>(router, shared_q, shared_s, x, xq, xs, logits, weight, shared_h, plan.cast(), counter) }
         }
         kernels!(gate_up $gu4, 4, $t);
         kernels!(gate_up $gu5, 5, $t);
@@ -491,9 +526,9 @@ macro_rules! kernels {
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             low: *const u32, high: *const u32, scale: *const u16, top: *const u32,
-            xq: *const i8, xs: *const f32, h: *mut i8, hs: *mut f32, plan: *const i32,
+            xq: *const i8, xs: *const f32, shared_h: *const f32, h: *mut i8, hs: *mut f32, plan: *const i32,
         ) {
-            unsafe { gate_up::<$bits, ROWS, $t>(Weights { low, high, scale, top }, xq, xs, h, hs, plan.cast()) }
+            unsafe { gate_up::<$bits, ROWS, $t>(Weights { low, high, scale, top }, xq, xs, shared_h, h, hs, plan.cast()) }
         }
     };
     (down $name:ident, $bits:literal, $t:literal) => {

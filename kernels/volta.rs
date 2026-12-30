@@ -478,3 +478,18 @@ pub unsafe fn put_half_if(yes: bool, at: usize, v: f32) {
             in(reg32) v, in(reg32) yes as u32, in(reg32) at as u32, options(nostack));
     }
 }
+#[inline(always)]
+pub unsafe fn put_if(yes: bool, at: usize, v: u32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {}, 0;", "@yes st.shared.u32 [{}], {};", "}}",
+            in(reg32) yes as u32, in(reg32) at as u32, in(reg32) v, options(nostack));
+    }
+}
+/// Sets bits of a word of shared memory; many threads may at once.
+#[inline(always)]
+pub unsafe fn put_bits_if(yes: bool, at: usize, bits: u32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", ".reg .b32 old;", "setp.ne.s32 yes, {}, 0;", "@yes atom.shared.or.b32 old, [{}], {};", "}}",
+            in(reg32) yes as u32, in(reg32) at as u32, in(reg32) bits, options(nostack));
+    }
+}
