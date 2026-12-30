@@ -1,0 +1,520 @@
+//! The model on the GPU.
+
+use anyhow::{Result, ensure};
+
+use crate::gguf::Tensor;
+use crate::gpu::{Buffer, Gpu, Kernel, Module};
+use crate::model::*;
+use crate::pack::{Planes, planes, split_q8, to_bf16};
+
+pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
+
+/// Tokens one pass can take.
+pub const MAXT: usize = 8;
+/// Tokens attention can look at without choosing between them, which it cannot do yet.
+pub const CONTEXT: usize = KEEP * POOL;
+
+/// Rows of a matrix made of several, all with the same input.
+const RECURRENT_ROWS: usize = NCH + NVH * HS;
+const ATTENTION_ROWS: usize = NQH * 2 * HD + 2 * NKV * HD;
+const INDEX_ROWS: usize = (IXH + 1) * IXD;
+const NGRAM_ROWS: usize = D + N;
+/// Shares attention splits its tokens into (kernels/attention.rs).
+const SHARES: usize = 32;
+
+/// The hyper-connection read's weights: norm, down with its inject rows, up.
+struct Mix([Buffer; 5]);
+
+enum Mixer {
+    Recurrent {
+        input: [Buffer; 2],
+        output: [Buffer; 2],
+        /// beta and alpha rows (2), convolution, a, dt, norm
+        rest: [Buffer; 6],
+        history: Buffer,
+        state: Buffer,
+    },
+    Attention {
+        input: [Buffer; 2],
+        output: [Buffer; 2],
+        index: Buffer,
+        /// query, key, index query, index key
+        norms: [Buffer; 4],
+        k: Buffer,
+        v: Buffer,
+        raw: Buffer,
+        pooled: Buffer,
+    },
+}
+
+struct Layer {
+    mix: [Mix; 2],
+    mixer: Mixer,
+    router: Buffer,
+    shared_gate_up: [Buffer; 2],
+    shared_down: [Buffer; 2],
+    gate_up: ([Buffer; 4], usize),
+    down: ([Buffer; 4], usize),
+}
+
+struct Ngram {
+    input: Buffer,
+    /// key, query, convolution
+    norms: [Buffer; 3],
+    conv: Buffer,
+    history: Buffer,
+}
+
+/// Kernels made for a number of tokens.
+struct Sized {
+    dense_2048: Kernel,
+    dense_4096: Kernel,
+    exact: Kernel,
+    mix: Kernel,
+    recurrent: Kernel,
+    route: Kernel,
+    gate_up: [Kernel; 2],
+    down: [Kernel; 2],
+}
+
+struct Kernels {
+    sized: Vec<Sized>,
+    prepare: Kernel,
+    attend: Kernel,
+    gather: Kernel,
+    ngram_gate: Kernel,
+    ngram_conv: Kernel,
+}
+
+/// What passes from kernel to kernel.
+struct Work {
+    streams: Buffer,
+    last: Buffer,
+    inject: Buffer,
+    /// what `last` and `inject` are when nothing is left to add
+    nothing: Buffer,
+    x: Buffer,
+    xq: Buffer,
+    xs: Buffer,
+    parts: Buffer,
+    /// for the grid barriers of `mix`, which never reset it, and for `route`, which does
+    counter: Buffer,
+    route_counter: Buffer,
+    rows: Buffer,
+    index: Buffer,
+    y: Buffer,
+    ys: Buffer,
+    q: Buffer,
+    iq: Buffer,
+    shares: Buffer,
+    sums: Buffer,
+    logits: Buffer,
+    weight: Buffer,
+    h: Buffer,
+    hs: Buffer,
+    plan: Buffer,
+    words: Buffer,
+    out: Buffer,
+}
+
+/// Sees each layer's results: name, layer, values for every token of the pass.
+pub type Tap<'a> = &'a mut dyn FnMut(&str, usize, Vec<f32>) -> Result<()>;
+
+pub struct Engine<'a> {
+    gpu: Gpu,
+    m: &'a Model,
+    k: Kernels,
+    w: Work,
+    layers: Vec<Layer>,
+    ngram: Ngram,
+    head: (Mix, [Buffer; 2]),
+    rope: Buffer,
+    tokens: Vec<usize>,
+}
+
+fn kernels(gpu: &Gpu) -> Result<Kernels> {
+    // blocks of 1024 threads need the smaller of the two
+    let (small, large): (Module, Module) = (gpu.module(PTX, Some(64))?, gpu.module(PTX, Some(128))?);
+    let sized = |t: usize| -> Result<Sized> {
+        let k = |name: &str| large.kernel(&format!("{name}_{t}"));
+        let s = Sized {
+            dense_2048: k("dense_2048")?,
+            dense_4096: k("dense_4096")?,
+            exact: k("exact")?,
+            mix: small.kernel(&format!("mix_{t}"))?,
+            recurrent: small.kernel(&format!("recurrent_{t}"))?,
+            route: k("route")?,
+            gate_up: [k("gate_up_4")?, k("gate_up_5")?],
+            down: [k("down_5")?, k("down_6")?],
+        };
+        s.mix.prefer_shared()?;
+        Ok(s)
+    };
+    Ok(Kernels {
+        sized: (1..=MAXT).map(sized).collect::<Result<_>>()?,
+        prepare: large.kernel("attention_prepare")?,
+        attend: large.kernel("attention_attend")?,
+        gather: large.kernel("attention_gather")?,
+        ngram_gate: small.kernel("ngram_gate")?,
+        ngram_conv: large.kernel("ngram_conv")?,
+    })
+}
+
+struct Loader<'a> {
+    gpu: &'a Gpu,
+    m: &'a Model,
+}
+
+impl Loader<'_> {
+    fn data(&self, t: &Tensor) -> &[u8] {
+        self.m.gguf.data(t)
+    }
+    fn upload(&self, t: &Tensor) -> Result<Buffer> {
+        self.gpu.upload(self.data(t))
+    }
+    /// Rows of several Q8_0 matrices, one after the other, with `zeros` empty ones at the end.
+    fn q8(&self, ts: &[&Tensor], zeros: usize) -> Result<[Buffer; 2]> {
+        let (mut q, mut s) = (vec![], vec![]);
+        for t in ts {
+            ensure!(t.ty == crate::quant::Type::Q8_0, "{} is {:?}, raiko needs Q8_0", t.name, t.ty);
+            let [a, b] = split_q8(self.data(t));
+            q.extend(a);
+            s.extend(b);
+        }
+        q.resize(q.len() + zeros * ts[0].ne[0], 0);
+        s.resize(s.len() + zeros * ts[0].ne[0] / 16, 0);
+        Ok([self.gpu.upload(&q)?, self.gpu.upload(&s)?])
+    }
+    fn bf16(&self, ts: &[&Tensor]) -> Result<Buffer> {
+        let mut v = vec![];
+        for t in ts {
+            match t.ty {
+                crate::quant::Type::BF16 => v.extend_from_slice(self.data(t)),
+                crate::quant::Type::F32 => v.extend(to_bf16(self.data(t))?),
+                // the Q8 file's: rounding to 16 bits is far below its own
+                _ => {
+                    let mut row = vec![0.0; t.ne[0]];
+                    for r in 0..t.rows() {
+                        self.m.gguf.row(t, r, &mut row);
+                        v.extend(row.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()));
+                    }
+                }
+            }
+        }
+        self.gpu.upload(&v)
+    }
+    fn floats(&self, t: &Tensor) -> Result<Buffer> {
+        let mut v = vec![0.0; t.ne[0] * t.rows()];
+        v.chunks_exact_mut(t.ne[0]).enumerate().for_each(|(r, v)| self.m.gguf.row(t, r, v));
+        self.gpu.upload(&v)
+    }
+    fn planes(&self, p: &Planes) -> Result<([Buffer; 4], usize)> {
+        let up = |v: &Vec<u8>| self.gpu.upload(v);
+        Ok(([up(&p.low)?, up(&p.high)?, up(&p.scale)?, up(&p.top)?], p.bits))
+    }
+    fn mix(&self, norm: &Tensor, down: &Tensor, up: &Tensor) -> Result<Mix> {
+        // the head's has no inject rows
+        let [dq, ds] = self.q8(&[down], LR + HC - down.rows())?;
+        let [uq, us] = self.q8(&[up], 0)?;
+        Ok(Mix([self.upload(norm)?, dq, ds, uq, us]))
+    }
+
+    fn layer(&self, l: usize) -> Result<Layer> {
+        let t = |name: &str| self.m.layer(l, name);
+        let mix = |half: &str| {
+            let t = |name: &str| self.m.layer(l, &format!("hc_{half}_{name}.weight"));
+            self.mix(t("norm")?, t("down_inject")?, t("up")?)
+        };
+        let mixer = if is_attention(l) {
+            Mixer::Attention {
+                input: self.q8(&[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?], 0)?,
+                output: self.q8(&[t("attn_output.weight")?], 0)?,
+                index: self.bf16(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
+                norms: [
+                    self.upload(t("attn_q_norm.weight")?)?,
+                    self.upload(t("attn_k_norm.weight")?)?,
+                    self.upload(t("indexer.q_norm.weight")?)?,
+                    self.upload(t("indexer.k_norm.weight")?)?,
+                ],
+                k: self.gpu.zeros(CONTEXT * NKV * HD * 2)?,
+                v: self.gpu.zeros(CONTEXT * NKV * HD * 2)?,
+                raw: self.gpu.zeros(16 * IXD * 4)?,
+                pooled: self.gpu.zeros(CONTEXT / POOL * IXD * 2)?,
+            }
+        } else {
+            let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], 0)?;
+            Mixer::Recurrent {
+                input: self.q8(&[t("attn_qkv_gate.weight")?], 0)?,
+                output: self.q8(&[t("ssm_out.weight")?], 0)?,
+                rest: [
+                    gq,
+                    gs,
+                    self.floats(t("ssm_conv1d.weight")?)?,
+                    self.upload(t("ssm_a")?)?,
+                    self.upload(t("ssm_dt.bias")?)?,
+                    self.upload(t("ssm_norm.weight")?)?,
+                ],
+                history: self.gpu.zeros(16 * NCH * 4)?,
+                state: self.gpu.zeros(NVH * HS * HS * 4)?,
+            }
+        };
+        // each expert's gate rows, then its up rows
+        let (gate, up) = (t("ffn_gate_exps.weight")?, t("ffn_up_exps.weight")?);
+        ensure!(gate.ty == up.ty, "layer {l}: gate is {:?} and up {:?}", gate.ty, up.ty);
+        let size = gate.bytes / NEXP;
+        let mut both = Vec::with_capacity(gate.bytes * 2);
+        for e in 0..NEXP {
+            both.extend_from_slice(&self.data(gate)[e * size..][..size]);
+            both.extend_from_slice(&self.data(up)[e * size..][..size]);
+        }
+        let down = t("ffn_down_exps.weight")?;
+        let layer = Layer {
+            mix: [mix("attn")?, mix("ffn")?],
+            mixer,
+            router: self.bf16(&[t("ffn_gate_inp.weight")?, t("ffn_gate_inp_shexp.weight")?])?,
+            shared_gate_up: self.q8(&[t("ffn_gate_shexp.weight")?, t("ffn_up_shexp.weight")?], 0)?,
+            shared_down: self.q8(&[t("ffn_down_shexp.weight")?], 0)?,
+            gate_up: self.planes(&planes(gate.ty, &both)?)?,
+            down: self.planes(&planes(down.ty, self.data(down))?)?,
+        };
+        ensure!(matches!((layer.gate_up.1, layer.down.1), (4 | 5, 5 | 6)), "layer {l}: no kernels for its expert formats");
+        Ok(layer)
+    }
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(gpu: Gpu, m: &'a Model) -> Result<Self> {
+        let k = kernels(&gpu)?;
+        let load = Loader { gpu: &gpu, m };
+        let t = |name: &str| m.gguf.tensor(name);
+        let ple = |name: &str| m.layer(PLE_LAYER, &format!("ple_{name}.weight"));
+        let mut layers = vec![];
+        for l in 0..NL {
+            eprint!("\rloading layer {}/{NL}", l + 1);
+            layers.push(load.layer(l)?);
+        }
+        eprintln!();
+        let ngram = Ngram {
+            input: load.bf16(&[ple("key")?, ple("value")?])?,
+            norms: [load.upload(ple("norm_key")?)?, load.upload(ple("norm_query")?)?, load.upload(ple("norm_conv")?)?],
+            conv: load.floats(ple("conv1d")?)?,
+            history: gpu.zeros(32 * D * 4)?,
+        };
+        let head = (
+            load.mix(t("output_hc_norm.weight")?, t("output_hc_down.weight")?, t("output_hc_up.weight")?)?,
+            load.q8(&[t("output.weight")?], 0)?,
+        );
+        let rope: Vec<f32> = (0..CONTEXT)
+            .flat_map(|p| {
+                let angle = move |i: usize| p as f32 * m.rope_base.powf(-2.0 * i as f32 / NROT as f32);
+                (0..NROT / 2).map(move |i| angle(i).cos()).chain((0..NROT / 2).map(move |i| angle(i).sin()))
+            })
+            .collect();
+        let rope = gpu.upload(&rope)?;
+
+        let floats = |n: usize| gpu.zeros(n * MAXT * 4);
+        let picks = TOPK + 1;
+        let w = Work {
+            streams: floats(D)?,
+            last: floats(N)?,
+            inject: floats(HC)?,
+            nothing: floats(N)?,
+            x: floats(N)?,
+            xq: gpu.zeros(MAXT * N)?,
+            xs: floats(N / 32)?,
+            // [slices][token][rows], square sums, then the low-rank vectors (kernels/mix.rs)
+            parts: floats(16 * (LR + HC + 1) + LR / 32 + LR / 2)?,
+            counter: gpu.zeros(8)?,
+            route_counter: gpu.zeros(4)?,
+            rows: floats(RECURRENT_ROWS)?,
+            index: floats(INDEX_ROWS)?,
+            y: gpu.zeros(MAXT * NVH * HS)?,
+            ys: floats(NVH * HS / 32)?,
+            q: floats(NQH * HD)?,
+            iq: floats(IXH * IXD)?,
+            shares: floats(NQH * SHARES * HD)?,
+            sums: floats(NQH * SHARES * 2)?,
+            logits: floats(NEXP + 1)?,
+            weight: floats(picks)?,
+            h: gpu.zeros(MAXT * picks * FF)?,
+            hs: floats(picks * FF / 32)?,
+            plan: gpu.zeros((1 + MAXT * TOPK * (1 + MAXT)) * 4)?,
+            words: floats(NGRAM_ROWS)?,
+            out: gpu.zeros(VOCAB * 4)?,
+        };
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![] })
+    }
+
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    fn mix(&self, t: usize, w: &Mix, fresh: bool) -> Result<()> {
+        let s = &self.w;
+        let [norm, dq, ds, uq, us] = &w.0;
+        let (last, inject) = if fresh { (&s.nothing, &s.nothing) } else { (&s.last, &s.inject) };
+        let args = [&s.streams, last, inject, norm, dq, ds, uq, us, &s.x, &s.xq, &s.xs, &s.inject, &s.parts, &s.counter].map(|b| b.ptr);
+        // SAFETY: mix.rs's parameters, for at most MAXT tokens
+        unsafe { self.k.sized[t - 1].mix.launch(64, (1024, 1), t.next_multiple_of(2) * 2304, &args) }
+    }
+
+    fn mixer(&self, t: usize, l: usize) -> Result<()> {
+        let (s, k) = (&self.w, &self.k.sized[t - 1]);
+        let pos = self.tokens.len() as u64;
+        let input = |w: &[Buffer; 2], rows: usize| {
+            let args = [w[0].ptr, w[1].ptr, s.xq.ptr, s.xs.ptr, s.rows.ptr, rows as u64];
+            // SAFETY: dense.rs's parameters
+            unsafe { k.dense_2048.launch(480, (256, 1), t * N * 9 / 8, &args) }
+        };
+        let output = |w: &[Buffer; 2]| {
+            let args = [w[0].ptr, w[1].ptr, s.y.ptr, s.ys.ptr, s.last.ptr, N as u64];
+            // SAFETY: dense.rs's parameters
+            unsafe { k.dense_4096.launch(160, (256, 1), t * NVH * HS * 9 / 8, &args) }
+        };
+        match &self.layers[l].mixer {
+            Mixer::Recurrent { input: i, output: o, rest, history, state } => {
+                input(i, RECURRENT_ROWS)?;
+                let [gq, gs, conv, a, dt, norm] = rest;
+                let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys].map(|b| b.ptr).to_vec();
+                args.push(pos);
+                let passes = (t * 3 * HS).div_ceil(1024);
+                // SAFETY: recurrent.rs's parameters
+                unsafe { k.recurrent.launch(NVH, (1024, 1), passes * 4224 + t * (32 + HS * 4 + 128), &args)? };
+                output(o)
+            }
+            Mixer::Attention { input: i, output: o, index, norms, k: keys, v: values, raw, pooled } => {
+                input(i, ATTENTION_ROWS)?;
+                let [qn, kn, iqn, ikn] = norms;
+                // SAFETY: the parameters of dense.rs's `exact` and of attention.rs
+                unsafe {
+                    k.exact.launch(INDEX_ROWS / 8, (256, 1), 0, &[index.ptr, s.x.ptr, s.index.ptr, INDEX_ROWS as u64])?;
+                    let mut args =
+                        [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
+                    args.push(pos);
+                    self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
+                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, pos];
+                    self.k.attend.launch(t * NKV * SHARES, (256, 1), 8 * HD * 4 + 32 * (HD * 4 + 16) + 8 * 33 * 4, &args)?;
+                    let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
+                    self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;
+                }
+                output(o)
+            }
+        }
+    }
+
+    fn experts(&self, t: usize, l: &Layer) -> Result<()> {
+        let (s, k) = (&self.w, &self.k.sized[t - 1]);
+        let ptr = |b: &[Buffer]| b.iter().map(|b| b.ptr).collect::<Vec<_>>();
+        // SAFETY: experts.rs's parameters
+        unsafe {
+            let [gq, gs] = &l.shared_gate_up;
+            let args = [&l.router, gq, gs, &s.x, &s.xq, &s.xs, &s.logits, &s.weight, &s.h, &s.hs, &s.plan, &s.route_counter].map(|b| b.ptr);
+            k.route.launch(49, (256, 1), 1024, &args)?;
+            let args = [ptr(&l.gate_up.0), [&s.xq, &s.xs, &s.h, &s.hs, &s.plan].map(|b| b.ptr).to_vec()].concat();
+            k.gate_up[l.gate_up.1 - 4].launch((t * TOPK * 16).min(320), (256, 1), t * (N * 11 / 8 + 256), &args)?;
+            let args = [ptr(&l.down.0), ptr(&l.shared_down), [&s.h, &s.hs, &s.weight, &s.plan, &s.last].map(|b| b.ptr).to_vec()].concat();
+            k.down[l.down.1 - 5].launch(N / 16, (256, 1), t * (TOPK + 1) * (FF * 11 / 8 + 4), &args)
+        }
+    }
+
+    /// The experts `route` chose, TOPK a token.
+    fn picks(&self, t: usize) -> Result<Vec<f32>> {
+        let plan: Vec<i32> = self.w.plan.read_f32(1 + MAXT * TOPK * (1 + MAXT))?.iter().map(|v| v.to_bits() as i32).collect();
+        let mut picks = vec![-1.0; t * TOPK];
+        for job in 0..plan[0] as usize {
+            for p in &plan[1 + MAXT * TOPK + job * MAXT..][..MAXT] {
+                if let Some(pick) = usize::try_from(*p).ok().and_then(|p| picks.get_mut(p)) {
+                    *pick = plan[1 + job] as f32;
+                }
+            }
+        }
+        Ok(picks)
+    }
+
+    fn add_ngram(&self, t: usize) -> Result<()> {
+        let (s, n, pos) = (&self.w, &self.ngram, self.tokens.len() as u64);
+        // SAFETY: the parameters of dense.rs's `exact` and of ngram.rs
+        unsafe {
+            self.k.sized[t - 1].exact.launch(640, (256, 1), 0, &[n.input.ptr, s.words.ptr, s.rows.ptr, NGRAM_ROWS as u64])?;
+            let [kn, qn, cn] = &n.norms;
+            let mut args = [&s.streams, &s.last, &s.inject, &s.rows, kn, qn, cn, &n.history].map(|b| b.ptr).to_vec();
+            args.push(pos);
+            self.k.ngram_gate.launch(t * HC, (1024, 1), 512, &args)?;
+            self.k.ngram_conv.launch(t * 32, (256, 1), 0, &[s.streams.ptr, n.history.ptr, n.conv.ptr, pos])
+        }
+    }
+
+    /// Takes 1 to MAXT more tokens and gives the logits after the last. With `inputs`, every layer starts from those
+    /// streams instead of the ones the layer before made; `tap` sees what the layers do.
+    pub fn forward(&mut self, tokens: &[usize], inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<Vec<f32>> {
+        let t = tokens.len();
+        ensure!((1..=MAXT).contains(&t), "{t} tokens in one pass");
+        ensure!(self.tokens.len() + t <= CONTEXT, "raiko only does {CONTEXT} tokens for now");
+        let (mut streams, mut words) = (vec![], vec![]);
+        let mut all = self.tokens.clone();
+        let mut row = vec![0.0; N];
+        for &token in tokens {
+            ensure!(token < VOCAB, "token {token} is outside the vocabulary");
+            self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, token, &mut row);
+            (0..HC).for_each(|_| streams.extend_from_slice(&row));
+            all.push(token);
+            words.extend(self.m.ngram(&all)?);
+        }
+        self.w.streams.write(0, &streams)?;
+        self.w.words.write(0, &words)?;
+
+        // is there nothing left to add to the streams?
+        let mut fresh = true;
+        let see = |tap: &mut Option<Tap>, name: &str, l: usize, b: &Buffer, n: usize| match tap {
+            Some(tap) => {
+                self.gpu.sync()?;
+                tap(name, l, b.read_f32(t * n)?)
+            }
+            None => Ok(()),
+        };
+        for (l, layer) in self.layers.iter().enumerate() {
+            if let Some(inputs) = inputs {
+                self.gpu.sync()?;
+                self.w.streams.write(0, &inputs[l])?;
+                fresh = true;
+            }
+            if l == PLE_LAYER {
+                if fresh {
+                    self.w.last.clear()?;
+                    self.w.inject.clear()?;
+                }
+                self.add_ngram(t)?;
+                fresh = true;
+            }
+            self.mix(t, &layer.mix[0], fresh)?;
+            see(&mut tap, "mixer_in", l, &self.w.x, N)?;
+            self.mixer(t, l)?;
+            see(&mut tap, "mixer_out", l, &self.w.last, N)?;
+            self.mix(t, &layer.mix[1], false)?;
+            see(&mut tap, "ffn_in", l, &self.w.x, N)?;
+            self.experts(t, layer)?;
+            see(&mut tap, "ffn_out", l, &self.w.last, N)?;
+            if let Some(tap) = &mut tap {
+                self.gpu.sync()?;
+                tap("experts", l, self.picks(t)?)?;
+            }
+            fresh = false;
+        }
+        if let Some(inputs) = inputs {
+            self.gpu.sync()?;
+            self.w.streams.write(0, &inputs[NL])?;
+            fresh = true;
+        }
+        self.mix(t, &self.head.0, fresh)?;
+        see(&mut tap, "final", NL, &self.w.x, N)?;
+        let at = |b: &Buffer, n: usize| b.ptr + ((t - 1) * n) as u64;
+        let [q, s] = &self.head.1;
+        let args = [q.ptr, s.ptr, at(&self.w.xq, N), at(&self.w.xs, N / 8), self.w.out.ptr, VOCAB as u64];
+        // SAFETY: dense.rs's parameters, for the last token alone
+        unsafe { self.k.sized[0].dense_2048.launch(640, (256, 1), N * 9 / 8, &args)? };
+        self.gpu.sync()?;
+        ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
+        self.tokens = all;
+        self.w.out.read_f32(VOCAB)
+    }
+}

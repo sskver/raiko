@@ -9,6 +9,7 @@
 //!   scale  2 bytes: Q4 and Q5 the group's scale and min, Q6 a scale for each half
 //!   top    4 bytes for 8 groups: the f16 scale of the scales, and that of the mins
 
+use crate::dense::{bf16_row, load_bf16_row};
 use crate::volta::*;
 
 const N: usize = 2048;
@@ -163,29 +164,10 @@ unsafe fn route<const T: usize>(
             let row = b * 8 + warp;
             let live = row <= EXPERTS;
             let from = if live { row } else { EXPERTS };
-            let mut w = [[0u32; 4]; N / 256];
-            let mut i = 0;
-            while i < N / 256 {
-                w[i] = load4(router.byte_add(from * N * 2 + i * 512 + lane * 16));
-                i += 1;
-            }
+            let w = load_bf16_row(router, from, lane);
             let mut k = 0;
             while k < T {
-                let (mut sum, mut i) = (0.0, 0);
-                while i < N / 256 {
-                    let mut j = 0;
-                    while j < 2 {
-                        let v = load4(x.add(k * N + i * 256 + lane * 8 + j * 4) as *const u32);
-                        let (a, c) = (w[i][j * 2], w[i][j * 2 + 1]);
-                        sum = fma(f32::from_bits(a << 16), f32::from_bits(v[0]), sum);
-                        sum = fma(f32::from_bits(a & 0xffff_0000), f32::from_bits(v[1]), sum);
-                        sum = fma(f32::from_bits(c << 16), f32::from_bits(v[2]), sum);
-                        sum = fma(f32::from_bits(c & 0xffff_0000), f32::from_bits(v[3]), sum);
-                        j += 1;
-                    }
-                    i += 1;
-                }
-                store_if(live && lane == 0, logits.add(k * (EXPERTS + 1) + row), lane_sum(sum, 32));
+                store_if(live && lane == 0, logits.add(k * (EXPERTS + 1) + row), lane_sum(bf16_row(w, x.add(k * N), lane), 32));
                 k += 1;
             }
         } else {

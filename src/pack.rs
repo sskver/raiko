@@ -7,55 +7,22 @@ use crate::quant::Type;
 
 /// Q8_0 blocks as two planes: the int8 values, and the f16 scales.
 pub fn split_q8(data: &[u8]) -> [Vec<u8>; 2] {
-    let blocks = data.chunks_exact(34);
-    [blocks.clone().flat_map(|b| &b[2..]).copied().collect(), blocks.flat_map(|b| &b[..2]).copied().collect()]
+    let blocks = data.len() / 34;
+    let (mut q, mut s) = (vec![0; blocks * 32], vec![0; blocks * 2]);
+    for ((b, q), s) in data.chunks_exact(34).zip(q.chunks_exact_mut(32)).zip(s.chunks_exact_mut(2)) {
+        s.copy_from_slice(&b[..2]);
+        q.copy_from_slice(&b[2..]);
+    }
+    [q, s]
 }
 
 /// The planes kernels/experts.rs describes.
-#[derive(Default)]
 pub struct Planes {
     pub bits: usize,
     pub low: Vec<u8>,
     pub high: Vec<u8>,
     pub scale: Vec<u8>,
     pub top: Vec<u8>,
-}
-
-/// The parts of a 256-value block: its 32-value groups' bits, their two scale bytes, and the block's f16 pair.
-struct Block {
-    q: [u8; 256],
-    scale: [[u8; 2]; 8],
-    top: [u8; 4],
-}
-
-fn read(ty: Type, s: &[u8]) -> Block {
-    let mut b = Block { q: [0; 256], scale: [[0; 2]; 8], top: [0; 4] };
-    if ty == Type::Q6_K {
-        for (i, q) in b.q.iter_mut().enumerate() {
-            let (g, i) = (i / 128, i % 128);
-            let low = s[g * 64 + i % 64] >> (i / 64 * 4) & 15;
-            *q = low | (s[128 + g * 32 + i % 32] >> (i / 32 * 2) & 3) << 4;
-        }
-        for (g, d) in b.scale.iter_mut().enumerate() {
-            *d = [s[192 + g * 2], s[193 + g * 2]];
-        }
-        b.top[..2].copy_from_slice(&s[208..210]);
-        return b;
-    }
-    let low = &s[s.len() - 128..];
-    let (scales, mins) = crate::quant::scales_k(&s[4..16]);
-    for (i, q) in b.q.iter_mut().enumerate() {
-        let (g, i) = (i / 32, i % 32);
-        *q = low[g / 2 * 32 + i] >> (g % 2 * 4) & 15;
-        if ty == Type::Q5_K {
-            *q |= (s[16 + i] >> g & 1) << 4;
-        }
-    }
-    for (g, d) in b.scale.iter_mut().enumerate() {
-        *d = [scales[g], mins[g]];
-    }
-    b.top.copy_from_slice(&s[..4]);
-    b
 }
 
 /// Repacks Q4_K, Q5_K or Q6_K blocks.
@@ -67,43 +34,58 @@ pub fn planes(ty: Type, data: &[u8]) -> Result<Planes> {
         _ => bail!("no expert kernel for {ty:?}"),
     };
     let size = ty.bytes(256)?;
-    let parts: Vec<Planes> = data
-        .par_chunks(size * 4096)
-        .map(|data| {
-            let mut p = Planes { bits, ..Planes::default() };
-            for s in data.chunks_exact(size) {
-                let b = read(ty, s);
-                for v in b.q.chunks_exact(32) {
-                    p.low.extend((0..16).map(|i| v[i] & 15 | v[i + 16] << 4));
-                    // word i of a group is values 4i .. 4i + 4, byte j of it value 4i + j
-                    let mut high = 0u64;
-                    for (n, v) in v.iter().enumerate() {
-                        let (i, j) = (n / 4, n % 4);
-                        high |= match bits {
-                            5 => ((v >> 4) as u64) << (j * 8 + i),
-                            _ => ((v >> 4) as u64) << (i / 4 * 32 + j * 8 + i % 4 * 2),
-                        };
+    let blocks = data.len() / size;
+    // bytes a block; Q4 has no high plane, but the kernel has its parameter
+    let high = [1, 32, 64][bits - 4];
+    let mut p = Planes { bits, low: vec![0; blocks * 128], high: vec![0; blocks * high], scale: vec![0; blocks * 16], top: vec![0; blocks * 4] };
+    const MANY: usize = 1024;
+    data.par_chunks(size * MANY)
+        .zip(p.low.par_chunks_mut(128 * MANY))
+        .zip(p.high.par_chunks_mut(high * MANY))
+        .zip(p.scale.par_chunks_mut(16 * MANY).zip(p.top.par_chunks_mut(4 * MANY)))
+        .for_each(|(((data, low), highs), (scale, top))| {
+            for (b, s) in data.chunks_exact(size).enumerate() {
+                if bits == 6 {
+                    scale[b * 16..][..16].copy_from_slice(&s[192..208]);
+                    top[b * 4..][..2].copy_from_slice(&s[208..210]);
+                } else {
+                    let (scales, mins) = crate::quant::scales_k(&s[4..16]);
+                    for g in 0..8 {
+                        scale[b * 16 + g * 2] = scales[g];
+                        scale[b * 16 + g * 2 + 1] = mins[g];
                     }
-                    match bits {
-                        5 => p.high.extend((high as u32).to_le_bytes()),
-                        6 => p.high.extend(high.to_le_bytes()),
-                        _ => {}
-                    }
+                    top[b * 4..][..4].copy_from_slice(&s[..4]);
                 }
-                p.scale.extend(b.scale.as_flattened());
-                p.top.extend(b.top);
+                for g in 0..8 {
+                    // the group's low 4 bits, and those above
+                    let (half, quarter) = (g / 4, g % 4);
+                    let (from, shift) = match bits {
+                        6 => (half * 64 + quarter % 2 * 32, quarter / 2 * 4),
+                        _ => (size - 128 + g / 2 * 32, g % 2 * 4),
+                    };
+                    let v: [u8; 32] = std::array::from_fn(|i| s[from + i] >> shift & 15);
+                    for i in 0..16 {
+                        low[b * 128 + g * 16 + i] = v[i] | v[i + 16] << 4;
+                    }
+                    let above: [u8; 32] = match bits {
+                        5 => std::array::from_fn(|i| s[16 + i] >> g & 1),
+                        6 => std::array::from_fn(|i| s[128 + half * 32 + i] >> (quarter * 2) & 3),
+                        _ => continue,
+                    };
+                    // word i of a group is values 4i .. 4i + 4, byte j of it value 4i + j
+                    let mut h = [0u8; 8];
+                    for (n, v) in above.iter().enumerate() {
+                        let (i, j) = (n / 4, n % 4);
+                        match bits {
+                            5 => h[j] |= v << i,
+                            _ => h[i / 4 * 4 + j] |= v << (i % 4 * 2),
+                        }
+                    }
+                    highs[b * high + g * high / 8..][..high / 8].copy_from_slice(&h[..high / 8]);
+                }
             }
-            p
-        })
-        .collect();
-    let mut all = Planes { bits, ..Planes::default() };
-    for p in parts {
-        all.low.extend(p.low);
-        all.high.extend(p.high);
-        all.scale.extend(p.scale);
-        all.top.extend(p.top);
-    }
-    Ok(all)
+        });
+    Ok(p)
 }
 
 /// f32 values that are all bf16 ones, as bf16.

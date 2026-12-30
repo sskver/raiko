@@ -1,4 +1,6 @@
 mod bench;
+mod check;
+mod engine;
 mod gguf;
 mod gpu;
 mod model;
@@ -13,12 +15,17 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
+use engine::Engine;
+use gpu::Gpu;
 use model::Model;
 use reference::Reference;
 
 const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
+raiko run MODEL IDS [-n N] [-g GPU]  greedy text on the GPU
+raiko check MODEL IDS [-t SIZES] [-g GPU]
+                                      compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
@@ -35,8 +42,23 @@ fn main() -> Result<()> {
                     _ => bail!("{USAGE}"),
                 }
             }
-            let ids = ids.split(',').map(|t| t.trim().parse().with_context(|| format!("token id {t:?}"))).collect::<Result<Vec<_>>>()?;
-            run_reference(&Model::open(path)?, &ids, n, dump)
+            run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
+        }
+        [cmd @ ("run" | "check"), path, ids, ref rest @ ..] => {
+            let (mut n, mut gpu, mut sizes) = (64, 0, vec![1, 3, 8]);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-n", v] => n = v.parse().context("-n")?,
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-t", v] => sizes = numbers(v)?,
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            let (m, ids) = (Model::open(path)?, numbers(ids)?);
+            let start = Instant::now();
+            let mut e = Engine::new(Gpu::open(gpu)?, &m)?;
+            eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
+            if cmd == "check" { check::run(&mut e, &m, &ids, &sizes) } else { generate(&mut e, &ids, n) }
         }
         ["bench", path, ref rest @ ..] => {
             let (mut gpu, mut only, mut other) = (0, None, None);
@@ -52,6 +74,31 @@ fn main() -> Result<()> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+fn numbers(s: &str) -> Result<Vec<usize>> {
+    s.split(',').map(|t| t.trim().parse().with_context(|| format!("not a number: {t:?}"))).collect()
+}
+
+fn generate(e: &mut Engine, prompt: &[usize], n: usize) -> Result<()> {
+    let start = Instant::now();
+    let mut logits = vec![];
+    for t in prompt.chunks(engine::MAXT) {
+        logits = e.forward(t, None, None)?;
+    }
+    let read = start.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let mut out = vec![];
+    for i in 0..n {
+        out.push(argmax(&logits).to_string());
+        if i + 1 < n {
+            logits = e.forward(&[argmax(&logits)], None, None)?;
+        }
+    }
+    let wrote = start.elapsed().as_secs_f64();
+    println!("{}", out.join(","));
+    eprintln!("read {} tokens at {:.0} tok/s, wrote {n} at {:.1} tok/s", e.len() + 1 - n, prompt.len() as f64 / read, (n - 1) as f64 / wrote);
+    Ok(())
 }
 
 fn argmax(v: &[f32]) -> usize {

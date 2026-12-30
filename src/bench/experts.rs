@@ -59,9 +59,7 @@ fn emulate(r: &Reference, m: &Model, l: usize, x: &[f32], picks: &[f32]) -> Resu
 fn load(gpu: &Gpu, m: &Model, r: &Reference, l: usize, seen: &[(Vec<f32>, Vec<f32>, Vec<f32>)]) -> Result<Layer> {
     let data = |n: &str| Ok::<_, anyhow::Error>(m.gguf.data(m.layer(l, &format!("ffn_{n}.weight"))?));
     let upload = |p: &crate::pack::Planes| -> Result<Vec<Buffer>> {
-        // Q4 has no high plane, but the kernel has the parameter
-        let high: &[u8] = if p.high.is_empty() { &[0; 4] } else { &p.high };
-        [&p.low, high, &p.scale, &p.top].into_iter().map(|v| gpu.upload(v)).collect()
+        [&p.low, &p.high, &p.scale, &p.top].into_iter().map(|v| gpu.upload(v)).collect()
     };
     let mut router = to_bf16(data("gate_inp")?)?;
     router.extend(to_bf16(data("gate_inp_shexp")?)?);

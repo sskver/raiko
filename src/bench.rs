@@ -6,13 +6,13 @@ mod mix;
 use anyhow::{Result, ensure};
 use half::f16;
 
+use crate::engine::PTX;
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
 use crate::model::Model;
 use crate::pack::split_q8;
 use crate::quant::Type;
 
-const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 const MAXT: usize = 4;
 
 /// The inputs both ways: int8 plane and f32 scales (raiko), and ggml's q8_1 blocks (Strata).

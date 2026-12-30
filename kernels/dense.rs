@@ -109,12 +109,91 @@ dense! {
     dense_2048_2: 4, 2, 2, false;
     dense_2048_3: 4, 2, 3, false;
     dense_2048_4: 4, 2, 4, false;
+    dense_2048_5: 4, 2, 5, false;
+    dense_2048_6: 4, 2, 6, false;
+    dense_2048_7: 4, 2, 7, false;
+    dense_2048_8: 4, 2, 8, false;
     dense_4096_1: 8, 1, 1, false;
     dense_4096_2: 8, 1, 2, false;
     dense_4096_3: 8, 1, 3, false;
     dense_4096_4: 8, 1, 4, false;
+    dense_4096_5: 8, 1, 5, false;
+    dense_4096_6: 8, 1, 6, false;
+    dense_4096_7: 8, 1, 7, false;
+    dense_4096_8: 8, 1, 8, false;
     dense_8192_1: 16, 1, 1, false;
     dense_8192_2: 16, 1, 2, false;
     dense_8192_3: 16, 1, 3, false;
     dense_8192_4: 16, 1, 4, false;
+}
+
+/// One lane's part of a bf16 row of 2048 . a float input: 8 values in each of the row's 8 chunks.
+#[inline(always)]
+pub unsafe fn bf16_row(w: [[u32; 4]; 8], x: *const f32, lane: usize) -> f32 {
+    unsafe {
+        let (mut sum, mut i) = (0.0, 0);
+        while i < 8 {
+            let mut j = 0;
+            while j < 2 {
+                let v = load4(x.add(i * 256 + lane * 8 + j * 4) as *const u32);
+                let (a, b) = (w[i][j * 2], w[i][j * 2 + 1]);
+                sum = fma(f32::from_bits(a << 16), f32::from_bits(v[0]), sum);
+                sum = fma(f32::from_bits(a & 0xffff_0000), f32::from_bits(v[1]), sum);
+                sum = fma(f32::from_bits(b << 16), f32::from_bits(v[2]), sum);
+                sum = fma(f32::from_bits(b & 0xffff_0000), f32::from_bits(v[3]), sum);
+                j += 1;
+            }
+            i += 1;
+        }
+        sum
+    }
+}
+#[inline(always)]
+pub unsafe fn load_bf16_row(w: *const u32, row: usize, lane: usize) -> [[u32; 4]; 8] {
+    unsafe {
+        let mut v = [[0; 4]; 8];
+        let mut i = 0;
+        while i < 8 {
+            v[i] = load4(w.byte_add(row * 4096 + i * CHUNK + lane * 16));
+            i += 1;
+        }
+        v
+    }
+}
+
+/// y = W x in floats, for bf16 rows of 2048 and the few inputs that must not be rounded.
+#[inline(always)]
+unsafe fn exact<const T: usize>(w: *const u32, x: *const f32, y: *mut f32, rows: u32) {
+    unsafe {
+        let (warp, lane, rows) = (thread() / 32, thread() % 32, rows as usize);
+        let mut row = block() * (threads() / 32) + warp;
+        while row < rows {
+            let w = load_bf16_row(w, row, lane);
+            let mut k = 0;
+            while k < T {
+                store_if(lane == 0, y.add(k * rows + row), lane_sum(bf16_row(w, x.add(k * 2048), lane), 32));
+                k += 1;
+            }
+            row += blocks() * (threads() / 32);
+        }
+    }
+}
+
+macro_rules! exact {
+    ($($name:ident: $t:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(w: *const u32, x: *const f32, y: *mut f32, rows: u32) {
+            unsafe { exact::<$t>(w, x, y, rows) }
+        }
+    )*};
+}
+exact! {
+    exact_1: 1;
+    exact_2: 2;
+    exact_3: 3;
+    exact_4: 4;
+    exact_5: 5;
+    exact_6: 6;
+    exact_7: 7;
+    exact_8: 8;
 }

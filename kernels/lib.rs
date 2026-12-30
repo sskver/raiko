@@ -3,9 +3,12 @@
 #![feature(abi_ptx, asm_experimental_arch)]
 #![allow(clippy::missing_safety_doc)]
 
+mod attention;
 mod dense;
 mod experts;
 mod mix;
+mod ngram;
+mod recurrent;
 mod volta;
 
 #[panic_handler]

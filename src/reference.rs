@@ -172,26 +172,7 @@ impl<'a> Reference<'a> {
 
     /// Hashed 2- and 3-gram embeddings, gated into every stream, then a dilated causal convolution.
     fn ngram(&mut self) -> Result<()> {
-        let g = &self.m.gguf;
-        let mult = g.ints("qwen4exp.ple.layer_multipliers")?;
-        let offset = g.ints("qwen4exp.ple.head_offsets")?;
-        let size = g.ints("qwen4exp.ple.head_vocab_sizes")?;
-        let eos = g.num("qwen4exp.ple.eos_token_id")? as usize;
-        // this token and the two before it; from an end of text on back, they all read as end of text
-        let mut back = self.tokens.iter().rev().copied();
-        let mut hash = back.next().unwrap_or(eos) as u64;
-        hash = hash.wrapping_mul(mult[0]);
-        let mut back = back.take_while(|&t| t != eos).chain(std::iter::repeat(eos));
-
-        let table = g.tensor("per_layer_token_embd.weight")?;
-        let mut e = vec![0.0; N];
-        for (n, e) in e.chunks_exact_mut(PLE_HEADS / 2 * PLE_DIM).enumerate() {
-            hash ^= (back.next().unwrap_or(eos) as u64).wrapping_mul(mult[n + 1]);
-            for (j, e) in e.chunks_exact_mut(PLE_DIM).enumerate() {
-                let h = n * PLE_HEADS / 2 + j;
-                g.row(table, (hash % size[h] + offset[h]) as usize, e);
-            }
-        }
+        let e = self.m.ngram(&self.tokens)?;
         let l = PLE_LAYER;
         let key = self.matvec(self.m.layer(l, "ple_key.weight")?, &e);
         let value = self.matvec(self.m.layer(l, "ple_value.weight")?, &e);

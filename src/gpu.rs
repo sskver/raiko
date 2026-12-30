@@ -36,6 +36,7 @@ driver! {
     cuMemAlloc_v2(*mut u64, usize);
     cuMemFree_v2(u64);
     cuMemcpyHtoD_v2(u64, *const c_void, usize);
+    cuMemsetD8_v2(u64, u8, usize);
     cuMemcpyDtoH_v2(*mut c_void, u64, usize);
     cuModuleLoadDataEx(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleUnload(Handle);
@@ -86,13 +87,14 @@ pub struct Buffer {
     pub bytes: usize,
 }
 
-pub struct Module {
+struct Loaded {
     gpu: Gpu,
     raw: Handle,
 }
+pub struct Module(Rc<Loaded>);
 
-pub struct Kernel<'a> {
-    module: &'a Module,
+pub struct Kernel {
+    module: Rc<Loaded>,
     raw: Handle,
 }
 
@@ -128,6 +130,12 @@ impl Gpu {
         Ok(Buffer { gpu: self.clone(), ptr, bytes })
     }
 
+    pub fn zeros(&self, bytes: usize) -> Result<Buffer> {
+        let b = self.alloc(bytes)?;
+        b.clear()?;
+        Ok(b)
+    }
+
     pub fn upload<T: Copy>(&self, v: &[T]) -> Result<Buffer> {
         let b = self.alloc(size_of_val(v))?;
         b.write(0, v)?;
@@ -143,7 +151,7 @@ impl Gpu {
         // SAFETY: zero-terminated PTX, and one option or none
         let r = unsafe { (d.cuModuleLoadDataEx)(&mut raw, text.as_ptr().cast(), registers.is_some() as c_uint, &mut option, &mut value) };
         d.check(r, "loading the kernels")?;
-        Ok(Module { gpu: self.clone(), raw })
+        Ok(Module(Rc::new(Loaded { gpu: self.clone(), raw })))
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -189,6 +197,11 @@ impl Buffer {
         // SAFETY: in bounds, and the copy is done when the call returns
         d.check(unsafe { (d.cuMemcpyHtoD_v2)(self.ptr + at as u64, v.as_ptr().cast(), n) }, "copying to the GPU")
     }
+    pub fn clear(&self) -> Result<()> {
+        let d = &self.gpu.0.driver;
+        // SAFETY: the whole buffer and no more
+        d.check(unsafe { (d.cuMemsetD8_v2)(self.ptr, 0, self.bytes) }, "clearing GPU memory")
+    }
     pub fn read_f32(&self, n: usize) -> Result<Vec<f32>> {
         ensure!(n * 4 <= self.bytes, "reading past the end of a GPU buffer");
         let mut v = vec![0f32; n];
@@ -206,25 +219,25 @@ impl Drop for Buffer {
 }
 
 impl Module {
-    pub fn kernel(&self, name: &str) -> Result<Kernel<'_>> {
-        let d = &self.gpu.0.driver;
+    pub fn kernel(&self, name: &str) -> Result<Kernel> {
+        let d = &self.0.gpu.0.driver;
         let (c, mut raw) = (CString::new(name)?, null_mut());
-        // SAFETY: the kernel cannot outlive the module
-        d.check(unsafe { (d.cuModuleGetFunction)(&mut raw, self.raw, c.as_ptr()) }, name)?;
+        // SAFETY: the kernel keeps the module loaded
+        d.check(unsafe { (d.cuModuleGetFunction)(&mut raw, self.0.raw, c.as_ptr()) }, name)?;
         // a launch may ask for up to 96 KB of shared memory, twice the default limit
         const MAX_DYNAMIC_SHARED: c_int = 8;
         d.check(unsafe { (d.cuFuncSetAttribute)(raw, MAX_DYNAMIC_SHARED, 96 << 10) }, "kernel attribute")?;
-        Ok(Kernel { module: self, raw })
+        Ok(Kernel { module: self.0.clone(), raw })
     }
 }
-impl Drop for Module {
+impl Drop for Loaded {
     fn drop(&mut self) {
         // SAFETY: loaded in Gpu::module
         unsafe { (self.gpu.0.driver.cuModuleUnload)(self.raw) };
     }
 }
 
-impl Kernel<'_> {
+impl Kernel {
     /// (registers, stack bytes) a thread uses.
     pub fn cost(&self) -> Result<(i32, i32)> {
         let d = &self.module.gpu.0.driver;

@@ -89,6 +89,30 @@ impl Model {
         self.gguf.tensor(&format!("blk.{l}.{name}"))
     }
 
+    /// The n-gram embedding of the last token: 2- and 3-grams, hashed into rows of a table.
+    pub fn ngram(&self, tokens: &[usize]) -> Result<Vec<f32>> {
+        let g = &self.gguf;
+        let mult = g.ints("qwen4exp.ple.layer_multipliers")?;
+        let offset = g.ints("qwen4exp.ple.head_offsets")?;
+        let size = g.ints("qwen4exp.ple.head_vocab_sizes")?;
+        let eos = g.num("qwen4exp.ple.eos_token_id")? as usize;
+        let mut back = tokens.iter().rev().copied();
+        let mut hash = (back.next().unwrap_or(eos) as u64).wrapping_mul(mult[0]);
+        // from an end of text on back, all tokens read as end of text
+        let mut back = back.take_while(|&t| t != eos).chain(std::iter::repeat(eos));
+
+        let table = g.tensor("per_layer_token_embd.weight")?;
+        let mut e = vec![0.0; N];
+        for (n, e) in e.chunks_exact_mut(PLE_HEADS / 2 * PLE_DIM).enumerate() {
+            hash ^= (back.next().unwrap_or(eos) as u64).wrapping_mul(mult[n + 1]);
+            for (j, e) in e.chunks_exact_mut(PLE_DIM).enumerate() {
+                let h = n * PLE_HEADS / 2 + j;
+                g.row(table, (hash % size[h] + offset[h]) as usize, e);
+            }
+        }
+        Ok(e)
+    }
+
     fn check_shapes(&self) -> Result<()> {
         let check = |t: &Tensor, want: [usize; 3]| {
             ensure!(t.ne[..3] == want, "{} is {:?}, raiko needs {want:?}", t.name, &t.ne[..3]);

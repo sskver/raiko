@@ -349,3 +349,56 @@ pub unsafe fn last_block(counter: *mut u32, flag: usize) -> bool {
     barrier();
     unsafe { get(flag) != 0 }
 }
+
+float_op! {
+    log2: "lg2.approx.f32";
+}
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+    exp2(x * core::f32::consts::LOG2_E)
+}
+#[inline(always)]
+pub fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+#[inline(always)]
+pub unsafe fn read4(p: *const f32) -> [f32; 4] {
+    let (a, b, c, d): (f32, f32, f32, f32);
+    unsafe {
+        asm!("ld.global.v4.f32 {{{}, {}, {}, {}}}, [{}];",
+            out(reg32) a, out(reg32) b, out(reg32) c, out(reg32) d, in(reg64) p, options(readonly, nostack));
+    }
+    [a, b, c, d]
+}
+#[inline(always)]
+pub unsafe fn store4(p: *mut f32, v: [f32; 4]) {
+    unsafe {
+        asm!("st.global.v4.f32 [{}], {{{}, {}, {}, {}}};",
+            in(reg64) p, in(reg32) v[0], in(reg32) v[1], in(reg32) v[2], in(reg32) v[3], options(nostack));
+    }
+}
+#[inline(always)]
+pub unsafe fn store_half_if(yes: bool, p: *mut u16, v: f32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", ".reg .b16 h;", "cvt.rn.f16.f32 h, {};", "setp.ne.s32 yes, {}, 0;", "@yes st.global.b16 [{}], h;", "}}",
+            in(reg32) v, in(reg32) yes as u32, in(reg64) p, options(nostack));
+    }
+}
+#[inline(always)]
+pub unsafe fn get4_f32(at: usize) -> [f32; 4] {
+    unsafe { get4(at).map(f32::from_bits) }
+}
+#[inline(always)]
+pub fn larger(a: f32, b: f32) -> f32 {
+    max(a, b)
+}
+/// The largest of the warp's 32 values, in all lanes.
+#[inline(always)]
+pub fn lane_max(mut v: f32) -> f32 {
+    let mut o = 16;
+    while o > 0 {
+        v = max(v, from_lane(v, o));
+        o /= 2;
+    }
+    v
+}
