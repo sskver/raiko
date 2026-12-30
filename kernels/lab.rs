@@ -358,3 +358,20 @@ pub unsafe extern "ptx-kernel" fn lab_load(w: *const u32, scales: *const u16, or
         store_if(sum == 0x1234_5678, out, 1.0);
     }
 }
+
+/// Copies keys and values of blocks from anywhere, pinned RAM too, one KV block a block of threads: 4 KB of keys and 4 KB of values,
+/// 16 bytes a lane, all loads started before the first store. RAM as cache.rs has it: 256 blocks' keys (1 MB), then their values.
+/// Grid: blocks in the list, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn lab_gather(list: *const u32, from: *const u32, to: *mut f32) {
+    unsafe {
+        let (b, t) = (block(), thread());
+        let n = load_u32(list.add(b)) as usize;
+        let at = n / 256 * (2 << 20) + n % 256 * 4096 + t * 16;
+        let keys = load4(from.byte_add(at));
+        let values = load4(from.byte_add(at + (1 << 20)));
+        let to = to.byte_add(b * 8192 + t * 16);
+        store4(to, keys.map(f32::from_bits));
+        store4(to.byte_add(4096), values.map(f32::from_bits));
+    }
+}

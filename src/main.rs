@@ -76,7 +76,7 @@ raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects 
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
-raiko lab [-g GPU] [-k limits|tile|attention|small|switch|load|copy]       experiments that need no model, see LAB.md
+raiko lab [-g GPU] [-k limits|tile|attention|small|switch|load|copy|ram]   experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 

@@ -72,6 +72,30 @@ together want 1.40-1.45 times the blocks of one; 4 want 2.06, 8 want 2.9, 16 wan
 All run at 700-800 GB/s, about what memory gives, but one: `exact_read` (f32 products with bf16 weights) at 27 GB/s. It did
 the router, the n-gram matrix and the index: 37 us a token. **On the tensor cores with f16 weights: 4.**
 
+## Keys and values out of RAM (`-k ram`)
+
+Can a kernel fetch the blocks that attention picked from pinned RAM by itself, without the CPU? One block of threads for 4 KB of keys and 4 KB
+of values, 16 bytes a lane, all loads started before the first store. Random blocks, every one compared; us, the middle of 24 launches:
+
+| blocks | 5 | 20 | 60 | 150 | 300 | 1,000 | 7,000 |
+|---|---|---|---|---|---|---|---|
+| us | 10.2 | 21.5 | 50.2 | 116 | 224 | 734 | 5,126 |
+| GB/s | 4.0 | 7.6 | 9.8 | 10.6 | 11.0 | 11.2 | 11.2 |
+
+So about 6 us and 0.73 us a block, as fast as a plain copy (11.4 to 11.7). Out of 1 GB the same as out of 8. yelena has iommu=pt.
+
+How many blocks would be missing? Recorded in real sessions, the last 5 attention layers, passes of 4 tokens, the slot given up by clock.
+Blocks a layer, and ms a pass for 10 layers at 11.4 GB/s; the 6 us a layer come on top (0.06 ms):
+
+| slots a layer | GB | after 120,000 tokens | after 245,000 |
+|---|---|---|---|
+| 4,096 | 0.34 | 142, 1.02 ms | 270, 1.94 ms |
+| 8,192 | 0.67 | 63, 0.46 | 167, 1.20 |
+| 16,384 | 1.34 | 21, 0.15 | 99, 0.71 |
+| 24,576 | 2.01 | 5, 0.04 | 68, 0.49 |
+
+A pass of 7,680 tokens wants 82% of the old blocks after 120,000 tokens and 91% after 245,000: there everything is copied anyway.
+
 ## Moving a conversation (`-k copy`)
 
 Is it worth keeping conversations that are not in use in VRAM, and not in RAM? Every copy is compared with the original.

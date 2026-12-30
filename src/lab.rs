@@ -32,6 +32,67 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     if only.is_none_or(|o| o == "copy") {
         copy(gpu)?;
     }
+    if only.is_none_or(|o| o == "ram") {
+        ram(gpu)?;
+    }
+    Ok(())
+}
+
+/// How fast does a kernel read scattered blocks of keys and values from pinned RAM by itself?
+fn ram(gpu: &Gpu) -> Result<()> {
+    const BLOCK: usize = 8192;
+    const TIMES: usize = 24;
+    let sizes = [5, 20, 60, 150, 300, 1000, 7000];
+    let kernel = gpu.module(PTX, Some(64))?.kernel("lab_gather")?;
+    let to = gpu.zeros(sizes[sizes.len() - 1] * BLOCK)?;
+    let mut x = 1u32;
+    for gb in [1, 8] {
+        let bytes = gb << 30;
+        let store = gpu.store(Place::Ram, bytes)?;
+        // SAFETY: `store` has that many bytes, and nobody else knows of them yet
+        let words = unsafe { std::slice::from_raw_parts_mut(store.address().expect("it is in RAM") as *mut u32, bytes / 4) };
+        std::thread::scope(|s| {
+            for (i, part) in words.chunks_mut(bytes / 4 / 16).enumerate() {
+                s.spawn(move || part.iter_mut().enumerate().for_each(|(j, w)| *w = (i * (bytes / 4 / 16) + j) as u32));
+            }
+        });
+        let from = store.address().expect("it is in RAM");
+        println!("scattered blocks of 4 KB of keys and 4 KB of values out of {gb} GB of pinned RAM");
+        println!("  blocks    us a launch, middle / worst    GB/s    us each, {TIMES} in a row    GB/s");
+        for n in sizes {
+            // other blocks each time, so that no cache has them
+            let lists: Vec<Vec<u32>> = (0..TIMES)
+                .map(|_| {
+                    let mut next = || {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x % (bytes / BLOCK) as u32
+                    };
+                    (0..n).map(|_| next()).collect()
+                })
+                .collect();
+            let on_gpu = lists.iter().map(|l| gpu.upload(l)).collect::<Result<Vec<_>>>()?;
+            // SAFETY: the list has `n` blocks of `from`, and `to` has room for them
+            let launch = |l: &Buffer| unsafe { kernel.launch(n, (256, 1), 0, &[l.ptr, from, to.ptr]) };
+            let row = gpu.time(|| on_gpu.iter().try_for_each(launch))? * 1e3 / TIMES as f32;
+            let mut each = vec![];
+            for (list, on_gpu) in lists.iter().zip(&on_gpu) {
+                to.clear()?;
+                each.push(gpu.time(|| launch(on_gpu))? * 1e3);
+                let got = to.read_f32(n * BLOCK / 4)?;
+                for (got, b) in got.chunks_exact(BLOCK / 4).zip(list) {
+                    let start = (*b as usize / 256 * (2 << 20) + *b as usize % 256 * 4096) / 4;
+                    let right = (0..BLOCK / 4).all(|i| got[i].to_bits() as usize == start + i % 1024 + i / 1024 * (1 << 18));
+                    ensure!(right, "block {b} is wrong");
+                }
+            }
+            each.sort_unstable_by(f32::total_cmp);
+            let speed = |us: f32| (n * BLOCK) as f32 / us / 1e3;
+            let middle = each[TIMES / 2];
+            println!("  {n:>6} {middle:>15.1} / {:<12.1} {:>7.1} {row:>17.1} {:>16.1}", each[TIMES - 1], speed(middle), speed(row));
+        }
+    }
     Ok(())
 }
 

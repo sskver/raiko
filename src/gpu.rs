@@ -428,6 +428,13 @@ impl Drop for Buffer {
 
 /// All copies go in order with the kernels: a pass that follows waits for them.
 impl Store {
+    /// Where it is, if in RAM. Kernels can read from there too.
+    pub fn address(&self) -> Option<u64> {
+        match &self.memory {
+            Memory::Ram(at) => Some(*at as u64),
+            Memory::Vram(_) => None,
+        }
+    }
     /// Starts copying from GPU memory. Sees what was launched before; later launches may overwrite the source safely.
     pub fn save(&self, at: usize, from: &Buffer, from_at: usize, bytes: usize) -> Result<()> {
         self.fits(at, from, from_at, bytes)?;
