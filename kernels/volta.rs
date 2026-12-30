@@ -212,7 +212,7 @@ pub fn sigmoid(x: f32) -> f32 {
     inverse(1.0 + exp2(x * -core::f32::consts::LOG2_E))
 }
 #[inline(always)]
-fn round(x: f32) -> i32 {
+pub fn round(x: f32) -> i32 {
     let v: i32;
     unsafe { asm!("cvt.rni.s32.f32 {}, {};", out(reg32) v, in(reg32) x, options(pure, nomem, nostack)) };
     v

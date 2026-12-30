@@ -238,8 +238,26 @@ impl Gpu {
         d.check(unsafe { (d.cuCtxSynchronize)() }, "running the kernels")
     }
 
-    /// Runs `f` and returns its kernels in order, each with the ms from the end of the one before to its own end. Copies and
-    /// gaps count for the kernel after them.
+    /// While somebody watches: what the GPU has done since the last mark was this.
+    fn mark(&self, name: impl FnOnce() -> String) -> Result<()> {
+        if let Some(seen) = &mut *self.0.watched.borrow_mut() {
+            let e = self.event()?;
+            e.record()?;
+            seen.push((name(), e.1));
+            // `watch` frees it
+            std::mem::forget(e);
+        }
+        Ok(())
+    }
+    /// A copy, with what the CPU did before it apart.
+    fn copying(&self, name: &str, bytes: usize, copy: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.mark(|| "(the CPU, before a copy)".into())?;
+        copy()?;
+        self.mark(|| format!("({name} {})", if bytes < 1024 { format!("{bytes} bytes") } else { format!("{} KB", bytes / 1024) }))
+    }
+
+    /// Runs `f` and returns its kernels and copies in order, each with the ms from the end of the one before to its own end.
+    /// Gaps count for the kernel after them.
     pub fn watch(&self, f: impl FnOnce() -> Result<()>) -> Result<Vec<(String, f32)>> {
         let start = self.event()?;
         start.record()?;
@@ -326,21 +344,23 @@ impl Buffer {
         ensure!(at + n <= self.bytes, "writing past the end of a GPU buffer");
         let d = &self.gpu.0.driver;
         // SAFETY: in bounds, and the copy is done when the call returns
-        d.check(unsafe { (d.cuMemcpyHtoD_v2)(self.ptr + at as u64, v.as_ptr().cast(), n) }, "copying to the GPU")
+        self.gpu.copying("upload", n, || d.check(unsafe { (d.cuMemcpyHtoD_v2)(self.ptr + at as u64, v.as_ptr().cast(), n) }, "copying to the GPU"))
     }
     /// Copies the first `bytes` of another buffer.
     pub fn copy(&self, at: usize, from: &Buffer, bytes: usize) -> Result<()> {
         ensure!(at + bytes <= self.bytes && bytes <= from.bytes, "copy past the end of a GPU buffer");
         let d = &self.gpu.0.driver;
         // SAFETY: both ranges are inside their buffers
-        d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr, bytes) }, "copying GPU memory")
+        self.gpu.copying("copy", bytes, || d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr, bytes) }, "copying GPU memory"))
     }
     /// Copies `bytes` from place `start` of another buffer.
     pub fn copy_part(&self, at: usize, from: &Buffer, start: usize, bytes: usize) -> Result<()> {
         ensure!(at + bytes <= self.bytes && start + bytes <= from.bytes, "copy past the end of a GPU buffer");
         let d = &self.gpu.0.driver;
         // SAFETY: both ranges are inside their buffers
-        d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr + start as u64, bytes) }, "copying GPU memory")
+        self.gpu.copying("copy", bytes, || {
+            d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr + start as u64, bytes) }, "copying GPU memory")
+        })
     }
     /// Copies `bytes` from further back in the buffer to its start.
     pub fn move_up(&self, from: usize, bytes: usize) -> Result<()> {
@@ -359,7 +379,7 @@ impl Buffer {
         let mut v = vec![0f32; n];
         let d = &self.gpu.0.driver;
         // SAFETY: in bounds on both sides
-        d.check(unsafe { (d.cuMemcpyDtoH_v2)(v.as_mut_ptr().cast(), self.ptr, n * 4) }, "copying from the GPU")?;
+        self.gpu.copying("read", n * 4, || d.check(unsafe { (d.cuMemcpyDtoH_v2)(v.as_mut_ptr().cast(), self.ptr, n * 4) }, "copying from the GPU"))?;
         Ok(v)
     }
 }
@@ -514,14 +534,7 @@ impl Kernel {
             )
         };
         d.check(r, "launching a kernel")?;
-        if let Some(seen) = &mut *self.module.gpu.0.watched.borrow_mut() {
-            let e = self.module.gpu.event()?;
-            e.record()?;
-            seen.push((self.name.clone(), e.1));
-            // `watch` frees it
-            std::mem::forget(e);
-        }
-        Ok(())
+        self.module.gpu.mark(|| format!("{} in {}", self.name, bx * by))
     }
 
     /// Gives the launch as much of the L1 cache as shared memory as it can use.

@@ -1,11 +1,10 @@
-//! DSpine 2, step by step in f32, as src/dspine.rs has it on the CPU: right first, fast later. What is said of the steps
-//! there is not said again here. ROWS rows, one for each token it drafts.
+//! DSpine 2, the steps of src/dspine.rs. What is said of them there is not said again here. ROWS rows, one for each token it
+//! drafts. The matrices are int8 and go through dense.rs, so each step leaves its result as int8 (32 values share a scale) where
+//! a matrix comes next. The recurrent part is recurrent.rs with other weights.
 
-use crate::recurrent::keep_factor;
-use crate::shape::{D, DRAFT_GROUP as GROUP, DRAFT_GROUPS as GROUPS, HC, HD, HS, LOG, N, NKH, NKV, NQH, NROT, NVH, SPINE_CORE as CORE, SPINE_PICKS as PICKS, SPINE_ROWS as ROWS, spine_head};
+use crate::shape::{DRAFT_GROUP as GROUP, DRAFT_GROUPS as GROUPS, HD, LANES, N, NKV, NQH, NROT, POOL, SPINE_BEST as BEST, SPINE_CANDIDATES as CANDIDATES, SPINE_CORE as CORE, SPINE_OUT as OUT, SPINE_PICKS as PICKS, SPINE_ROWS as ROWS};
+use crate::tensor::*;
 use crate::volta::*;
-
-const _: () = assert!(D == HC * N);
 
 #[inline(always)]
 fn wide(v: u32) -> [f32; 2] {
@@ -67,10 +66,6 @@ macro_rules! dense {
 }
 dense! {
     spine_dense_1: 1;
-    spine_dense_5: 5;
-    spine_dense_6: 6;
-    spine_dense_7: 7;
-    spine_dense_10: 10;
 }
 
 /// The RMS norm of rows of N. `step`: from a row's weights to the next's. Grid rows, block 256, 32 bytes.
@@ -92,20 +87,6 @@ pub unsafe extern "ptx-kernel" fn spine_norm(x: *const f32, gamma: *const f32, y
             store_if(true, y.add(row * N + c), v[i] * r * load_f32(gamma.add(row * step as usize + c)));
             i += 1;
         }
-    }
-}
-
-/// The two-tap convolution of dflash.rs, added to `rest` if there is one. Grid ROWS * 8, block 256.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_conv(x: *const f32, dynamic: *const f32, base: *const f32, rest: *const f32, y: *mut f32) {
-    unsafe {
-        let at = block() * 256 + thread();
-        let (row, c) = (at / N, at % N);
-        let d = dynamic.add(row * 4 * GROUPS + c / GROUP);
-        let now = load_f32(x.add(at)) * (load_f32(base.add(c)) + load_f32(d));
-        let before = load_f32(x.add(if row > 0 { at - N } else { at })) * (load_f32(base.add(N + c)) + load_f32(d.add(GROUPS)));
-        let v = now + if row > 0 { before } else { 0.0 };
-        store_if(true, y.add(at), if rest.is_null() { v } else { v + load_f32(rest.add(at)) });
     }
 }
 
@@ -158,17 +139,17 @@ pub unsafe extern "ptx-kernel" fn spine_context(base: *const f32, six: *const f3
     }
 }
 
-/// Queries or keys, `heads` a row and `step` values apart: normed by 1 + gamma, turned by the row's position, and scaled
+/// Queries or keys, `heads` a row and `step` values apart, `stride` from row to row: normed by 1 + gamma, turned by the row's position, and scaled
 /// by 1 + scale if there is one. rope: [ROWS][cosines, sines]. Grid ROWS * heads, block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_turn(
-    x: *const f32, gamma: *const f32, scale: *const f32, rope: *const f32, y: *mut f32, heads: u32, step: u32,
+    x: *const f32, gamma: *const f32, scale: *const f32, rope: *const f32, y: *mut f32, heads: u32, step: u32, stride: u32,
 ) {
     unsafe {
         core::hint::assert_unchecked(heads > 0);
         let (t, at, sm) = (thread(), block(), shared());
         let (row, head) = (at / heads as usize, at % heads as usize);
-        let v = load_f32(x.add(at * step as usize + t));
+        let v = load_f32(x.add(row * stride as usize + head * step as usize + t));
         let r = inverse_sqrt(fma(whole_block(sm, lane_sum(v * v, 32), |a, b| a + b), 1.0 / HD as f32, 1e-6));
         let v = v * r * (1.0 + load_f32(gamma.add(t)));
         put_f32(sm + 32 + t * 4, v);
@@ -180,189 +161,6 @@ pub unsafe extern "ptx-kernel" fn spine_turn(
         let turned = if t < PAIRS { a * cos - b * sin } else { b * cos + a * sin };
         let v = if t < NROT { turned } else { v };
         store_if(true, y.add(at * HD + t), if scale.is_null() { v } else { v * (1.0 + load_f32(scale.add(head * HD + t))) });
-    }
-}
-
-/// One head of one row: the model's cells in `list`, the rows up to this one, and nothing. raw: [ROWS][NQH][query, gate].
-/// Grid ROWS * NQH, block 256, 4 * (cells + ROWS) + 9,248 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_attend(
-    q: *const f32, raw: *const f32, k: *const f32, v: *const f32, // of the rows: [ROWS][heads][HD]
-    keys: *const u16, values: *const u16, // f16 [context][NKV][HD]
-    list: *const u32, cells: u32, sinks: *const f32, y: *mut f32,
-) {
-    unsafe {
-        let (t, sm, cells) = (thread(), shared(), cells as usize);
-        let (warp, lane) = (t / 32, t % 32);
-        let (row, head) = (block() / NQH, block() % NQH);
-        let kv = head / (NQH / NKV);
-        let (small, parts) = (sm, sm + 32); // parts [8][HD]
-        let scores = parts + 8 * HD * 4;
-        let all = cells + row + 1;
-        let q = [0, 4].map(|i| load4(q.add((row * NQH + head) * HD + lane * 8 + i) as *const u32).map(f32::from_bits));
-        // 8 values of a cell for a lane
-        let cell = |c: usize, old: *const u16, new: *const f32| {
-            let mine = c >= cells;
-            let from = load_u32(list.add(if mine { 0 } else { c })) as usize;
-            let a = load4(old.add((from * NKV + kv) * HD + lane * 8) as *const u32);
-            let new = new.add((if mine { c - cells } else { 0 } * NKV + kv) * HD + lane * 8);
-            let b = [load4(new as *const u32).map(f32::from_bits), load4(new.add(4) as *const u32).map(f32::from_bits)];
-            let mut v = [0f32; 8];
-            let mut i = 0;
-            while i < 8 {
-                v[i] = if mine { b[i / 4][i % 4] } else { half(a[i / 2] >> (i % 2 * 16)) };
-                i += 1;
-            }
-            v
-        };
-        let sink = load_f32(sinks.add(head));
-        let (mut most, mut c) = (sink, warp);
-        while c < all {
-            let k = cell(c, keys, k);
-            let (mut s, mut i) = (0.0, 0);
-            while i < 8 {
-                s = fma(q[i / 4][i % 4], k[i], s);
-                i += 1;
-            }
-            let s = lane_sum(s, 32) * (1.0 / 16.0);
-            put_f32_if(lane == 0, scores + c * 4, s);
-            most = larger(most, s);
-            c += 8;
-        }
-        let most = whole_block(small, most, larger);
-        let mut o = [0f32; 8];
-        let (mut sum, mut c) = (0.0, warp);
-        while c < all {
-            let p = exp(get_f32(scores + c * 4) - most);
-            sum += p;
-            let v = cell(c, values, v);
-            let mut i = 0;
-            while i < 8 {
-                o[i] = fma(p, v[i], o[i]);
-                i += 1;
-            }
-            c += 8;
-        }
-        let at = parts + (warp * HD + lane * 8) * 4;
-        put4(at, [o[0], o[1], o[2], o[3]].map(f32::to_bits));
-        put4(at + 16, [o[4], o[5], o[6], o[7]].map(f32::to_bits));
-        let sum = whole_block(small, sum, |a, b| a + b) + exp(sink - most);
-        let (mut o, mut i) = (0.0, 0);
-        while i < 8 {
-            o += get_f32(parts + (i * HD + t) * 4);
-            i += 1;
-        }
-        let at = (row * NQH + head) * HD + t;
-        let gate = sigmoid(load_f32(raw.add((row * NQH + head) * 2 * HD + HD + t)));
-        store_if(true, y.add(at), o * inverse(sum) * gate);
-    }
-}
-
-/// One value head of the recurrent layer over all rows. q and kv have the three tokens before the rows in front. Without
-/// `kv` the state stays as it is. `log`: what the state has yet to learn of the last `kept` tokens, as recurrent.rs left it.
-/// Grid NVH, block 256, 76,928 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_recurrent(
-    q: *const f32, conv_q: *const f32, kv: *const f32, conv_kv: *const f32, // [3 + ROWS][heads][HS] and [heads][HS][4]
-    z: *const f32, beta: *const f32, alpha: *const f32, a_log: *const f32, dt: *const f32, norm: *const f32,
-    state: *const f32, log: *const f32, kept: u32, y: *mut f32,
-) {
-    unsafe {
-        let (t, h, sm) = (thread(), block(), shared());
-        let goes_on = !kv.is_null();
-        let (small, s) = (sm, sm + 32); // the state: [HS columns][HS]
-        let rows = s + HS * HS * 4; // q, k, v: [ROWS][3][HS]
-        let out = rows + ROWS * 3 * HS * 4; // [HS]
-        // 64 of a column's values for each of two threads
-        let (column, part) = (t / 2, t % 2);
-        let mine = s + (column * HS + part * 64) * 4;
-        // the model has the heads in another order
-        let model = spine_head(h);
-        let mut i = 0;
-        while i < 64 {
-            let mut v = load4(state.add((model * HS + column) * HS + part * 64 + i) as *const u32).map(f32::from_bits);
-            let mut n = 0;
-            while n < kept as usize {
-                let log = log.add((n * NVH + model) * LOG);
-                let (delta, keep) = (load_f32(log.add(HS + column)), load_f32(log.add(2 * HS)));
-                let key = load4(log.add(part * 64 + i) as *const u32).map(f32::from_bits);
-                let mut j = 0;
-                while j < 4 {
-                    v[j] = fma(key[j], delta, v[j] * keep);
-                    j += 1;
-                }
-                n += 1;
-            }
-            put4(mine + i * 4, v.map(f32::to_bits));
-            i += 4;
-        }
-        let mut e = t;
-        while e < ROWS * 3 * HS {
-            let (row, which, c) = (e / (3 * HS), e / HS % 3, e % HS);
-            let (x, conv, width, channel) = match which {
-                0 => (q, conv_q, NKH * HS, h / 2 * HS + c),
-                1 => (kv, conv_kv, (NKH + NVH) * HS, h / 2 * HS + c),
-                _ => (kv, conv_kv, (NKH + NVH) * HS, (NKH + h) * HS + c),
-            };
-            let live = which == 0 || goes_on;
-            let (x, conv) = if live { (x, conv) } else { (q, conv_q) };
-            let channel = if live { channel } else { 0 };
-            let (mut sum, mut j) = (0.0, 0);
-            while j < 4 {
-                sum = fma(load_f32(conv.add(channel * 4 + j)), load_f32(x.add((row + j) * width + channel)), sum);
-                j += 1;
-            }
-            put_f32(rows + e * 4, silu(sum));
-            e += 256;
-        }
-        barrier();
-        let mut row = 0;
-        let count = times(ROWS);
-        while row < count {
-            let at = |which: usize, c: usize| rows + ((row * 3 + which) * HS + c) * 4;
-            // both vectors have length 1
-            let v = get_f32(at(t / HS, t % HS));
-            let square = lane_sum(v * v, 32);
-            barrier();
-            put_f32_if(t.is_multiple_of(32), small + t / 32 * 4, square);
-            barrier();
-            let four = |i: usize| get_f32(small + i * 16) + get_f32(small + i * 16 + 4) + get_f32(small + i * 16 + 8) + get_f32(small + i * 16 + 12);
-            let (rq, rk) = (inverse_sqrt(four(0) + 1e-6), inverse_sqrt(four(1) + 1e-6));
-            if goes_on {
-                let beta = sigmoid(load_f32(beta.add(row * NVH + h)));
-                let keep = keep_factor(load_f32(alpha.add(row * NVH + h)) + load_f32(dt.add(h)), -exp(load_f32(a_log.add(h))));
-                let (mut old, mut i) = (0.0, 0);
-                while i < 64 {
-                    let (s, k) = (get4_f32(mine + i * 4), get4_f32(at(1, part * 64 + i)));
-                    old = fma(s[0], k[0], fma(s[1], k[1], fma(s[2], k[2], fma(s[3], k[3], old))));
-                    i += 4;
-                }
-                let delta = beta * (get_f32(at(2, column)) - keep * rk * lane_sum(old, 2)) * rk;
-                let mut i = 0;
-                while i < 64 {
-                    let (s, k) = (get4_f32(mine + i * 4), get4_f32(at(1, part * 64 + i)));
-                    let new = [0, 1, 2, 3].map(|j| fma(k[j], delta, s[j] * keep).to_bits());
-                    put4(mine + i * 4, new);
-                    i += 4;
-                }
-            }
-            let (mut o, mut i) = (0.0, 0);
-            while i < 64 {
-                let (s, q) = (get4_f32(mine + i * 4), get4_f32(at(0, part * 64 + i)));
-                o = fma(s[0], q[0], fma(s[1], q[1], fma(s[2], q[2], fma(s[3], q[3], o))));
-                i += 4;
-            }
-            const ROOT: f32 = 0.088_388_35; // 1 / sqrt(HS)
-            let o = lane_sum(o, 2) * rq * ROOT;
-            put_f32_if(part == 0, out + column * 4, o);
-            // each column is there twice
-            let r = inverse_sqrt(fma(whole_block(small, lane_sum(o * o, 32), |a, b| a + b), 0.5 / HS as f32, 1e-6));
-            let c = t % HS;
-            let at = (row * NVH + h) * HS + c;
-            store_if(t < HS, y.add(at), get_f32(out + c * 4) * r * load_f32(norm.add(c)) * sigmoid(load_f32(z.add(at))));
-            barrier();
-            row += 1;
-        }
     }
 }
 
@@ -480,22 +278,400 @@ pub unsafe extern "ptx-kernel" fn spine_write(h: *mut f32, delta: *const f32, sc
     }
 }
 
-/// The scores of some tokens, from the head's int8 rows. Grid tokens / 8, block 256.
+/// 32 values of a lane each to int8 at place `at`, which is thread 0's.
+#[inline(always)]
+unsafe fn store_quantized(v: f32, xq: *mut i8, xs: *mut f32, at: usize) {
+    unsafe {
+        let (q, s) = quantize(v, 127.0);
+        store_byte_if(true, xq.add(at), q);
+        store_if(thread().is_multiple_of(32), xs.add(at / 32), s);
+    }
+}
+/// A value of the two-tap convolution. `d`: its row's 4 GROUPS, from the tap of this row on; base: [2][N].
+#[inline(always)]
+unsafe fn convolve(now: f32, before: f32, d: *const f32, base: *const f32, row: usize, c: usize) -> f32 {
+    unsafe {
+        let d = d.add(row * 4 * GROUPS + c / GROUP);
+        let v = now * (load_f32(base.add(c)) + load_f32(d));
+        if row > 0 { fma(before, load_f32(base.add(N + c)) + load_f32(d.add(GROUPS)), v) } else { v }
+    }
+}
+
+/// The first convolution of a half layer, in floats and as int8. Grid ROWS * 8, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_score(head: *const u32, scales: *const u16, tokens: *const u32, x: *const f32, y: *mut f32) {
+pub unsafe extern "ptx-kernel" fn spine_conv(x: *const f32, dynamic: *const f32, base: *const f32, y: *mut f32, yq: *mut i8, ys: *mut f32) {
+    unsafe {
+        let at = block() * 256 + thread();
+        let (row, c) = (at / N, at % N);
+        let v = convolve(load_f32(x.add(at)), load_f32(x.add(if row > 0 { at - N } else { at })), dynamic, base, row, c);
+        store_if(true, y.add(at), v);
+        store_quantized(v, yq, ys, at);
+    }
+}
+/// The end of a half layer: h += the second convolution of a + b + c (b and c may be missing), + `more` for all rows; then the
+/// norm of h, in floats and as int8. Grid ROWS, block 1024, 128 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_next(
+    a: *const f32, b: *const f32, c: *const f32, dynamic: *const f32, base: *const f32, more: *const f32, h: *mut f32, gamma: *const f32,
+    x: *mut f32, xq: *mut i8, xs: *mut f32,
+) {
+    unsafe {
+        let row = block();
+        let part = |p: *const f32, at: usize| if p.is_null() { 0.0 } else { load_f32(p.add(at)) };
+        let sum = |at: usize| part(a, at) + part(b, at) + part(c, at);
+        let mut v = [0f32; 2];
+        let mut i = 0;
+        while i < 2 {
+            let col = i * 1024 + thread();
+            let at = row * N + col;
+            let y = convolve(sum(at), sum(if row > 0 { at - N } else { at }), dynamic, base, row, col);
+            v[i] = read(h.add(at)) + y + part(more, col);
+            store_if(true, h.add(at), v[i]);
+            i += 1;
+        }
+        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let mut i = 0;
+        while i < 2 {
+            let col = i * 1024 + thread();
+            let v = v[i] * r * load_f32(gamma.add(col));
+            store_if(true, x.add(row * N + col), v);
+            store_quantized(v, xq, xs, row * N + col);
+            i += 1;
+        }
+    }
+}
+
+/// silu(gate) up as int8, for rows [gate .. | up ..] of `step` values with `half` of each; without `up`: silu(gate).
+/// Grid rows * half / 256, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_gate_q(x: *const f32, step: u32, half: u32, up: u32, xq: *mut i8, xs: *mut f32) {
+    unsafe {
+        let (at, half) = (block() * 256 + thread(), half as usize);
+        core::hint::assert_unchecked(half > 0);
+        let gate = x.add(at / half * step as usize + at % half);
+        let v = silu(load_f32(gate));
+        store_quantized(if up == 0 { v } else { v * load_f32(gate.add(half)) }, xq, xs, at);
+    }
+}
+/// x + by y as int8, or x alone without y. Grid n / 256, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_round(x: *const f32, y: *const f32, by: f32, xq: *mut i8, xs: *mut f32) {
+    unsafe {
+        let at = block() * 256 + thread();
+        let v = load_f32(x.add(at));
+        store_quantized(if y.is_null() { v } else { fma(by, load_f32(y.add(at)), v) }, xq, xs, at);
+    }
+}
+
+/// Cells a GPU block of `spine_look` takes, and the rows of queries: one of keys and values has 8 heads for each of ROWS.
+const CELLS: usize = 64;
+const QUERIES: usize = 8 * ROWS;
+/// 8 more than there are, so that the lanes read other banks.
+const PITCH: usize = HD + 8;
+/// The token of a cell. Index blocks 0 .. far are in `list`, those after follow each other from `near` on.
+#[inline(always)]
+unsafe fn cell(i: usize, list: *const u32, far: usize, near: usize, blocks: usize, len: usize) -> (usize, bool) {
+    unsafe {
+        let b = i / POOL;
+        let from = load_u32(list.add(if b < far { b } else { 0 })) as usize;
+        let token = if b < far { from } else { near + b - far } * POOL + i % POOL;
+        let live = b < blocks && token < len;
+        (if live { token } else { 0 }, live)
+    }
+}
+
+/// All queries of one of the model's two heads of keys and values, and CELLS of its tokens: an unfinished softmax, relative to
+/// its largest score. Grid NKV * blocks / 16, block 256, 93,184 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_look(
+    q: *const f32,       // [ROWS][NQH][HD]
+    keys: *const u16, values: *const u16, // f16 [context][NKV][HD]
+    list: *const u32, far: u32, near: u32, blocks: u32, len: u32,
+    part: *mut f32,      // [shares][NKV][QUERIES][HD]
+    sums: *mut f32,      // [shares][NKV][QUERIES][2]: the largest score, the sum
+) {
+    unsafe {
+        let (t, sm) = (thread(), shared());
+        let warp = t / 32;
+        let (share, kv) = (block() / NKV, block() % NKV);
+        let queries = sm; // f16 [64][PITCH]
+        let cells = queries + 64 * PITCH * 2; // f16 [CELLS][PITCH], keys, then values
+        let scores = cells + CELLS * PITCH * 2; // f32 [64][CELLS]
+        let weights = scores + 64 * CELLS * 4; // f16 [64][CELLS + 8]
+        let fetch = |from: *const u16| {
+            let mut i = 0;
+            while i < CELLS * HD / 2048 {
+                let e = i * 2048 + t * 8;
+                let (c, d) = (e / HD, e % HD);
+                let (token, _) = cell(share * CELLS + c, list, far as usize, near as usize, blocks as usize, len as usize);
+                put4(cells + (c * PITCH + d) * 2, load4(from.add((token * NKV + kv) * HD + d) as *const u32));
+                i += 1;
+            }
+        };
+        put_f32(scores + (t / 16 * 20 + t % 16) * 4, t as u32 as f32);
+        barrier();
+        // which of the 16 x 16 values of a piece this lane has, the hardware tells
+        let mine = load_sums(scores).map(|v| v as u32 as usize);
+        let mut i = 0;
+        while i < 64 * HD / 1024 {
+            let e = i * 1024 + t * 4;
+            let (r, d) = (e / HD, e % HD);
+            let live = r < QUERIES;
+            let at = if live { r / 8 * NQH + kv * 8 + r % 8 } else { 0 } * HD + d;
+            let v = load4(q.add(at) as *const u32).map(f32::from_bits).map(|v| if live { v } else { 0.0 });
+            put2(queries + (r * PITCH + d) * 2, [pack(v[0], v[1]), pack(v[2], v[3])]);
+            i += 1;
+        }
+        fetch(keys);
+        barrier();
+        let (rows, side) = (warp / 2 * 16, warp % 2);
+        let mut s = [[0f32; 8]; 2];
+        let mut d = 0;
+        while d < HD / 16 {
+            let a = load_inputs(queries + (rows * PITCH + d * 16) * 2, PITCH);
+            let mut j = 0;
+            while j < 2 {
+                multiply(a, load_weights(cells + ((side * 32 + j * 16) * PITCH + d * 16) * 2, PITCH), &mut s[j]);
+                j += 1;
+            }
+            d += 1;
+        }
+        let mut i = 0;
+        while i < 16 {
+            let e = hidden(mine[i % 8]);
+            put_f32(scores + ((rows + e / 16) * CELLS + side * 32 + i / 8 * 16 + e % 16) * 4, s[i / 8][i % 8]);
+            i += 1;
+        }
+        barrier();
+        // four lanes a row
+        let (row, first) = (t / 4, t % 4 * 16);
+        let mut v = [f32::NEG_INFINITY; 16];
+        let (mut most, mut i) = (f32::NEG_INFINITY, 0);
+        while i < 16 {
+            let (_, live) = cell(share * CELLS + first + i, list, far as usize, near as usize, blocks as usize, len as usize);
+            v[i] = if live { get_f32(scores + (row * CELLS + first + i) * 4) * (1.0 / 16.0) } else { v[i] };
+            most = larger(most, v[i]);
+            i += 1;
+        }
+        most = larger(most, value_from_lane(most, 1));
+        most = larger(most, value_from_lane(most, 2));
+        let (mut sum, mut i) = (0.0, 0);
+        while i < 16 {
+            let p = if v[i] > f32::NEG_INFINITY { exp(v[i] - most) } else { 0.0 };
+            sum += p;
+            put_half(weights + (row * (CELLS + 8) + first + i) * 2, p);
+            i += 1;
+        }
+        let sum = lane_sum(sum, 4);
+        let place = (share * NKV + kv) * QUERIES;
+        let one = t % 4 == 0 && row < QUERIES;
+        store_if(one, sums.add((place + if one { row } else { 0 }) * 2), most);
+        store_if(one, sums.add((place + if one { row } else { 0 }) * 2 + 1), sum);
+        fetch(values);
+        barrier();
+        let mut o = [[0f32; 8]; 8];
+        let mut c = 0;
+        while c < CELLS / 16 {
+            let a = load_inputs(weights + (rows * (CELLS + 8) + c * 16) * 2, CELLS + 8);
+            let mut j = 0;
+            while j < 8 {
+                multiply_values(a, load_values(cells + (c * 16 * PITCH + side * 128 + j * 16) * 2, PITCH), &mut o[j]);
+                j += 1;
+            }
+            c += 1;
+        }
+        let mut i = 0;
+        while i < 64 {
+            let e = hidden(mine[i % 8]);
+            let row = rows + e / 16;
+            let live = row < QUERIES;
+            store_if(live, part.add((place + if live { row } else { 0 }) * HD + side * 128 + i / 8 * 16 + e % 16), o[i / 8][i % 8]);
+            i += 1;
+        }
+    }
+}
+/// Finishes a head of a row: the shares, the rows up to this one, and nothing; gated, as int8. raw: [ROWS][QKV values], the
+/// queries with their gates first, the rows' values `values_at` further. Grid ROWS * NQH, block 256, 256 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_gather(
+    q: *const f32, k: *const f32, raw: *const f32, step: u32, values_at: u32, part: *const f32, sums: *const f32, shares: u32, sinks: *const f32,
+    yq: *mut i8, ys: *mut f32,
+) {
+    unsafe {
+        let (t, sm, shares) = (thread(), shared(), shares as usize);
+        let (row, head) = (block() / NQH, block() % NQH);
+        let kv = head / (NQH / NKV);
+        let raw = |row: usize, at: usize| load_f32(raw.add(row * step as usize + at));
+        let mine = load_f32(q.add((row * NQH + head) * HD + t));
+        let mut j = 0;
+        while j < ROWS {
+            let s = lane_sum(mine * load_f32(k.add((j * NKV + kv) * HD + t)), 32);
+            put_f32_if(t % 32 == 0, sm + (j * 8 + t / 32) * 4, s);
+            j += 1;
+        }
+        barrier();
+        let place = |share: usize| (share * NKV + kv) * QUERIES + row * 8 + head % 8;
+        let sink = load_f32(sinks.add(head));
+        let mut own = [f32::NEG_INFINITY; ROWS];
+        let (mut most, mut j) = (sink, 0);
+        while j < ROWS {
+            let (mut s, mut i) = (0.0, 0);
+            while i < 8 {
+                s += get_f32(sm + (j * 8 + i) * 4);
+                i += 1;
+            }
+            own[j] = if j <= row { s * (1.0 / 16.0) } else { own[j] };
+            most = larger(most, own[j]);
+            j += 1;
+        }
+        let mut s = 0;
+        while s < shares {
+            most = larger(most, load_f32(sums.add(place(s) * 2)));
+            s += 1;
+        }
+        let (mut o, mut sum) = (0.0, exp(sink - most));
+        let mut s = 0;
+        while s < shares {
+            let [top, all] = load2(sums.add(place(s) * 2) as *const u32).map(f32::from_bits);
+            let by = if all > 0.0 { exp(top - most) } else { 0.0 };
+            o = fma(by, load_f32(part.add(place(s) * HD + t)), o);
+            sum = fma(by, all, sum);
+            s += 1;
+        }
+        let mut j = 0;
+        while j < ROWS {
+            let p = if j <= row { exp(own[j] - most) } else { 0.0 };
+            o = fma(p, raw(j, values_at as usize + kv * HD + t), o);
+            sum += p;
+            j += 1;
+        }
+        let v = o * inverse(sum) * sigmoid(raw(row, (head * 2 + 1) * HD + t));
+        store_quantized(v, yq, ys, (row * NQH + head) * HD + t);
+    }
+}
+
+/// What top.rs found, down to the CANDIDATES likeliest or a few less. top: [ROWS][5][LANES]. No token: u32::MAX.
+/// Grid ROWS, block 256, 128 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_sift(top: *const f32, tokens: *mut u32) {
+    unsafe {
+        const EACH: usize = LANES / 256;
+        let (t, sm, row) = (thread(), shared(), block());
+        let (top, tokens) = (top.add(row * 5 * LANES), tokens.add(row * CANDIDATES));
+        let mut v = [[0f32; EACH]; 2];
+        let (mut most, mut i) = (f32::NEG_INFINITY, 0);
+        while i < 2 * EACH {
+            v[i / EACH][i % EACH] = load_f32(top.add(i / EACH * 2 * LANES + i % EACH * 256 + t));
+            most = larger(most, v[i / EACH][i % EACH]);
+            i += 1;
+        }
+        let most = whole_block(sm, lane_max(most), larger);
+        // the lowest that few enough reach
+        let (mut low, mut high) = (most - 64.0, most);
+        let (mut n, rounds) = (0, times(18));
+        while n < rounds {
+            let middle = (low + high) * 0.5;
+            let (mut count, mut i) = (0.0, 0);
+            while i < EACH {
+                count += if v[0][i] >= middle { 1.0 } else { 0.0 } + if v[1][i] >= middle { 1.0 } else { 0.0 };
+                i += 1;
+            }
+            let count = whole_block(sm, lane_sum(count, 32), |a, b| a + b);
+            let fits = count <= CANDIDATES as f32;
+            (low, high) = if fits { (low, middle) } else { (middle, high) };
+            n += 1;
+        }
+        let (mut own, mut i) = (0.0, 0);
+        while i < EACH {
+            own += if v[0][i] >= high { 1.0 } else { 0.0 } + if v[1][i] >= high { 1.0 } else { 0.0 };
+            i += 1;
+        }
+        let (below, all) = lanes_below(own);
+        barrier();
+        put_f32_if(t % 32 == 0, sm + t / 32 * 4, all);
+        barrier();
+        let (mut at, mut sum, mut i) = (below, 0.0, 0);
+        while i < 8 {
+            let w = get_f32(sm + i * 4);
+            at += if i < t / 32 { w } else { 0.0 };
+            sum += w;
+            i += 1;
+        }
+        let mut at = at as u32 as usize;
+        let mut i = 0;
+        while i < 2 * EACH {
+            let yes = v[i / EACH][i % EACH] >= high && at < CANDIDATES;
+            let id = load_u32(top.add((i / EACH * 2 + 1) * LANES + i % EACH * 256 + t) as *const u32);
+            store_int_if(yes, tokens.add(if yes { at } else { 0 }) as *mut i32, id as i32);
+            at += yes as usize;
+            i += 1;
+        }
+        store_int_if(t >= sum as u32 as usize, tokens.add(t) as *mut i32, -1);
+    }
+}
+/// The norm of the embedding of the token in out[0], as int8. Grid 1, block 256, 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_embed(out: *const u32, embed: *const u32, scales: *const u16, gamma: *const f32, xq: *mut i8, xs: *mut f32) {
+    unsafe {
+        let t = thread();
+        let row = load_u32(out) as usize * N + t * 8;
+        let (q, s) = (load2(embed.byte_add(row)), load_half(scales.add(row / 32)));
+        let value = |i: usize| (q[i / 4] >> (i % 4 * 8)) as i8 as f32 * s;
+        let (mut sum, mut i) = (0.0, 0);
+        while i < 8 {
+            sum = fma(value(i), value(i), sum);
+            i += 1;
+        }
+        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(sum, 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        // a scale is for 32 values, 4 lanes
+        let mut v = [0f32; 8];
+        let (mut most, mut i) = (0.0, 0);
+        while i < 8 {
+            v[i] = value(i) * r * load_f32(gamma.add(t * 8 + i));
+            most = larger(most, larger(v[i], -v[i]));
+            i += 1;
+        }
+        most = larger(most, value_from_lane(most, 1));
+        most = larger(most, value_from_lane(most, 2));
+        let by = 127.0 * inverse(larger(most, 1e-30));
+        let mut i = 0;
+        while i < 8 {
+            store_byte_if(true, xq.add(t * 8 + i), round(v[i] * by));
+            i += 1;
+        }
+        store_if(t % 4 == 0, xs.add(t / 4), most * (1.0 / 127.0));
+    }
+}
+/// silu(gate) up as int8, each the sum of what the row's state and the last token make. Grid 2 N / 256, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_mingle(a: *const f32, b: *const f32, xq: *mut i8, xs: *mut f32) {
+    unsafe {
+        let at = block() * 256 + thread();
+        let of = |i: usize| load_f32(a.add(i)) + load_f32(b.add(i));
+        store_quantized(silu(of(at)) * of(2 * N + at), xq, xs, at);
+    }
+}
+/// The scores of the candidates: the head's int8 rows times x + more. Grid CANDIDATES / 8, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_score(
+    head: *const u32, scales: *const u16, tokens: *const u32, x: *const f32, more: *const f32, y: *mut f32,
+) {
     unsafe {
         let (i, lane) = (block() * 8 + thread() / 32, thread() % 32);
-        let row = load_u32(tokens.add(i)) as usize * N;
+        let token = load_u32(tokens.add(i));
+        let live = token != u32::MAX;
+        let row = if live { token as usize } else { 0 } * N;
         let (mut sum, mut c) = (0.0, 0);
         while c < N / 512 {
             let at = c * 512 + lane * 16;
             let w = load4(head.byte_add(row + at));
             let (mut part, mut j) = (0.0, 0);
             while j < 4 {
-                let x = load4(x.add(at + j * 4) as *const u32).map(f32::from_bits);
+                let of = |p: *const f32| load4(p.add(at + j * 4) as *const u32).map(f32::from_bits);
+                let (x, more) = (of(x), of(more));
                 let mut b = 0;
                 while b < 4 {
-                    part = fma((w[j] >> (b * 8)) as i8 as f32, x[b], part);
+                    part = fma((w[j] >> (b * 8)) as i8 as f32, x[b] + more[b], part);
                     b += 1;
                 }
                 j += 1;
@@ -504,6 +680,76 @@ pub unsafe extern "ptx-kernel" fn spine_score(head: *const u32, scales: *const u
             c += 1;
         }
         let sum = lane_sum(sum, 32);
-        store_if(lane == 0, y.add(i), sum);
+        store_if(lane == 0, y.add(i), if live { sum } else { f32::NEG_INFINITY });
+    }
+}
+/// Draws the next token from the best `top_k` candidates that make up `top_p`, or takes the best if `chance` is negative.
+/// `told`: the token that is taken instead, for tests, or u32::MAX. out: [OUT], the token, how sure the best is, then BEST tokens and the odds of each. Grid 1, block 256, 192 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_draw(
+    scores: *const f32, tokens: *const u32, out: *mut f32, sharp: f32, top_k: u32, top_p: f32, chance: f32, told: u32,
+) {
+    unsafe {
+        let (t, sm) = (thread(), shared());
+        let small = sm + BEST * 8; // before it [BEST][score, candidate]
+        let mut v = load_f32(scores.add(t));
+        let (mut n, count) = (0, times(BEST));
+        while n < count {
+            let most = whole_block(small, lane_max(v), larger);
+            put_if(v == most, sm + n * 8 + 4, t as u32);
+            put_f32_if(t == 0, sm + n * 8, most);
+            barrier();
+            v = if get(sm + n * 8 + 4) as usize == t { f32::NEG_INFINITY } else { v };
+            n += 1;
+        }
+        barrier();
+        let first = get_f32(sm);
+        let mut p = [0f32; BEST];
+        let (mut all, mut n) = (0.0, 0);
+        while n < BEST {
+            p[n] = if n < top_k as usize { exp((get_f32(sm + n * 8) - first) * sharp) } else { 0.0 };
+            all += p[n];
+            n += 1;
+        }
+        // as sample.rs has it: those before which top_p is not reached
+        let (mut before, mut kept, mut n) = (0.0, 0.0, 0);
+        while n < BEST {
+            let own = p[n];
+            p[n] = if before < top_p * all { own } else { 0.0 };
+            before += own;
+            kept += p[n];
+            n += 1;
+        }
+        let r = inverse(kept);
+        let (mut left, mut drawn, mut n) = (chance * kept, 0, 0);
+        let mut done = chance < 0.0;
+        while n < BEST {
+            // rounding can leave a little at the end: then it is the last that can be
+            drawn = if !done && p[n] > 0.0 { n } else { drawn };
+            done = done || left < p[n];
+            left -= p[n];
+            n += 1;
+        }
+        let token = |n: usize| f32::from_bits(load_u32(tokens.add(get(sm + n * 8 + 4) as usize)));
+        store_if(t == 0, out, if told == u32::MAX { token(drawn) } else { f32::from_bits(told) });
+        store_if(t == 0, out.add(1), p[0] * r);
+        if hidden(t) < BEST {
+            store_if(true, out.add(2 + t), token(t));
+            let (mut mine, mut n) = (0.0, 0);
+            while n < BEST {
+                mine = if n == t { p[n] } else { mine };
+                n += 1;
+            }
+            store_if(true, out.add(2 + BEST + t), mine * r);
+        }
+    }
+}
+/// The first `n` values of each row, one after the other. Grid rows * n / 1024, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_past(x: *const f32, step: u32, y: *mut f32, n: u32) {
+    unsafe {
+        let (at, n) = (block() * 1024 + thread() * 4, n as usize);
+        core::hint::assert_unchecked(n > 0);
+        store4(y.add(at), load4(x.add(at / n * step as usize + at % n) as *const u32).map(f32::from_bits));
     }
 }

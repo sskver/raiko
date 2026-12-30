@@ -1,6 +1,6 @@
 //! The model on the GPU.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -229,7 +229,12 @@ fn halves(t: usize) -> impl Iterator<Item = (usize, usize)> {
 
 /// Rings with what the last HISTORY tokens left at some places of the model, a token's in row position % HISTORY. So it does
 /// not matter which pass a token came with, and those taken back are written over.
-pub struct Notes([Buffer; NOTES]);
+pub struct Notes {
+    rings: [Buffer; NOTES],
+    /// for each of READS how well the index blocks suit each token of the last short pass, if it has asked
+    scores: Vec<Buffer>,
+    scored: Cell<bool>,
+}
 /// The places: what the head reads, the mixer inputs of dspine.rs's TAPS and STATES, and the index queries of its READS.
 const NOTES: usize = 1 + TAPS.len() + STATES.len() + READS.len();
 #[derive(Clone, Copy)]
@@ -247,7 +252,10 @@ impl Notes {
             Spot::State(i) => 1 + TAPS.len() + i,
             Spot::Query(i) => 1 + TAPS.len() + STATES.len() + i,
         };
-        (&self.0[i], self.0[i].bytes / HISTORY)
+        (&self.rings[i], self.rings[i].bytes / HISTORY)
+    }
+    pub fn forget_scores(&self) {
+        self.scored.set(false);
     }
     /// The buffer and the byte where a token's row starts, and the row's bytes.
     pub fn row(&self, spot: Spot, position: usize) -> (&Buffer, usize, usize) {
@@ -383,7 +391,8 @@ impl Loader<'_> {
                 ],
                 history: self.gpu.zeros(HISTORY * NCH * 4)?,
                 state: self.gpu.zeros(NVH * HS * HS * 4)?,
-                log: self.gpu.zeros(WIDE * NVH * LOG * 4)?,
+                // the last rows are for the drafter's recurrent layers, which log too, for nobody
+                log: self.gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?,
             }
         };
         // each expert's gate rows, then its up rows
@@ -507,7 +516,8 @@ impl<'a> Engine<'a> {
         }
         self.ngram.history.clear()?;
         if let Some(notes) = &self.notes {
-            notes.0.iter().try_for_each(Buffer::clear)?;
+            notes.rings.iter().try_for_each(Buffer::clear)?;
+            notes.scored.set(false);
         }
         self.tokens.clear();
         self.broken = false;
@@ -546,7 +556,7 @@ impl<'a> Engine<'a> {
         }
         // and this one 9
         parts.extend(last(&self.ngram.history, RING, D * 4, len, 9));
-        for ring in self.notes.iter().flat_map(|n| &n.0) {
+        for ring in self.notes.iter().flat_map(|n| &n.rings) {
             parts.extend(last(ring, HISTORY, ring.bytes / HISTORY, len, 3));
         }
         parts.retain(|p| p.bytes > 0);
@@ -556,7 +566,8 @@ impl<'a> Engine<'a> {
     pub fn take_notes(&mut self) -> Result<()> {
         let row = |i: usize| if i < NOTES - READS.len() { N } else { IXH * IXD };
         let rings = (0..NOTES).map(|i| self.gpu.zeros(HISTORY * row(i) * 4)).collect::<Result<Vec<_>>>()?;
-        self.notes = rings.try_into().ok().map(Notes);
+        let scores = READS.iter().map(|_| self.gpu.alloc(WIDE * (self.context / POOL) * 4)).collect::<Result<_>>()?;
+        self.notes = rings.try_into().ok().map(|rings| Notes { rings, scores, scored: Cell::new(false) });
         Ok(())
     }
     /// Notes what a layer reads (`query`: its index queries, once it has made them).
@@ -569,16 +580,21 @@ impl<'a> Engine<'a> {
     pub fn note_hidden(&self, from: &Buffer, position: usize, t: usize) -> Result<()> {
         self.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, t))
     }
-    /// How well each whole index block of all tokens so far suits the last of them, in DSpine 2's READS[i].
-    pub fn suits(&self, i: usize) -> Result<Vec<f32>> {
-        let (notes, p) = (self.notes.as_ref().context("nobody takes notes")?, self.tokens.len() - 1);
-        let Mixer::Attention { pooled, .. } = &self.layers[READS[i]].mixer else { bail!("layer {} is no attention", READS[i]) };
-        let (ring, at, _) = notes.row(Spot::Query(i), p);
-        // what tokens that were taken back have completed does not count
-        let blocks = (p + 1) / POOL;
-        self.score_blocks(1, blocks, ring.ptr + at as u64, pooled, false)?;
-        self.gpu.sync()?;
-        self.long.1.scores.read_f32(blocks)
+    /// Lists the `keep` best of the first `blocks` index blocks for the last token, in DSpine 2's READS[i].
+    pub fn best_blocks(&self, i: usize, blocks: usize, keep: usize, list: &Buffer) -> Result<()> {
+        let notes = self.notes.as_ref().context("nobody takes notes")?;
+        let stride = self.context / POOL;
+        let scores = if notes.scored.get() {
+            notes.scores[i].ptr + ((self.kept - 1) * stride * 4) as u64
+        } else {
+            let Mixer::Attention { pooled, .. } = &self.layers[READS[i]].mixer else { bail!("layer {} is no attention", READS[i]) };
+            let (ring, at, _) = notes.row(Spot::Query(i), self.tokens.len() - 1);
+            self.score_blocks(1, blocks, ring.ptr + at as u64, pooled, false, &self.long.1.scores)?;
+            self.long.1.scores.ptr
+        };
+        ensure!(keep < blocks && list.bytes >= keep * 4, "{keep} of {blocks} blocks");
+        // SAFETY: choose.rs's parameters
+        unsafe { self.k.choose.launch(1, (256, 1), 1024 + 64 + 16, &[scores, stride as u64, list.ptr, keep as u64, (blocks * POOL - 1) as u64]) }
     }
     /// Keys and values of an attention layer, or the state and log of a recurrent one.
     pub fn memory(&self, l: usize) -> [&Buffer; 2] {
@@ -594,6 +610,9 @@ impl<'a> Engine<'a> {
         self.broken = false;
         self.kept = logged;
         self.logged = logged;
+        if let Some(notes) = &self.notes {
+            notes.scored.set(false);
+        }
     }
 
     /// Of the last pass, only the first `n` tokens stay.
@@ -660,7 +679,11 @@ impl<'a> Engine<'a> {
                         [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
                     self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
-                    self.choose(t, self.tokens.len(), s.iq.ptr, pooled, false)?;
+                    let notes = self.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
+                    let asked = self.choose(t, self.tokens.len(), s.iq.ptr, pooled, false, notes.map(|n| n.1))?;
+                    if let Some((notes, _)) = notes {
+                        notes.scored.set(asked);
+                    }
                     let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, self.long.1.list.ptr, self.keep as u64, pos];
                     self.k.attend.launch(t * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
@@ -672,18 +695,18 @@ impl<'a> Engine<'a> {
     }
 
     /// Rates all index blocks for `t` tokens from `position` on, if they have to choose. `iq`: their queries.
-    pub fn score(&self, t: usize, position: usize, iq: u64, pooled: &Buffer, long: bool) -> Result<bool> {
+    pub fn score(&self, t: usize, position: usize, iq: u64, pooled: &Buffer, long: bool, to: Option<&Buffer>) -> Result<bool> {
         let blocks = (position + t) / POOL;
         if blocks <= self.keep {
             return Ok(false);
         }
-        self.score_blocks(t, blocks, iq, pooled, long)?;
+        self.score_blocks(t, blocks, iq, pooled, long, to.unwrap_or(&self.long.1.scores))?;
         Ok(true)
     }
     /// The same for the first `blocks`, however few.
-    fn score_blocks(&self, t: usize, blocks: usize, iq: u64, pooled: &Buffer, long: bool) -> Result<()> {
+    fn score_blocks(&self, t: usize, blocks: usize, iq: u64, pooled: &Buffer, long: bool, to: &Buffer) -> Result<()> {
         let parts = blocks.div_ceil(32).min(if long { 160 } else { 80 });
-        let args = [iq, pooled.ptr, self.long.1.scores.ptr, (self.context / POOL) as u64, t as u64, blocks as u64, parts as u64];
+        let args = [iq, pooled.ptr, to.ptr, (self.context / POOL) as u64, t as u64, blocks as u64, parts as u64];
         // SAFETY: choose.rs's parameters
         unsafe {
             if long {
@@ -695,15 +718,17 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// Lists the index blocks that `t` tokens look at, if they have to choose.
-    pub fn choose(&self, t: usize, position: usize, iq: u64, pooled: &Buffer, long: bool) -> Result<()> {
-        if self.score(t, position, iq, pooled, long)? {
+    /// Lists the index blocks that `t` tokens look at, if they have to choose: says if so. `to`: where the scores go, if
+    /// somebody wants them after.
+    pub fn choose(&self, t: usize, position: usize, iq: u64, pooled: &Buffer, long: bool, to: Option<&Buffer>) -> Result<bool> {
+        let asked = self.score(t, position, iq, pooled, long, to)?;
+        if asked {
             let s = &self.long.1;
-            let args = [s.scores.ptr, (self.context / POOL) as u64, s.list.ptr, self.keep as u64, position as u64];
+            let args = [to.unwrap_or(&s.scores).ptr, (self.context / POOL) as u64, s.list.ptr, self.keep as u64, position as u64];
             // SAFETY: choose.rs's parameters
             unsafe { self.k.choose.launch(t, (256, 1), 1024 + 64 + 16, &args)? };
         }
-        Ok(())
+        Ok(asked)
     }
 
     fn experts(&self, t: usize, l: &Layer) -> Result<()> {
@@ -845,6 +870,10 @@ impl<'a> Engine<'a> {
         unsafe { self.k.of(rows).dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
     }
 
+    /// Where the head leaves its logits.
+    pub fn out(&self) -> &Buffer {
+        &self.w.out
+    }
     /// The head's int8 rows and their scales.
     pub fn head_rows(&self) -> &[Buffer; 2] {
         &self.head.1

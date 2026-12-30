@@ -321,7 +321,7 @@ impl Engine<'_> {
                         let y = s.h.ptr + (first * NQH * HD * 2) as u64;
                         if self.pairs {
                             let (pos, pairs) = (pos + first, n.div_ceil(2));
-                            let listed = self.score(n, pos, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true)?;
+                            let listed = self.score(n, pos, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true, None)?;
                             self.lap("att score")?;
                             if listed {
                                 let stride = (self.context / POOL) as u64;
@@ -341,7 +341,7 @@ impl Engine<'_> {
                             self.lap("att attend")?;
                             continue;
                         }
-                        self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true)?;
+                        self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true, None)?;
                         self.lap("att choose")?;
                         let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64];
                         k.attend.launch(n * NKV * SHARES, (256, 1), 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2, &args)?;
@@ -485,6 +485,7 @@ impl Engine<'_> {
         self.tokens = all;
         self.broken = false;
         self.logged = 0;
+        self.notes.iter().for_each(|n| n.forget_scores());
         Ok(())
     }
 }

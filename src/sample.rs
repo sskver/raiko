@@ -22,7 +22,7 @@ pub struct Draft {
 
 impl Sampler {
     /// From 0 up to 1 (splitmix64).
-    fn chance(&mut self) -> f32 {
+    pub fn chance(&mut self) -> f32 {
         self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let z = (self.seed ^ self.seed >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);

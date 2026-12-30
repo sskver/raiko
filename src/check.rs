@@ -565,26 +565,21 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
 /// Everything DSpine 2 is given, by name, as bits.
 fn inputs(e: &Engine, spine: &Spine, anchor: usize) -> Result<Vec<(String, Vec<u32>)>> {
     let bits = |v: Vec<f32>| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-    let seen = spine.look(e, anchor)?;
-    e.gpu.sync()?;
-    let mut all = vec![("hidden".to_string(), bits(seen.hidden.read_f32(N)?)), ("taps".into(), bits(seen.taps.read_f32(5 * N)?))];
-    for (i, l) in READS.iter().enumerate() {
-        let mut list = bits(seen.lists[i].read_f32(seen.cells)?);
-        list.sort_unstable();
-        for (what, b) in ["keys", "values"].iter().zip(e.memory(*l)) {
+    let mut all = spine.given(&spine.look(e, anchor)?)?;
+    for l in READS {
+        let cells = all.iter().find(|a| a.0 == format!("cells {l}")).map(|a| a.1.clone()).unwrap_or_default();
+        for (what, b) in ["keys", "values"].iter().zip(e.memory(l)) {
             // two f16 in each
             const ROW: usize = NKV * HD / 2;
             let rows = b.read_f32(e.tokens.len() * ROW)?;
-            all.push((format!("{what} {l}"), list.iter().flat_map(|p| bits(rows[*p as usize * ROW..][..ROW].to_vec())).collect()));
+            all.push((format!("{what} {l}"), cells.iter().flat_map(|p| bits(rows[*p as usize * ROW..][..ROW].to_vec())).collect()));
         }
-        all.push((format!("cells {l}"), list));
     }
-    for (i, l) in STATES.iter().enumerate() {
-        all.push((format!("before {l}"), bits(seen.before[i].read_f32(3 * N)?)));
-        let [state, log] = e.memory(*l);
+    for l in STATES {
+        let [state, log] = e.memory(l);
         let (mut state, log) = (state.read_f32(NVH * HS * HS)?, log.read_f32(WIDE * NVH * LOG)?);
         for (h, state) in state.chunks_exact_mut(HS * HS).enumerate() {
-            for log in log.chunks_exact(LOG).skip(h).step_by(NVH).take(seen.logged) {
+            for log in log.chunks_exact(LOG).skip(h).step_by(NVH).take(e.logged) {
                 for (state, delta) in state.chunks_exact_mut(HS).zip(&log[HS..]) {
                     state.iter_mut().zip(log).for_each(|(s, key)| *s = key.mul_add(*delta, *s * log[2 * HS]));
                 }
@@ -604,8 +599,9 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
     let mut worst = 0;
     // from nothing, past the 2048 tokens after which attention chooses, and the same from a snapshot
     for (name, start, most, leave) in [("from the first token", 0, 90, false), ("past 2048 tokens", 2030, 90, false), ("after a snapshot", 2101, 50, true)] {
-        let mut all: Vec<Vec<(usize, Vec<_>, Vec<usize>)>> = vec![];
+        let mut all: Vec<Vec<(usize, Vec<_>, Vec<_>)>> = vec![];
         for wrong in [true, false] {
+            let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
             e.reset()?;
             while e.tokens.len() < start {
                 let left = start - e.tokens.len();
@@ -616,7 +612,7 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
             let mut look = |e: &Engine| -> Result<()> {
                 let n = e.tokens.len();
                 let inputs = inputs(e, spine, text[n])?;
-                seen.push((n, inputs, spine.draft(e, &spine.look(e, text[n])?, &mut |best| best[0].0, None)?));
+                seen.push((n, inputs, spine.drafts(e, text[n], &mut sampler, true)?.iter().map(|d| (d.token, d.sure.to_bits())).collect()));
                 Ok(())
             };
             if wrong {
@@ -688,7 +684,8 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
         totals.push(start.elapsed().as_secs_f32() * 1e3 / TIMES as f32);
         for _ in 0..TIMES {
             for (name, ms) in gpu.watch(|| pass(e))? {
-                // the size is part of many names
+                // the blocks do not matter here, and the size is part of many names
+                let name = name.split(" in ").next().unwrap_or(&name).to_string();
                 let name = name.strip_suffix(&format!("_{t}")).unwrap_or(&name).to_string();
                 let at = rows.iter().position(|r| r.0 == name).unwrap_or_else(|| {
                     rows.push((name, 0, vec![0.0; sizes.len()]));
@@ -710,6 +707,76 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     let sum = |i: usize| rows.iter().map(|r| r.2[i]).sum::<f32>();
     println!("  {:<20} {}  {:>4}", "all, watched", (0..sizes.len()).map(|i| format!("{:>7.3}", sum(i))).collect::<String>(), rows.iter().map(|r| r.1 / TIMES).sum::<usize>());
     println!("  {:<20} {}", "a pass, not watched", totals.iter().map(|m| format!("{m:>7.3}")).collect::<String>());
+    Ok(())
+}
+
+/// At every fifth token of texts that the model wrote at temperature 1: the odds that the drafter gives the 7 tokens that
+/// came, against the model's. The product of min(1, one / other) is the chance that so many drafts are kept.
+pub fn worth(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
+    let mut s = Sampler { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 1 };
+    let of = |odds: &[(usize, f32)], token: usize| odds.iter().find(|o| o.0 == token).map_or(0.0, |o| o.1);
+    for text in texts {
+        let (mut kept, mut places) = ([0f32; SPINE_ROWS], 0);
+        let (start, text) = (text[0], &text[1..]);
+        e.reset()?;
+        crate::cache::read_prompt(e, None, None, &text[..start - 4], &[], false)?;
+        let (mut model, mut drafter) = (vec![0.0; text.len()], vec![]);
+        // so many tokens are in, and the next is the anchor
+        for n in (start + 1..text.len()).step_by(5) {
+            let first = e.tokens.len();
+            e.forward(&text[first..n], n - first, None, None)?;
+            for (i, best) in e.top(n - first, 20)?.iter().enumerate() {
+                model[first + i + 1] = of(&s.target(best), text[first + i + 1]);
+            }
+            if n + SPINE_ROWS < text.len() {
+                let next = &text[n + 1..][..SPINE_ROWS];
+                let drafts = spine.draft(e, &spine.look(e, text[n])?, &mut s, false, None, next)?;
+                drafter.push((n, drafts.iter().zip(next).map(|(d, t)| of(&d.odds, *t)).collect::<Vec<_>>()));
+            }
+        }
+        for (n, odds) in drafter {
+            let mut chance = 1.0;
+            for (k, q) in odds.iter().enumerate() {
+                chance *= (q / model[n + 1 + k]).min(1.0);
+                kept[k] += chance;
+            }
+            places += 1;
+        }
+        let each: Vec<f32> = kept.iter().map(|k| k / places as f32).collect();
+        println!("{places} places after {start} tokens: {:.3} tokens a pass; kept to each depth {each:.3?}", 1.0 + each.iter().sum::<f32>());
+    }
+    Ok(())
+}
+
+/// What a draft of DSpine 2 spends its time on, after a prompt.
+pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
+    const TIMES: usize = 20;
+    e.reset()?;
+    let n = crate::read::pass(prompt.len() - 5, e.long.1.most);
+    e.read(&prompt[..n], None)?;
+    e.forward(&prompt[n..n + 4], 4, None, None)?;
+    let (gpu, anchor) = (e.gpu.clone(), prompt[n + 4]);
+    let mut s = Sampler { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 1 };
+    let mut draft = || spine.drafts(e, anchor, &mut s, false).map(|_| ());
+    draft()?;
+    let start = std::time::Instant::now();
+    (0..TIMES).try_for_each(|_| draft())?;
+    let whole = start.elapsed().as_secs_f32() * 1e3 / TIMES as f32;
+    let mut rows: Vec<(String, usize, f32)> = vec![];
+    for _ in 0..TIMES {
+        for (name, ms) in gpu.watch(&mut draft)? {
+            match rows.iter_mut().find(|r| r.0 == name) {
+                Some(r) => (r.1, r.2) = (r.1 + 1, r.2 + ms),
+                None => rows.push((name, 1, ms)),
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    println!("a draft: ms, times, us each; kernels with their blocks");
+    for (name, count, ms) in &rows {
+        println!("  {:>7.3} {:>4} {:>7.1}  {name}", ms / TIMES as f32, count / TIMES, ms * 1e3 / *count as f32);
+    }
+    println!("  {:>7.3} {:>4}  watched; not watched {whole:.3}", rows.iter().map(|r| r.2).sum::<f32>() / TIMES as f32, rows.iter().map(|r| r.1).sum::<usize>() / TIMES);
     Ok(())
 }
 

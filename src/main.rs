@@ -63,7 +63,11 @@ raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS] [--noise PART]
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko pairs MODEL IDS, raiko chunks MODEL IDS
                                       compare the kernels for many tokens with those for one, and with f64
-raiko passes MODEL IDS                what the passes that write text spend their time on
+raiko passes MODEL IDS [--spine DSPINE2]
+                                      what the passes that write text spend their time on, or what its drafts do
+raiko worth MODEL TEXTS --spine DRAFTER
+                                      how many of its drafts would be kept in texts of the model, each the prompt's length and
+                                      then all tokens. The same every time, unlike writing
 raiko live MODEL IDS --spine DRAFTER   what DSpine 2 is told after wrong drafts, against a run without any
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
@@ -87,7 +91,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "worth" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut spined = None;
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
@@ -146,7 +150,13 @@ fn main() -> Result<()> {
             if let (Some(spine), "live") = (&spine, cmd) {
                 return check::live(&mut e, spine, ids);
             }
+            if let (Some(spine), "worth") = (&spine, cmd) {
+                return check::worth(&mut e, spine, &prompts);
+            }
             if cmd == "passes" {
+                if let Some(spine) = &spine {
+                    return check::drafting(&mut e, spine, ids);
+                }
                 return check::passes(&mut e, ids);
             }
             if cmd == "chunks" {
@@ -210,7 +220,13 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(0)?;
             let e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST)?;
             let spine = spine::Spine::new(&gpu, &file, &m)?;
-            cases.iter().try_for_each(|case| dspine::compare(case, 1e-3, |seen, tap| spine.draft(&e, &spine.place(seen)?, &mut |best| best[0].0, Some(tap))))
+            let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
+            cases.iter().try_for_each(|case| {
+                dspine::compare(case, 0.1, |seen, tap| {
+                    let (inputs, _own) = spine.place(seen)?;
+                    Ok(spine.draft(&e, &inputs, &mut sampler, true, Some(tap), &[])?.iter().map(|d| d.token).collect())
+                })
+            })
         }
         ["truth", path, ids, file, ref rest @ ..] => {
             let (mut n, mut keep, mut noise) = (usize::MAX, model::KEEP, 0.0);

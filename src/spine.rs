@@ -1,5 +1,5 @@
-//! DSpine 2 on the GPU (kernels/dspine.rs), the same steps as in dspine.rs. All matrices are bf16 as they came, and the last
-//! part goes to the CPU and back for every token: this one is right, not fast.
+//! DSpine 2 on the GPU: kernels/dspine.rs for the steps between the matrices, dense.rs for those, recurrent.rs with the
+//! drafter's weights for what it does to the model's states. dspine.rs has the same steps in plain words.
 
 use std::collections::HashMap;
 
@@ -9,426 +9,596 @@ use half::{bf16, f16};
 use crate::dspine::{LAYERS, READS, RECURRENT, STATES, Seen, TAPS};
 use crate::engine::{Engine, PTX, Spot};
 use crate::gpu::{Buffer, Gpu, Kernel};
-use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, POOL, SPINE_CORE as CORE, SPINE_ROWS as ROWS};
-use crate::reference::{inv_rms, sigmoid, top};
+use crate::model::*;
+use crate::pack::quantize_q8;
+use crate::reference::sigmoid;
 use crate::sample::{Draft, Sampler};
 use crate::tensors::Tensors;
 
-const EPS: f32 = 1e-6;
-const CANDIDATES: usize = 1024;
-/// Of those, how many `pick` gets to see.
-const BEST: usize = 64;
-type Pick<'a> = &'a mut dyn FnMut(&[(usize, f32)]) -> usize;
-type Look<'a> = &'a mut dyn FnMut(&str, &[f32]);
+const ROWS: usize = SPINE_ROWS;
+/// The model's tokens a layer looks at: the last NEAR, and of those before the ones in the FAR blocks that suit best.
+const CELLS: usize = 2048;
+const NEAR: usize = 512;
+const FAR: usize = (CELLS - NEAR) / POOL;
+/// Cells in one share of the attention, and the most there can be.
+const SHARE: usize = 64;
+const SHARES: usize = CELLS / SHARE + 1;
+/// Rows that a layer makes for its attention: queries with their gates, keys, values.
+const QKV: usize = (2 * NQH + 2 * NKV) * HD;
 /// Values in each of the buffers between the steps: no step makes more.
-const ROOM: usize = 10 * (NKH + NVH) * HS;
+const ROOM: usize = WIDE * RECURRENT_ROWS;
+/// Narrow matrices are filled up with zeros to this, which dense.rs can do.
+const NARROW: usize = 512;
+const FF_ROWS: usize = 6144;
 
-/// Where on the GPU what it needs to know of the model is.
+type Look<'a> = &'a mut dyn FnMut(&str, &[f32]);
+
+/// Where the engine has what is not copied, and how much of it counts.
 pub struct Inputs {
-    pub anchor: usize,
-    pub position: usize,
-    /// [N]
-    pub hidden: Buffer,
-    /// [5][N]
-    pub taps: Buffer,
-    /// for each of READS where keys and values are, f16 [context][NKV][HD], and which tokens count
-    pub kv: Vec<[u64; 2]>,
-    pub lists: Vec<Buffer>,
-    pub cells: usize,
-    /// for each of STATES where the state is, and what it has yet to learn (recurrent.rs) of `logged` tokens; and the last
-    /// three inputs
-    pub states: Vec<[u64; 2]>,
-    pub logged: usize,
-    pub before: Vec<Buffer>,
-    /// what of all that nobody else keeps
-    _own: Vec<Buffer>,
+    anchor: usize,
+    /// tokens so far
+    len: usize,
+    kv: Vec<[u64; 2]>,
+    /// cells are the blocks in the list, then those from `near` on, `blocks` in all
+    far: usize,
+    near: usize,
+    blocks: usize,
+    /// for each of STATES the state and its log, of `logged` tokens
+    states: Vec<[u64; 2]>,
+    logged: usize,
 }
 
-/// Which tokens a layer of the drafter looks at, of `len`: all, or those of the model's best blocks from the best on until
-/// there are CELLS less NEAR, and the last NEAR.
-pub fn picks(suits: &[f32], len: usize) -> Vec<u32> {
-    const CELLS: usize = 2048;
-    const NEAR: usize = 512;
-    if len <= CELLS {
-        return (0..len as u32).collect();
-    }
-    let far = top(suits, crate::model::KEEP.min(suits.len())).into_iter().flat_map(|b| b * POOL..(b + 1) * POOL).filter(|p| *p < len - NEAR);
-    far.take(CELLS - NEAR).chain(len - NEAR..len).map(|p| p as u32).collect()
+/// An int8 matrix and its scales.
+type Matrix = [Buffer; 2];
+
+struct Half {
+    norm: Buffer,
+    dynamic: Matrix,
+    base: Buffer,
+}
+struct Recurrent {
+    input: Matrix,
+    gates: Matrix,
+    /// convolution, a, dt, norm
+    rest: [Buffer; 4],
+    output: Matrix,
+}
+struct Layer {
+    attention: Half,
+    qkv: Matrix,
+    /// q norm, k norm, q scale, sinks
+    rest: [Buffer; 4],
+    output: Matrix,
+    adapt: [Matrix; 2],
+    recurrent: Option<Recurrent>,
+    mlp: Half,
+    gate_up: Matrix,
+    down: Matrix,
+    inject: Matrix,
+}
+struct Bridge {
+    norms: [Buffer; 3],
+    read: Matrix,
+    read_up: Matrix,
+    write: Matrix,
+    read_scale: f32,
+    sharp: f32,
+    write_scale: f32,
 }
 
 pub struct Spine<'a> {
     m: &'a Model,
     gpu: Gpu,
     k: HashMap<String, Kernel>,
-    /// large tensors as bf16, small ones as f32
-    w: HashMap<String, Buffer>,
-    core_head: Buffer,
-    core_embed: Buffer,
-    /// softmax of the layer fusion weights, then some single numbers the CPU needs
+    layers: Vec<Layer>,
+    bridges: Vec<Bridge>,
+    /// what the first rows are made with, by its name: matrices as bf16, vectors as f32
+    first: HashMap<String, Buffer>,
+    /// softmax of the layer fusion weights
     share: Buffer,
-    small: HashMap<String, Vec<f32>>,
+    core_head: Matrix,
+    core_embed: Buffer,
+    ask: [Matrix; 3],
+    last_norm: Buffer,
+    /// the last part's halves for a row and for the token before, its way down, its norms
+    tail: [Matrix; 3],
+    tail_norms: [Buffer; 2],
+    embed: Matrix,
     b: HashMap<&'static str, Buffer>,
+    lists: Vec<Buffer>,
+    part: Buffer,
 }
 
-const BUFFERS: [&str; 27] = [
-    "raw", "six", "rms", "low", "fused", "both", "first", "base", "contexts", "add", "h", "x", "conv", "dynamic", "q", "k", "v", "turned_q", "turned_k",
-    "y", "z", "ten", "t1", "t2", "t3", "scores", "rope",
+const BUFFERS: [&str; 34] = [
+    "raw", "six", "rms", "low", "fused", "both", "first", "base", "contexts", "h", "x", "xq", "xs", "conv", "cq", "cs", "dynamic", "rows", "turned_q", "turned_k",
+    "y", "y2", "y3", "tq", "ts", "t1", "t2", "sums", "rope", "history", "tokens", "scores", "out", "zero",
 ];
 
 impl<'a> Spine<'a> {
     pub fn new(gpu: &Gpu, file: &Tensors, m: &'a Model) -> Result<Self> {
         let module = gpu.module(PTX, Some(128))?;
-        let names = ["dense_1", "dense_5", "dense_6", "dense_7", "dense_10", "norm", "conv", "gate", "add", "slots", "context", "turn", "attend", "recurrent",
-            "guess", "tell", "write", "score"];
-        let mut k: HashMap<_, _> = names.iter().map(|n| Ok((n.to_string(), module.kernel(&format!("spine_{n}"))?))).collect::<Result<_>>()?;
-        k.insert("last".into(), module.kernel("draft_norm")?);
-        let (mut w, mut small) = (HashMap::new(), HashMap::new());
-        for name in file.names().filter(|n| *n != "bridge.core_ids") {
-            let values = file.floats(name)?;
-            let buffer = if values.len() >= 1 << 15 { gpu.upload(file.raw(name)?)? } else { gpu.upload(&values)? };
-            w.insert(name.clone(), buffer);
-            if values.len() <= 2 * N {
-                small.insert(name.clone(), values);
-            }
+        let mut k = HashMap::new();
+        for name in [
+            "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
+            "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "draft_norm",
+            "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top",
+        ] {
+            k.insert(name.to_string(), module.kernel(name)?);
         }
-        let core = file.numbers("bridge.core_ids")?;
-        ensure!(core.len() == CORE, "the bridges know {} tokens, not {CORE}", core.len());
-        let rows = |table: &str| -> Result<Buffer> {
-            let table = m.gguf.tensor(table)?;
-            let mut row = vec![0.0; N];
-            let mut all = Vec::with_capacity(CORE * N);
-            for t in &core {
-                m.gguf.row(table, *t, &mut row);
-                all.extend(row.iter().map(|v| bf16::from_f32(*v).to_bits()));
-            }
-            gpu.upload(&all)
+        let floats = |name: &str| file.floats(name);
+        let vector = |name: &str| gpu.upload(&floats(name)?);
+        let matrix = |v: &[f32]| -> Result<Matrix> {
+            let [q, s] = quantize_q8(v);
+            Ok([gpu.upload(&q)?, gpu.upload(&s)?])
         };
-        let share: Vec<f32> = small["layer_fusion_weights"]
+        // each row times its value of a gain
+        let gained = |name: &str, gain: &str| -> Result<Vec<f32>> {
+            let (w, gain) = (floats(name)?, floats(gain)?);
+            let width = w.len() / gain.len();
+            Ok(w.iter().enumerate().map(|(i, w)| w * gain[i / width]).collect())
+        };
+        // more zeros at the end of each row, or more rows of them
+        let wider = |v: Vec<f32>, width: usize| v.chunks_exact(width).flat_map(|r| r.iter().copied().chain(std::iter::repeat_n(0.0, NARROW - width))).collect::<Vec<_>>();
+        let more = |mut v: Vec<f32>| {
+            v.resize(NARROW * N, 0.0);
+            v
+        };
+        let layer = |(l, reads): (usize, Option<(usize, bool)>)| -> Result<Layer> {
+            let name = |part: &str| format!("layers.{l}.{part}");
+            let f = |part: &str| floats(&name(part));
+            let half = |norm: &str, conv: &str| -> Result<Half> {
+                Ok(Half {
+                    norm: vector(&name(&format!("{norm}.weight")))?,
+                    dynamic: matrix(&f(&format!("{conv}.kernel_projection.weight"))?)?,
+                    base: vector(&name(&format!("{conv}.base_kernel")))?,
+                })
+            };
+            let qsa = |part: &str| f(&format!("qsa_reader.{part}"));
+            Ok(Layer {
+                attention: half("input_layernorm", "attn_conv")?,
+                qkv: matrix(&[qsa("q_proj.weight")?, qsa("k_proj.weight")?, qsa("v_proj.weight")?].concat())?,
+                rest: [vector(&name("qsa_reader.q_norm.weight"))?, vector(&name("qsa_reader.k_norm.weight"))?, vector(&name("qsa_reader.q_scale"))?, vector(&name("qsa_reader.sink_logits"))?],
+                output: matrix(&qsa("o_proj.weight")?)?,
+                adapt: [matrix(&more(qsa("o_adapt_down.weight")?))?, matrix(&wider(qsa("o_adapt_up.weight")?, 256))?],
+                recurrent: reads.map(|(_, goes_on)| Self::recurrent_weights(gpu, file, l, goes_on)).transpose()?,
+                mlp: half("post_attention_layernorm", "mlp_conv")?,
+                gate_up: matrix(&[f("mlp.gate_proj.weight")?, f("mlp.up_proj.weight")?].concat())?,
+                down: matrix(&f("mlp.down_proj.weight")?)?,
+                inject: matrix(&gained(&name("ctx_inject_proj.weight"), &name("ctx_inject_gate"))?)?,
+            })
+        };
+        let bridge = |n: usize| -> Result<Bridge> {
+            let of = |part: &str| format!("bridge.{part}.{n}.weight");
+            let one = |name: &str| Ok::<_, anyhow::Error>(floats(name)?[n]);
+            Ok(Bridge {
+                norms: [vector(&of("read_norms"))?, vector(&of("emb_norms"))?, vector(&of("state_norms"))?],
+                read: matrix(&[more(floats(&of("read_gate"))?), more(floats(&of("read_down"))?)].concat())?,
+                read_up: matrix(&wider(floats(&of("read_up"))?, 384))?,
+                write: matrix(&floats(&of("write_projs"))?)?,
+                read_scale: one("bridge.read_res_scales")?,
+                sharp: 0.5 + 11.5 * sigmoid(one("bridge.raw_inv_temp")?),
+                write_scale: one("bridge.write_scales")?,
+            })
+        };
+        let mut first = HashMap::new();
+        for name in file.names().filter(|n| ["aux_fusion.", "mtp_slot0.", "slot_init.", "context_"].iter().any(|p| n.starts_with(p))) {
+            let large = floats(name)?.len() > 6 * N;
+            first.insert(name.clone(), if large { gpu.upload(file.raw(name)?)? } else { vector(name)? });
+        }
+        let share: Vec<f32> = floats("layer_fusion_weights")?
             .chunks_exact(6)
             .flat_map(|w| {
                 let sum: f32 = w.iter().map(|w| w.exp()).sum();
                 w.iter().map(move |w| w.exp() / sum)
             })
             .collect();
+        let core = file.numbers("bridge.core_ids")?;
+        ensure!(core.len() == SPINE_CORE, "the bridges know {} tokens, not {SPINE_CORE}", core.len());
+        let table = |name: &str, tokens: &mut dyn Iterator<Item = usize>| -> Result<Vec<f32>> {
+            let (t, mut row, mut all) = (m.gguf.tensor(name)?, vec![0.0; N], vec![]);
+            for token in tokens {
+                m.gguf.row(t, token, &mut row);
+                all.extend_from_slice(&row);
+            }
+            Ok(all)
+        };
+        let embed = [gpu.alloc(VOCAB * N)?, gpu.alloc(VOCAB * N / 16)?];
+        for from in (0..VOCAB).step_by(4096) {
+            let [q, s] = quantize_q8(&table("token_embd.weight", &mut (from..VOCAB.min(from + 4096)))?);
+            embed[0].write(from * N, &q)?;
+            embed[1].write(from * N / 16, &s)?;
+        }
+        // the last part's input is a row, then the token before: a matrix for each half
+        let tail = |part: usize| -> Result<Vec<f32>> {
+            let rows = [floats("tail_corrector.gate_proj.weight")?, floats("tail_corrector.up_proj.weight")?].concat();
+            Ok(rows.chunks_exact(N).skip(part).step_by(2).flatten().copied().collect())
+        };
         Ok(Self {
             m,
             gpu: gpu.clone(),
             k,
-            w,
-            core_head: rows("output.weight")?,
-            core_embed: rows("token_embd.weight")?,
+            layers: RECURRENT.into_iter().enumerate().map(layer).collect::<Result<_>>()?,
+            bridges: (0..2).map(bridge).collect::<Result<_>>()?,
+            first,
             share: gpu.upload(&share)?,
-            small,
-            b: BUFFERS.iter().map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
+            core_head: matrix(&table("output.weight", &mut core.iter().copied())?)?,
+            core_embed: gpu.upload(&table("token_embd.weight", &mut core.iter().copied())?.iter().map(|v| bf16::from_f32(*v).to_bits()).collect::<Vec<_>>())?,
+            ask: [matrix(&floats("bridge.pfx_q.weight")?)?, matrix(&floats("bridge.pfx_k.weight")?)?, matrix(&floats("bridge.pfx_v.weight")?)?],
+            last_norm: vector("norm.weight")?,
+            tail: [matrix(&tail(0)?)?, matrix(&tail(1)?)?, matrix(&floats("tail_corrector.down_proj.weight")?)?],
+            tail_norms: [vector("tail_corrector.h_norm.weight")?, vector("tail_corrector.embed_norm.weight")?],
+            embed,
+            b: BUFFERS.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
+            lists: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
+            part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
         })
     }
 
-    /// Puts inputs that the CPU has where the kernels want them.
-    pub fn place(&self, seen: &Seen) -> Result<Inputs> {
-        let halves = |v: &[f32]| v.iter().map(|v| f16::from_f32(*v).to_bits()).collect::<Vec<_>>();
-        let cells = seen.kv[0][0].len() / NKV / HD;
-        let all: Vec<u32> = (0..cells as u32).collect();
-        let own = |v: &[[Vec<u16>; 2]]| v.iter().flatten().map(|v| self.gpu.upload(v)).collect::<Result<Vec<_>>>();
-        let kv = own(&seen.kv.iter().map(|[k, v]| [halves(k), halves(v)]).collect::<Vec<_>>())?;
-        let states = seen.states.iter().map(|[s, _]| self.gpu.upload(s)).collect::<Result<Vec<_>>>()?;
-        Ok(Inputs {
-            anchor: seen.anchor,
-            position: seen.position,
-            hidden: self.gpu.upload(&seen.hidden)?,
-            taps: self.gpu.upload(&seen.taps)?,
-            kv: kv.chunks_exact(2).map(|b| [b[0].ptr, b[1].ptr]).collect(),
-            lists: (0..LAYERS).map(|_| self.gpu.upload(&all)).collect::<Result<_>>()?,
-            cells,
-            states: states.iter().map(|b| [b.ptr; 2]).collect(),
-            logged: 0,
-            before: seen.states.iter().map(|[_, b]| self.gpu.upload(b)).collect::<Result<_>>()?,
-            _own: kv.into_iter().chain(states).collect(),
+    /// The weights as kernels/recurrent.rs wants the model's: q, k, v and gate rows, and the heads in the model's order.
+    fn recurrent_weights(gpu: &Gpu, file: &Tensors, l: usize, goes_on: bool) -> Result<Recurrent> {
+        let f = |part: &str| file.floats(&format!("layers.{l}.gdn_reader.{part}"));
+        let matrix = |v: &[f32]| -> Result<Matrix> {
+            let [q, s] = quantize_q8(v);
+            Ok([gpu.upload(&q)?, gpu.upload(&s)?])
+        };
+        // `width` values for each of HS channels of a value head
+        let heads = |from: &[f32], width: usize| {
+            let mut to = vec![0.0; from.len()];
+            for (h, from) in from.chunks_exact(HS * width).enumerate() {
+                to[spine_head(h) * HS * width..][..HS * width].copy_from_slice(from);
+            }
+            to
+        };
+        const KEYS: usize = NKH * HS;
+        let (q, z, conv_q) = (f("q_proj.weight")?, f("in_proj_z.weight")?, f("conv_q_weight")?);
+        // one that only asks has no keys and values: with zeros the state stays as it is
+        let (kv, conv_kv) = if goes_on { (f("kv_proj.weight")?, f("conv_kv_weight")?) } else { (vec![0.0; (NKH + NVH) * HS * N], vec![0.0; (NKH + NVH) * HS * 4]) };
+        let input = [&q[..], &kv[..KEYS * N], &heads(&kv[KEYS * N..], N), &heads(&z, N)].concat();
+        let conv = [&conv_q[..], &conv_kv[..KEYS * 4], &heads(&conv_kv[KEYS * 4..], 4)].concat();
+        let (mut gates, mut a, mut dt) = (vec![0.0; 2 * NVH * N], vec![0.0; NVH], vec![0.0; NVH]);
+        if goes_on {
+            let (beta, alpha, log, bias) = (f("in_proj_b.weight")?, f("in_proj_a.weight")?, f("A_log")?, f("dt_bias")?);
+            for h in 0..NVH {
+                let to = spine_head(h);
+                gates[to * N..][..N].copy_from_slice(&beta[h * N..][..N]);
+                gates[(NVH + to) * N..][..N].copy_from_slice(&alpha[h * N..][..N]);
+                (a[to], dt[to]) = (-log[h].exp(), bias[h]);
+            }
+        }
+        let gain = file.floats(&format!("layers.{l}.clsm_gate.base_scale"))?;
+        let output = f("out_proj.weight")?.chunks_exact(NVH * HS).zip(gain).flat_map(|(row, gain)| heads(row, 1).into_iter().map(move |v| v * gain)).collect::<Vec<_>>();
+        Ok(Recurrent {
+            input: matrix(&input)?,
+            gates: matrix(&gates)?,
+            rest: [gpu.upload(&conv)?, gpu.upload(&a)?, gpu.upload(&dt)?, gpu.upload(&f("norm.weight")?)?],
+            output: matrix(&output)?,
         })
     }
-    /// What the engine knows after its last token.
+
+    fn run(&self, name: &str, blocks: usize, block: usize, shared: usize, args: &[u64]) -> Result<()> {
+        // SAFETY: every caller below gives a kernel its grid, its room and its parameters, and each buffer has ROOM values
+        unsafe { self.k[name].launch(blocks, (block as u32, 1), shared, args) }.with_context(|| name.to_string())
+    }
+    fn at(&self, name: &str, values: usize) -> u64 {
+        self.b[name].ptr + (values * 4) as u64
+    }
+    /// y = W x for `t` rows of int8 x, that many values wide.
+    fn dense(&self, w: &Matrix, t: usize, [xq, xs]: [u64; 2], width: usize, y: u64) -> Result<()> {
+        let rows = w[0].bytes / width;
+        ensure!(rows * t <= ROOM, "a matrix makes too much");
+        // two blocks must fit a core with their inputs
+        let blocks = (rows / 16).clamp(8, if width > N { 160 } else { 480 });
+        self.run(&format!("dense_{width}_{t}"), blocks, 256, t * width * 9 / 8, &[w[0].ptr, w[1].ptr, xq, xs, y, rows as u64])
+    }
+    /// The same in bf16 for one row of f32, with one of the matrices for the first rows.
+    fn plain(&self, w: &str, gain: &str, x: u64, y: u64, width: usize) -> Result<()> {
+        let matrix = &self.first[w];
+        let rows = matrix.bytes / 2 / width;
+        let gain = if gain.is_empty() { 0 } else { self.first[gain].ptr };
+        self.run("spine_dense_1", rows.div_ceil(8), 256, 0, &[matrix.ptr, gain, x, y, width as u64, rows as u64])
+    }
+    fn round(&self, x: u64, y: u64, by: f32, [xq, xs]: [u64; 2], values: usize) -> Result<()> {
+        self.run("spine_round", values / 256, 256, 0, &[x, y, by.to_bits() as u64, xq, xs])
+    }
+
+    /// Puts inputs that the CPU has where a draft wants them.
+    pub fn place(&self, seen: &Seen) -> Result<(Inputs, Vec<Buffer>)> {
+        let halves = |v: &[f32]| v.iter().map(|v| f16::from_f32(*v).to_bits()).collect::<Vec<_>>();
+        self.b["six"].write(0, &seen.taps)?;
+        self.b["six"].write(5 * N * 4, &seen.hidden)?;
+        let mut own = vec![];
+        for (i, [state, before]) in seen.states.iter().enumerate() {
+            self.b["t1"].write(0, before)?;
+            self.round(self.at("t1", 0), 0, 0.0, TENS[i].map(|b| self.at(b, 0)), 3 * N)?;
+            own.push(self.gpu.upload(state)?);
+        }
+        for v in seen.kv.iter().flatten() {
+            own.push(self.gpu.upload(&halves(v))?);
+        }
+        let log = self.gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?;
+        let cells = seen.kv[0][0].len() / NKV / HD;
+        let inputs = Inputs {
+            anchor: seen.anchor,
+            len: seen.position,
+            kv: own[2..].chunks_exact(2).map(|b| [b[0].ptr, b[1].ptr]).collect(),
+            far: 0,
+            near: 0,
+            blocks: cells.div_ceil(POOL),
+            states: own[..2].iter().map(|b| [b.ptr, log.ptr]).collect(),
+            logged: 0,
+        };
+        own.push(log);
+        Ok((inputs, own))
+    }
+    /// The same with what the engine knows after its last token.
     pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
         let (notes, len) = (e.notes.as_ref().context("nobody takes notes")?, e.tokens.len());
         ensure!(len > 0, "nothing to go on from");
-        let taps = self.gpu.alloc(TAPS.len() * N * 4)?;
-        for i in 0..TAPS.len() {
-            let (ring, at, row) = notes.row(Spot::Tap(i), len - 1);
-            taps.copy_part(i * row, ring, at, row)?;
+        for i in 0..=TAPS.len() {
+            let (ring, at, row) = notes.row(if i < TAPS.len() { Spot::Tap(i) } else { Spot::Hidden }, len - 1);
+            self.b["six"].copy_part(i * row, ring, at, row)?;
         }
-        let hidden = self.gpu.alloc(N * 4)?;
-        let (ring, at, row) = notes.row(Spot::Hidden, len - 1);
-        hidden.copy_part(0, ring, at, row)?;
-        let before = |i: usize| -> Result<Buffer> {
-            // zeros before the first token
-            let three = self.gpu.zeros(3 * N * 4)?;
-            for back in 1..=len.min(3) {
-                let (ring, at, row) = notes.row(Spot::State(i), len - back);
-                three.copy_part((3 - back) * row, ring, at, row)?;
+        for (i, ten) in TENS.iter().enumerate() {
+            for back in 1..=3 {
+                let [q, s] = [self.b[ten[0]].ptr + ((3 - back) * N) as u64, self.b[ten[1]].ptr + ((3 - back) * N / 8) as u64];
+                let (ring, at, _) = notes.row(Spot::State(i), len.saturating_sub(back));
+                // zeros before the first token
+                self.round(if len >= back { ring.ptr + at as u64 } else { self.at("zero", 0) }, 0, 0.0, [q, s], N)?;
             }
-            Ok(three)
-        };
-        let lists = (0..LAYERS).map(|i| Ok(picks(&if len > 2048 { e.suits(i)? } else { vec![] }, len))).collect::<Result<Vec<_>>>()?;
+        }
+        // whole blocks before the last NEAR tokens. If none has to be left out, there is nothing to choose
+        let before = len.saturating_sub(NEAR) / POOL;
+        let far = if before > FAR { FAR } else { 0 };
+        if far > 0 {
+            (0..READS.len()).try_for_each(|i| e.best_blocks(i, before, FAR, &self.lists[i]))?;
+        }
+        let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs {
-            anchor,
-            position: len,
-            hidden,
-            taps,
-            kv: of(&READS),
-            cells: lists[0].len(),
-            lists: lists.iter().map(|l| self.gpu.upload(l)).collect::<Result<_>>()?,
-            states: of(&STATES),
-            logged: e.logged,
-            before: (0..STATES.len()).map(before).collect::<Result<_>>()?,
-            _own: vec![],
-        })
+        Ok(Inputs { anchor, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged })
+    }
+    /// For checks: all that `look` has copied or chosen, by name.
+    pub fn given(&self, seen: &Inputs) -> Result<Vec<(String, Vec<u32>)>> {
+        self.gpu.sync()?;
+        let bits = |b: &Buffer, n: usize| Ok::<_, anyhow::Error>(b.read_f32(n)?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let mut all = vec![("six".to_string(), bits(&self.b["six"], 6 * N)?)];
+        for ([q, s], l) in TENS.iter().zip(STATES) {
+            all.push((format!("before {l}"), [bits(&self.b[q], 3 * N / 4)?, bits(&self.b[s], 3 * N / 32)?].concat()));
+        }
+        for (list, l) in self.lists.iter().zip(READS) {
+            let mut blocks = bits(list, seen.far)?;
+            blocks.sort_unstable();
+            let near = (seen.near..seen.near + seen.blocks - seen.far).map(|b| b as u32);
+            all.push((format!("cells {l}"), blocks.into_iter().chain(near).flat_map(|b| (0..POOL as u32).map(move |i| b * POOL as u32 + i)).filter(|p| (*p as usize) < seen.len).collect()));
+        }
+        Ok(all)
     }
 
-    fn weight(&self, name: &str) -> Result<u64> {
-        Ok(self.w.get(name).with_context(|| format!("the drafter has no {name}"))?.ptr)
-    }
-    fn embed(&self, token: usize) -> Result<Vec<f32>> {
-        let mut row = vec![0.0; N];
-        self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, token, &mut row);
-        Ok(row.iter().map(|v| bf16::from_f32(*v).to_f32()).collect())
-    }
-    fn run(&self, name: &str, blocks: usize, shared: usize, args: &[u64]) -> Result<()> {
-        // SAFETY: every caller below gives a kernel of kernels/dspine.rs its grid, its room and its parameters, and each
-        // buffer has ROOM values
-        unsafe { self.k[name].launch(blocks, (256, 1), shared, args) }.with_context(|| name.to_string())
-    }
-    /// rows x = the matrix `w` times each of `t` rows of x, each output times its value of `gain`.
-    fn dense(&self, t: usize, w: &str, gain: &str, x: u64, y: u64, width: usize) -> Result<()> {
-        let matrix = &self.w.get(w).with_context(|| format!("the drafter has no {w}"))?;
-        let rows = matrix.bytes / 2 / width;
-        ensure!(rows * t <= ROOM, "{w} makes too much");
-        let gain = if gain.is_empty() { 0 } else { self.weight(gain)? };
-        self.run(&format!("dense_{t}"), rows.div_ceil(8), 0, &[matrix.ptr, gain, x, y, width as u64, rows as u64])
-    }
-    fn add(&self, x: u64, y: u64, values: usize, every: usize, by: f32) -> Result<()> {
-        self.run("add", values / 256, 0, &[x, y, every as u64, by.to_bits() as u64])
-    }
-    fn gate(&self, gate: u64, up: u64, y: u64, values: usize) -> Result<()> {
-        self.run("gate", values / 256, 0, &[gate, up, y])
+    /// Drafts for `verify`: drawn from the odds, or the likeliest.
+    pub fn drafts(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
+        self.draft(e, &self.look(e, anchor)?, sampler, likeliest, None, &[])
     }
 
-    /// The tokens after the anchor, as SpineReference::draft. The engine lends its head. `pick` chooses each from the best and
-    /// their scores, `tap` sees the steps.
+    /// The tokens after the anchor, as SpineReference::draft. The engine lends its head. `tap` sees the steps. Where `told` has
+    /// a token it is taken, whatever the odds are.
     pub fn draft(
-        &self, e: &Engine, seen: &Inputs, pick: Pick, mut tap: Option<Look>,
-    ) -> Result<Vec<usize>> {
+        &self, e: &Engine, seen: &Inputs, sampler: &mut Sampler, likeliest: bool, mut tap: Option<Look>, told: &[usize],
+    ) -> Result<Vec<Draft>> {
         let b = |name: &str| self.b[name].ptr;
-        let at = |p: u64, values: usize| p + (values * 4) as u64;
-        let mut look = |name: &str, buffer: &str, values: usize| -> Result<()> {
-            if let Some(tap) = &mut tap {
+        let (x, c, t) = ([b("xq"), b("xs")], [b("cq"), b("cs")], [b("tq"), b("ts")]);
+        let look = |tap: &mut Option<Look>, name: &str, buffer: &str, values: usize| -> Result<()> {
+            if let Some(tap) = tap {
                 self.gpu.sync()?;
                 tap(name, &self.b[buffer].read_f32(values)?);
             }
             Ok(())
         };
         const ALL: usize = ROWS * N;
-
-        // the rows before the first layer
-        let raw = self.embed(seen.anchor)?;
-        self.b["raw"].write(0, &raw)?;
-        self.b["six"].copy(0, &seen.taps, 5 * N * 4)?;
-        self.b["six"].copy(5 * N * 4, &seen.hidden, N * 4)?;
-        for i in 0..5 {
-            self.run("norm", 1, 32, &[at(b("six"), i * N), self.weight(&format!("aux_fusion.norms.{i}.weight"))?, at(b("rms"), i * N), 0])?;
-        }
-        self.dense(1, "aux_fusion.down.weight", "", b("rms"), b("t1"), 5 * N)?;
-        self.gate(b("t1"), 0, b("low"), 512)?;
-        self.dense(1, "aux_fusion.up.weight", "", b("low"), b("fused"), 512)?;
-        self.add(at(b("six"), 5 * N), b("fused"), N, N, 1.0)?;
-        look("h_fused", "fused", N)?;
-        let both = |part: &str| -> Result<()> {
-            self.run("norm", 1, 32, &[b("raw"), self.weight(&format!("{part}.enorm.weight"))?, b("both"), 0])?;
-            self.run("norm", 1, 32, &[b("fused"), self.weight(&format!("{part}.hnorm.weight"))?, at(b("both"), N), 0])
-        };
-        both("mtp_slot0")?;
-        self.dense(1, "mtp_slot0.eh_proj.weight", "mtp_slot0.gate", b("both"), b("first"), 2 * N)?;
-        look("mtp_delta", "first", N)?;
-        both("slot_init")?;
-        self.dense(1, "slot_init.down.weight", "", b("both"), b("t1"), 2 * N)?;
-        self.gate(b("t1"), 0, b("low"), 6 * 512)?;
-        let size = (raw.iter().map(|v| v * v).sum::<f32>() / N as f32).max(1e-6).sqrt();
-        let slots = [b("low"), self.weight("slot_init.up")?, self.weight("slot_init.slot_embed")?, at(b("h"), N), size.to_bits() as u64];
-        self.run("slots", 6 * 8, 0, &slots)?;
-        self.b["h"].copy(0, &self.b["raw"], N * 4)?;
-        self.add(b("first"), b("h"), N, N, 1.0)?;
-
-        self.dense(1, "context_proj.weight", "", b("six"), b("base"), 6 * N)?;
-        self.run("context", 5 * 8, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
-        self.run("norm", 5, 32, &[b("t1"), self.weight("context_norm.weight")?, b("t2"), 0])?;
-        for l in 0..LAYERS {
-            let name = |part: &str| format!("layers.{l}.ctx_inject_{part}");
-            self.dense(1, &name("proj.weight"), &name("gate"), at(b("t2"), l * N), at(b("contexts"), l * N), N)?;
-        }
-        look("ctxd0", "contexts", N)?;
+        self.start(seen, &mut tap)?;
         let turn = |p: usize, i: usize| (p as f64 * 1e7f64.powf(-2.0 * i as f64 / NROT as f64)).sin_cos();
         let rope = |p: usize| (0..NROT / 2).map(move |i| turn(p, i).1 as f32).chain((0..NROT / 2).map(move |i| turn(p, i).0 as f32));
-        self.b["rope"].write(0, &(0..ROWS).flat_map(|r| rope(seen.position + r)).collect::<Vec<_>>())?;
+        self.b["rope"].write(0, &(0..ROWS).flat_map(|r| rope(seen.len + r)).collect::<Vec<_>>())?;
 
-        for (l, reads) in RECURRENT.into_iter().enumerate() {
-            let name = |part: &str| format!("layers.{l}.{part}");
-            let w = |part: &str| self.weight(&name(part));
-            self.add(at(b("contexts"), l * N), b("h"), ALL, N, 1.0)?;
-            look(&format!("h_in{l}"), "h", ALL)?;
-            for (before, conv) in [("input_layernorm", "attn_conv"), ("post_attention_layernorm", "mlp_conv")] {
-                self.run("norm", ROWS, 32, &[b("h"), w(&format!("{before}.weight"))?, b("x"), 0])?;
-                self.dense(ROWS, &name(&format!("{conv}.kernel_projection.weight")), "", b("x"), b("dynamic"), N)?;
-                let base = w(&format!("{conv}.base_kernel"))?;
-                self.run("conv", ROWS * 8, 0, &[b("x"), b("dynamic"), base, 0, b("conv")])?;
-                if conv == "attn_conv" {
-                    look(&format!("ak{l}"), "dynamic", ROWS * 512)?;
-                    look(&format!("hnc_a{l}"), "conv", ALL)?;
-                    self.attention(l, seen)?;
-                    look(&format!("ao_raw{l}"), "y", ALL)?;
-                    self.dense(ROWS, &name("qsa_reader.o_adapt_down.weight"), "", b("y"), b("t1"), N)?;
-                    self.gate(b("t1"), 0, b("t2"), ROWS * 256)?;
-                    self.dense(ROWS, &name("qsa_reader.o_adapt_up.weight"), "", b("t2"), b("t3"), 256)?;
-                    self.add(b("t3"), b("y"), ALL, ALL, 1.0)?;
-                    if let Some((state, goes_on)) = reads {
-                        self.recurrent(l, seen, state, goes_on)?;
-                    }
-                    look(&format!("ao_fin{l}"), "y", ALL)?;
-                } else {
-                    self.dense(ROWS, &name("mlp.gate_proj.weight"), "", b("conv"), b("t1"), N)?;
-                    self.dense(ROWS, &name("mlp.up_proj.weight"), "", b("conv"), b("t2"), N)?;
-                    self.gate(b("t1"), b("t2"), b("t3"), ROWS * 3 * N)?;
-                    self.dense(ROWS, &name("mlp.down_proj.weight"), "", b("t3"), b("y"), 3 * N)?;
-                    look(&format!("mo{l}"), "y", ALL)?;
-                }
-                self.run("conv", ROWS * 8, 0, &[b("y"), at(b("dynamic"), 256), at(base, 2 * N), b("h"), b("h")])?;
-                if conv == "attn_conv" {
-                    if l >= LAYERS - 2 {
-                        self.bridge(l + 2 - LAYERS)?;
-                    }
-                    look(&format!("h_mid{l}"), "h", ALL)?;
-                }
+        self.run("draft_norm", ROWS, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
+        for (l, layer) in self.layers.iter().enumerate() {
+            look(&mut tap, &format!("h_in{l}"), "h", ALL)?;
+            let begin = |half: &Half| -> Result<()> {
+                self.dense(&half.dynamic, ROWS, x, N, b("dynamic"))?;
+                self.run("spine_conv", ROWS * 8, 256, 0, &[b("x"), b("dynamic"), half.base.ptr, b("conv"), c[0], c[1]])
+            };
+            let end = |half: &Half, parts: [u64; 3], more: u64, norm: &Buffer| {
+                let base = half.base.ptr + (2 * N * 4) as u64;
+                let args = [parts[0], parts[1], parts[2], self.at("dynamic", 256), base, more, b("h"), norm.ptr, b("x"), x[0], x[1]];
+                self.run("spine_next", ROWS, 1024, 128, &args)
+            };
+
+            begin(&layer.attention)?;
+            look(&mut tap, &format!("ak{l}"), "dynamic", ROWS * 512)?;
+            look(&mut tap, &format!("hnc_a{l}"), "conv", ALL)?;
+            self.attention(l, layer, seen)?;
+            look(&mut tap, &format!("ao_raw{l}"), "y", ALL)?;
+            self.round(b("y"), 0, 0.0, t, ALL)?;
+            self.dense(&layer.adapt[0], ROWS, t, N, b("t1"))?;
+            self.run("spine_gate_q", ROWS * NARROW / 256, 256, 0, &[b("t1"), NARROW as u64, NARROW as u64, 0, t[0], t[1]])?;
+            self.dense(&layer.adapt[1], ROWS, t, NARROW, b("y2"))?;
+            let mut third = 0;
+            if let (Some(r), Some((state, _))) = (&layer.recurrent, RECURRENT[l]) {
+                self.recurrent(r, seen, state)?;
+                third = b("y3");
             }
-            look(&format!("h_mlp{l}"), "h", ALL)?;
-        }
+            end(&layer.attention, [b("y"), b("y2"), third], 0, &layer.mlp.norm)?;
+            if let Some(bridge) = l.checked_sub(LAYERS - self.bridges.len()).map(|n| &self.bridges[n]) {
+                self.bridge(bridge)?;
+                self.run("draft_norm", ROWS, 1024, 128, &[b("h"), layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
+            }
+            look(&mut tap, &format!("h_mid{l}"), "h", ALL)?;
 
-        // the last part. Its norm also gives the int8 rows that the head wants
-        let (xq, xs) = (b("t1"), b("t2"));
-        // SAFETY: draft.rs's parameters
-        unsafe { self.k["last"].launch(ROWS, (1024, 1), 128, &[b("h"), self.weight("norm.weight")?, b("x"), xq, xs])? };
-        look("h_raw", "x", ALL)?;
+            begin(&layer.mlp)?;
+            self.dense(&layer.gate_up, ROWS, c, N, b("rows"))?;
+            self.run("spine_gate_q", ROWS * FF_ROWS / 256, 256, 0, &[b("rows"), 2 * FF_ROWS as u64, FF_ROWS as u64, 1, t[0], t[1]])?;
+            self.dense(&layer.down, ROWS, t, FF_ROWS, b("y"))?;
+            look(&mut tap, &format!("mo{l}"), "y", ALL)?;
+            let (more, norm) = self.layers.get(l + 1).map_or((0, &self.last_norm), |n| (self.at("contexts", (l + 1) * N), &n.attention.norm));
+            end(&layer.mlp, [b("y"), 0, 0], more, norm)?;
+        }
+        look(&mut tap, "h_raw", "x", ALL)?;
+
+        // the head, and the tokens that can come at each place
         // SAFETY: they hold ROWS rows
-        unsafe { e.head(xq, xs, ROWS)? };
-        self.gpu.sync()?;
-        let logits = e.logits(ROWS)?;
-        let x = self.b["x"].read_f32(ALL)?;
-        let norm = |x: &[f32], w: &str| {
-            let r = inv_rms(x, EPS);
-            x.iter().zip(&self.small[w]).map(|(x, w)| x * w * r).collect::<Vec<_>>()
-        };
+        unsafe { e.head(x[0], x[1], ROWS)? };
+        self.run("top", ROWS * LANES / 256, 256, 0, &[e.out().ptr, b("t1")])?;
+        self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens")])?;
+
+        // the last part: a token depends on the one before
+        self.run("draft_norm", ROWS, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
+        self.dense(&self.tail[0], ROWS, c, N, b("rows"))?;
+        self.b["out"].write(0, &[seen.anchor as u32])?;
+        let greedy = likeliest || sampler.temperature <= 0.0;
+        let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
         let [head, scales] = e.head_rows();
-        let (mut before, mut drafts) = (seen.anchor, vec![]);
-        for (s, (logits, x)) in logits.chunks_exact(logits.len() / ROWS).zip(x.chunks_exact(N)).enumerate() {
-            let tokens = top(logits, CANDIDATES);
-            self.b["q"].write(0, &tokens.iter().map(|t| *t as u32).collect::<Vec<_>>())?;
-            self.b["both"].write(0, &[norm(x, "tail_corrector.h_norm.weight"), norm(&self.embed(before)?, "tail_corrector.embed_norm.weight")].concat())?;
-            self.dense(1, "tail_corrector.gate_proj.weight", "", b("both"), b("t1"), 2 * N)?;
-            self.dense(1, "tail_corrector.up_proj.weight", "", b("both"), b("t2"), 2 * N)?;
-            self.gate(b("t1"), b("t2"), b("t3"), 2 * N)?;
-            self.dense(1, "tail_corrector.down_proj.weight", "", b("t3"), b("y"), 2 * N)?;
-            self.add(at(b("x"), s * N), b("y"), N, N, 1.0)?;
-            self.run("score", CANDIDATES / 8, 0, &[head.ptr, scales.ptr, b("q"), b("y"), b("scores")])?;
-            self.gpu.sync()?;
-            let scores = self.b["scores"].read_f32(CANDIDATES)?;
-            let best: Vec<_> = top(&scores, BEST).into_iter().map(|b| (tokens[b], scores[b])).collect();
+        for s in 0..ROWS {
+            let (out, tokens) = (|s: usize| self.at("out", s * SPINE_OUT), self.at("tokens", s * SPINE_CANDIDATES));
+            self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr, self.embed[1].ptr, self.tail_norms[1].ptr, t[0], t[1]])?;
+            self.dense(&self.tail[1], 1, t, N, b("t1"))?;
+            self.run("spine_mingle", 2 * N / 256, 256, 0, &[self.at("rows", s * 4 * N), b("t1"), t[0], t[1]])?;
+            self.dense(&self.tail[2], 1, t, 2 * N, b("t2"))?;
+            self.run("spine_score", SPINE_CANDIDATES / 8, 256, 0, &[head.ptr, scales.ptr, tokens, self.at("x", s * N), b("t2"), b("scores")])?;
             if let Some(tap) = &mut tap {
-                tap(&format!("scores{s}"), &best.iter().take(16).map(|b| b.1).collect::<Vec<_>>());
+                self.gpu.sync()?;
+                let mut best = self.b["scores"].read_f32(SPINE_CANDIDATES)?;
+                best.sort_by(|a, b| b.total_cmp(a));
+                tap(&format!("scores{s}"), &best[..16]);
             }
-            before = pick(&best);
-            drafts.push(before);
+            let chance = if greedy { -1.0 } else { sampler.chance() };
+            let how = [sharp.to_bits() as u64, sampler.top_k as u64, sampler.top_p.to_bits() as u64, chance.to_bits() as u64, told.get(s).map_or(u32::MAX, |t| *t as u32) as u64];
+            self.run("spine_draw", 1, 256, SPINE_BEST * 8 + 32, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
         }
-        Ok(drafts)
-    }
-
-    /// Drafts for `verify`: drawn from the odds, or the likeliest.
-    pub fn drafts(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
-        let mut drafts = vec![];
-        let as_one = Sampler { temperature: if sampler.temperature > 0.0 { sampler.temperature } else { 1.0 }, ..*sampler };
-        let mut pick = |best: &[(usize, f32)]| {
-            let mut odds = as_one.target(best);
-            let sure = odds[0].1;
-            if likeliest || sampler.temperature <= 0.0 {
-                odds = vec![(best[0].0, 1.0)];
-            }
-            let token = sampler.draw(&odds);
-            drafts.push(Draft { token, odds, sure });
-            token
+        self.gpu.sync()?;
+        let out = self.b["out"].read_f32((ROWS + 1) * SPINE_OUT)?;
+        let draft = |o: &[f32]| {
+            let token = |v: f32| v.to_bits() as usize;
+            let all = o[2..][..SPINE_BEST].iter().map(|t| token(*t)).zip(o[2 + SPINE_BEST..].iter().copied()).filter(|o| o.1 > 0.0);
+            Draft { token: token(o[0]), sure: o[1], odds: if greedy { vec![(token(o[0]), 1.0)] } else { all.collect() } }
         };
-        self.draft(e, &self.look(e, anchor)?, &mut pick, None)?;
-        Ok(drafts)
+        Ok(out.chunks_exact(SPINE_OUT).skip(1).map(draft).collect())
     }
 
-    /// "conv" to "y"
-    fn attention(&self, l: usize, seen: &Inputs) -> Result<()> {
+    /// "six" and the anchor to "h", the first layer's part of "contexts" in it.
+    fn start(&self, seen: &Inputs, tap: &mut Option<Look>) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let name = |part: &str| format!("layers.{l}.qsa_reader.{part}");
-        let w = |part: &str| self.weight(&name(part));
-        for (part, y) in [("q_proj.weight", "q"), ("k_proj.weight", "k"), ("v_proj.weight", "v")] {
-            self.dense(ROWS, &name(part), "", b("conv"), b(y), N)?;
+        let w = |name: &str| self.first[name].ptr;
+        let mut look = |name: &str, buffer: &str| -> Result<()> {
+            if let Some(tap) = tap {
+                self.gpu.sync()?;
+                tap(name, &self.b[buffer].read_f32(N)?);
+            }
+            Ok(())
+        };
+        let norm = |x: u64, gamma: &str, y: u64| self.run("spine_norm", 1, 256, 32, &[x, w(gamma), y, 0]);
+        let silu = |x: u64, y: u64, values: usize| self.run("spine_gate", values / 256, 256, 0, &[x, 0, y]);
+        let add = |x: u64, y: u64, values: usize| self.run("spine_add", values / 256, 256, 0, &[x, y, N as u64, 1f32.to_bits() as u64]);
+
+        let mut raw = vec![0.0; N];
+        self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, seen.anchor, &mut raw);
+        self.b["raw"].write(0, &raw)?;
+        for i in 0..5 {
+            norm(self.at("six", i * N), &format!("aux_fusion.norms.{i}.weight"), self.at("rms", i * N))?;
         }
-        let (heads, step) = (NQH as u64, 2 * HD as u64);
-        self.run("turn", ROWS * NQH, 32 + HD * 4, &[b("q"), w("q_norm.weight")?, w("q_scale")?, b("rope"), b("turned_q"), heads, step])?;
-        self.run("turn", ROWS * NKV, 32 + HD * 4, &[b("k"), w("k_norm.weight")?, 0, b("rope"), b("turned_k"), NKV as u64, HD as u64])?;
-        let [keys, values] = seen.kv[l];
-        let args = [b("turned_q"), b("q"), b("turned_k"), b("v"), keys, values, seen.lists[l].ptr, seen.cells as u64, w("sink_logits")?, b("t1")];
-        self.run("attend", ROWS * NQH, 32 + 8 * HD * 4 + (seen.cells + ROWS) * 4, &args)?;
-        self.dense(ROWS, &name("o_proj.weight"), "", b("t1"), b("y"), NQH * HD)
+        self.plain("aux_fusion.down.weight", "", b("rms"), b("t1"), 5 * N)?;
+        silu(b("t1"), b("low"), 512)?;
+        self.plain("aux_fusion.up.weight", "", b("low"), b("fused"), 512)?;
+        add(self.at("six", 5 * N), b("fused"), N)?;
+        look("h_fused", "fused")?;
+        let both = |part: &str| -> Result<()> {
+            norm(b("raw"), &format!("{part}.enorm.weight"), b("both"))?;
+            norm(b("fused"), &format!("{part}.hnorm.weight"), self.at("both", N))
+        };
+        both("mtp_slot0")?;
+        self.plain("mtp_slot0.eh_proj.weight", "mtp_slot0.gate", b("both"), b("first"), 2 * N)?;
+        look("mtp_delta", "first")?;
+        both("slot_init")?;
+        self.plain("slot_init.down.weight", "", b("both"), b("t1"), 2 * N)?;
+        silu(b("t1"), b("low"), 6 * 512)?;
+        let size = (raw.iter().map(|v| v * v).sum::<f32>() / N as f32).max(1e-6).sqrt();
+        self.run("spine_slots", 6 * 8, 256, 0, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), size.to_bits() as u64])?;
+        self.b["h"].copy(0, &self.b["raw"], N * 4)?;
+        add(b("first"), b("h"), N)?;
+
+        self.plain("context_proj.weight", "", b("six"), b("base"), 6 * N)?;
+        self.run("spine_context", 5 * 8, 256, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
+        let [q, s] = [b("tq"), b("ts")];
+        self.run("draft_norm", LAYERS, 1024, 128, &[b("t1"), w("context_norm.weight"), b("t2"), q, s])?;
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.dense(&layer.inject, 1, [q + (l * N) as u64, s + (l * N / 8) as u64], N, self.at("contexts", l * N))?;
+        }
+        look("ctxd0", "contexts")?;
+        add(b("contexts"), b("h"), ROWS * N)
     }
 
-    /// Adds to "y" what the recurrent part makes of "conv".
-    fn recurrent(&self, l: usize, seen: &Inputs, state: usize, goes_on: bool) -> Result<()> {
+    /// The first convolution to "y".
+    fn attention(&self, l: usize, layer: &Layer, seen: &Inputs) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let name = |part: &str| format!("layers.{l}.gdn_reader.{part}");
-        let w = |part: &str| self.weight(&name(part));
-        ensure!(state < STATES.len(), "a state nobody has");
-        self.b["ten"].copy(0, &seen.before[state], 3 * N * 4)?;
-        let [state, log] = seen.states[state];
-        self.b["ten"].copy(3 * N * 4, &self.b["conv"], ROWS * N * 4)?;
-        self.dense(10, &name("q_proj.weight"), "", b("ten"), b("q"), N)?;
-        self.dense(ROWS, &name("in_proj_z.weight"), "", b("conv"), b("z"), N)?;
-        let mut going = [0; 6];
-        if goes_on {
-            self.dense(10, &name("kv_proj.weight"), "", b("ten"), b("k"), N)?;
-            self.dense(ROWS, &name("in_proj_b.weight"), "", b("conv"), b("t1"), N)?;
-            self.dense(ROWS, &name("in_proj_a.weight"), "", b("conv"), b("t2"), N)?;
-            going = [b("k"), w("conv_kv_weight")?, b("t1"), b("t2"), w("A_log")?, w("dt_bias")?];
-        }
-        let [kv, conv_kv, beta, alpha, a_log, dt] = going;
-        let args = [b("q"), w("conv_q_weight")?, kv, conv_kv, b("z"), beta, alpha, a_log, dt, w("norm.weight")?, state, log, seen.logged as u64, b("t3")];
-        self.run("recurrent", NVH, 32 + (HS * HS + ROWS * 3 * HS + HS) * 4, &args)?;
-        self.dense(ROWS, &name("out_proj.weight"), &format!("layers.{l}.clsm_gate.base_scale"), b("t3"), b("t1"), NVH * HS)?;
-        self.add(b("t1"), b("y"), ROWS * N, ROWS * N, 1.0)
+        let (c, t) = ([b("cq"), b("cs")], [b("tq"), b("ts")]);
+        self.dense(&layer.qkv, ROWS, c, N, b("rows"))?;
+        let [q_norm, k_norm, q_scale, sinks] = layer.rest.each_ref().map(|b| b.ptr);
+        let keys = 2 * NQH * HD;
+        let (heads, step, stride) = (NQH as u64, 2 * HD as u64, QKV as u64);
+        self.run("spine_turn", ROWS * NQH, 256, 32 + HD * 4, &[b("rows"), q_norm, q_scale, b("rope"), b("turned_q"), heads, step, stride])?;
+        self.run("spine_turn", ROWS * NKV, 256, 32 + HD * 4, &[self.at("rows", keys), k_norm, 0, b("rope"), b("turned_k"), NKV as u64, HD as u64, stride])?;
+        let shares = (seen.blocks * POOL).div_ceil(SHARE);
+        ensure!(shares <= SHARES, "too many cells");
+        let [k, v] = seen.kv[l];
+        let which = [self.lists[l].ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64];
+        self.run("spine_look", NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
+        let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
+        self.run("spine_gather", ROWS * NQH, 256, 256, &args)?;
+        self.dense(&layer.output, ROWS, t, NQH * HD, b("y"))
+    }
+
+    /// The first convolution and the model's state to "y3".
+    fn recurrent(&self, r: &Recurrent, seen: &Inputs, state: usize) -> Result<()> {
+        let b = |name: &str| self.b[name].ptr;
+        let t = [b("tq"), b("ts")];
+        // the model's last three inputs, then the rows
+        let [ten, tens] = TENS[state];
+        self.b[ten].copy(3 * N, &self.b["cq"], ROWS * N)?;
+        self.b[tens].copy(3 * N / 8, &self.b["cs"], ROWS * N / 8)?;
+        self.dense(&r.input, ROWS + 3, [b(ten), b(tens)], N, b("rows"))?;
+        self.run("spine_past", 3 * NCH / 1024, 256, 0, &[b("rows"), RECURRENT_ROWS as u64, b("history"), NCH as u64])?;
+        let [conv, a, dt, norm] = r.rest.each_ref().map(|b| b.ptr);
+        let [model, log] = seen.states[state];
+        // as if this were the second half of a pass: then the state is only read
+        let args = [
+            self.at("rows", 3 * RECURRENT_ROWS), b("conv"), r.gates[0].ptr, r.gates[1].ptr, conv, a, dt, norm, b("history"), model, t[0], t[1], log, b("t1"),
+            b("zero") + (ROOM * 4 - 8) as u64, seen.logged as u64, WIDE as u64, 3,
+        ];
+        self.run("recurrent_7", NVH * 2, 512, ROWS * (HS * 12 + 128), &args)?;
+        self.dense(&r.output, ROWS, t, NVH * HS, b("y3"))
     }
 
     /// Changes "h".
-    fn bridge(&self, n: usize) -> Result<()> {
+    fn bridge(&self, w: &Bridge) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let of = |part: &str| format!("bridge.{part}.{n}.weight");
+        let (x, t) = ([b("xq"), b("xs")], [b("tq"), b("ts")]);
         const ASK: usize = ROWS - 1;
-        self.run("norm", ASK, 32, &[b("h"), self.weight(&of("read_norms"))?, b("x"), 0])?;
-        self.dense(ASK, &of("read_gate"), "", b("x"), b("t1"), N)?;
-        self.dense(ASK, &of("read_down"), "", b("x"), b("t2"), N)?;
-        self.gate(b("t1"), b("t2"), b("t3"), ASK * 384)?;
-        self.dense(ASK, &of("read_up"), "", b("t3"), b("t1"), 384)?;
-        self.add(b("t1"), b("x"), ASK * N, ASK * N, self.small["bridge.read_res_scales"][n])?;
-        self.run("dense_6", CORE / 8, 0, &[self.core_head.ptr, 0, b("x"), b("scores"), N as u64, CORE as u64])?;
-        let sharp = 0.5 + 11.5 * sigmoid(self.small["bridge.raw_inv_temp"][n]);
-        self.b["t2"].copy(0, &self.b["raw"], N * 4)?;
-        self.run("guess", ASK, 160, &[b("scores"), self.core_embed.ptr, b("t2") + (N * 4) as u64, sharp.to_bits() as u64])?;
-        self.run("norm", ROWS, 32, &[b("t2"), self.weight(&of("emb_norms"))?, b("t3"), 0])?;
-        self.run("norm", ROWS, 32, &[b("h"), self.weight(&of("state_norms"))?, b("x"), 0])?;
-        self.dense(ROWS, "bridge.pfx_q.weight", "", b("x"), b("q"), N)?;
-        self.dense(ROWS, "bridge.pfx_k.weight", "", b("t3"), b("k"), N)?;
-        self.dense(ROWS, "bridge.pfx_v.weight", "", b("t3"), b("v"), N)?;
-        self.run("tell", ROWS, 0, &[b("q"), b("k"), b("v"), b("t1")])?;
-        self.dense(ROWS, &of("write_projs"), "", b("t1"), b("t2"), 512)?;
-        self.run("write", ROWS, 32, &[b("h"), b("t2"), self.small["bridge.write_scales"][n].to_bits() as u64])
+        self.run("draft_norm", ASK, 1024, 128, &[b("h"), w.norms[0].ptr, b("x"), x[0], x[1]])?;
+        self.dense(&w.read, ASK, x, N, b("t1"))?;
+        self.run("spine_gate_q", ASK * NARROW / 256, 256, 0, &[b("t1"), 2 * NARROW as u64, NARROW as u64, 1, t[0], t[1]])?;
+        self.dense(&w.read_up, ASK, t, NARROW, b("t2"))?;
+        self.round(b("x"), b("t2"), w.read_scale, x, ASK * N)?;
+        self.dense(&self.core_head, ASK, x, N, b("rows"))?;
+        self.b["y3"].copy(0, &self.b["raw"], N * 4)?;
+        self.run("spine_guess", ASK, 256, 160, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
+        self.run("draft_norm", ROWS, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
+        self.run("draft_norm", ROWS, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
+        self.dense(&self.ask[0], ROWS, x, N, b("turned_q"))?;
+        self.dense(&self.ask[1], ROWS, t, N, b("turned_k"))?;
+        self.dense(&self.ask[2], ROWS, t, N, b("t1"))?;
+        self.run("spine_tell", ROWS, 256, 0, &[b("turned_q"), b("turned_k"), b("t1"), b("t2")])?;
+        self.round(b("t2"), 0, 0.0, t, ROWS * NARROW)?;
+        self.dense(&w.write, ROWS, t, NARROW, b("t2"))?;
+        self.run("spine_write", ROWS, 256, 32, &[b("h"), b("t2"), w.write_scale.to_bits() as u64])
     }
 }
+
+/// For each of STATES the model's last three inputs and the rows, int8 and scales.
+const TENS: [[&str; 2]; STATES.len()] = [["ten_q0", "ten_s0"], ["ten_q1", "ten_s1"]];

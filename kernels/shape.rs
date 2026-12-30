@@ -88,6 +88,10 @@ pub const ROUTE_BLOCKS: usize = NEXP / 8 + 1 + FF / 8;
 pub const SPINE_ROWS: usize = 7;
 pub const SPINE_CORE: usize = 8192;
 pub const SPINE_PICKS: usize = 16;
+/// Tokens its last part chooses from, how many of those a draft can come from, and the numbers it leaves of each draft.
+pub const SPINE_CANDIDATES: usize = 256;
+pub const SPINE_BEST: usize = 20;
+pub const SPINE_OUT: usize = 2 + 2 * SPINE_BEST;
 /// Its value head's number in the model's recurrent states. It has the two that share a key head next to each other; in a
 /// GGUF, and so in raiko, they are NKH apart. Mixed up, all still runs, and drafts worse.
 pub const fn spine_head(h: usize) -> usize {

@@ -278,6 +278,32 @@ It notices blocks that rejected tokens finished, a forgotten log, and the row af
 | chat | 3.30 | 3.37 | +2% |
 | agent prompts, tok/s | 217 | 106 | a draft takes some 26 ms |
 
+**Fourth step**, fast: 29.5 -> 3.7 ms a draft. The matrices are int8, attention goes through the tensor cores, the last part draws its
+tokens on the GPU instead of asking the CPU 7 times (that alone was 21 ms), and the model's own index scores choose the tokens.
+The budget was 2.5 ms and the goal 2.8: not reached. The largest left: the head 0.77 (at the memory's limit), other matrices with
+7 inputs about 1.0, the last part about 0.5, attention 0.32. 265 launches and copies.
+
+What int8 costs in acceptance, tokens a pass in fixed texts at temperature 1, always 7 drafts (`raiko worth`; first line: Tencent's
+code in f32, 393 / 240 / 150 / 187 places; the others stop at slightly different ones):
+
+| | agent | chat | edit | 16K |
+|---|---|---|---|---|
+| f32, last part chooses among 1,024 tokens | 5.230 | 3.486 | 7.131 | 5.393 |
+| f32, among 256 | 5.228 | 3.493 | 7.121 | 5.392 |
+| f32, among 32 | 5.197 | 3.445 | 7.122 | 5.379 |
+| raiko, int8, among 256 | 5.222 | 3.506 | 7.139 | 5.416 |
+
+Real writing, temperature 1, no copies, 300 tokens for each of 8 agent and 6 chat prompts, one run each (texts differ, so some
+percent mean nothing):
+
+| tok/s | incoai, -s 0.35 | DSpine2 0.35 | 0.2 | 0.1 |
+|---|---|---|---|---|
+| agent | 239 | 255 | **259** | 250 |
+| chat | **257** | 222 | 211 | 194 |
+
+So agents gain some 7 to 8% and chat loses some 14%: there it keeps hardly more drafts and each round costs 1.5 ms more. incoai stays.
+30.2 GB of the card with DSpine2 alone.
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.
