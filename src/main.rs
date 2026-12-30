@@ -35,7 +35,7 @@ use engine::Engine;
 use gpu::{Gpu, Place};
 use model::Model;
 use sample::Sampler;
-use spine::Spine;
+use spine::{How, Spine};
 use reference::Reference;
 
 const USAGE: &str = "\
@@ -65,14 +65,14 @@ raiko pairs MODEL IDS, raiko chunks MODEL IDS
                                       compare the kernels for many tokens with those for one, and with f64
 raiko passes MODEL IDS [--spine DSPINE2]
                                       what the passes that write text spend their time on, or what its drafts do
-raiko worth MODEL TEXTS --spine DRAFTER
-                                      how many of its drafts would be kept in texts of the model, each the prompt's length and
-                                      then all tokens. The same every time, unlike writing
+raiko walk MODEL TEXTS [-d DRAFTER] [--spine DSPINE2]
+                                      drafts at every token of texts that the model wrote, each the prompt's length and then
+                                      all tokens, for walk.py: what a way to use drafts is worth, the same every time
 raiko live MODEL IDS --spine DRAFTER   what DSpine 2 is told after wrong drafts, against a run without any
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
-raiko lab [-g GPU] [-k limits|tile|attention|small|copy]        experiments that need no model, see LAB.md
+raiko lab [-g GPU] [-k limits|tile|attention|small|graph|copy]       experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
@@ -91,11 +91,11 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "worth" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "walk" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut spined = None;
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
-            let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
+            let (mut sure, mut likeliest, mut endless) = (None, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
             let mut known = None;
             let (mut most, mut profile, mut room, mut place) = (read::MOST, false, 0.0, Place::Ram);
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
                     ["--copy", v] => copy = *v != "no",
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
-                    ["-s", v] => sure = v.parse().context("-s")?,
+                    ["-s", v] => sure = Some(v.parse().context("-s")?),
                     ["-t", v] => sizes = numbers(v)?,
                     ["--spine", v] => spined = Some(*v),
                     _ => bail!("{USAGE}"),
@@ -135,7 +135,7 @@ fn main() -> Result<()> {
             let mut spine = None;
             if let Some(path) = spined {
                 e.take_notes()?;
-                spine = Some(Spine::new(&gpu, &tensors::Tensors::open(path)?, &m)?);
+                spine = Some(Spine::new(&gpu, &tensors::Tensors::open(path)?, &m, true)?);
             }
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
@@ -150,8 +150,8 @@ fn main() -> Result<()> {
             if let (Some(spine), "live") = (&spine, cmd) {
                 return check::live(&mut e, spine, ids);
             }
-            if let (Some(spine), "worth") = (&spine, cmd) {
-                return check::worth(&mut e, spine, &prompts);
+            if cmd == "walk" {
+                return check::walk(&mut e, (drafter.as_mut(), spine.as_ref()), &prompts);
             }
             if cmd == "passes" {
                 if let Some(spine) = &spine {
@@ -206,7 +206,7 @@ fn main() -> Result<()> {
             let mut spine = None;
             if let Some(path) = spined {
                 e.take_notes()?;
-                spine = Some(Spine::new(&gpu, &tensors::Tensors::open(path)?, &m)?);
+                spine = Some(Spine::new(&gpu, &tensors::Tensors::open(path)?, &m, true)?);
             }
             check::all(&mut e, &m, &mut drafter, file.as_ref(), known, spine.as_ref())
         }
@@ -219,12 +219,12 @@ fn main() -> Result<()> {
             println!("the same on the GPU");
             let gpu = Gpu::open(0)?;
             let e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST)?;
-            let spine = spine::Spine::new(&gpu, &file, &m)?;
+            let spine = spine::Spine::new(&gpu, &file, &m, false)?;
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
             cases.iter().try_for_each(|case| {
                 dspine::compare(case, 0.1, |seen, tap| {
                     let (inputs, _own) = spine.place(seen)?;
-                    Ok(spine.draft(&e, &inputs, &mut sampler, true, Some(tap), &[])?.iter().map(|d| d.token).collect())
+                    Ok(spine.draft(&e, &inputs, How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] }, Some(tap))?.iter().map(|d| d.token).collect())
                 })
             })
         }
@@ -284,7 +284,7 @@ struct Options {
     n: usize,
     sampler: Sampler,
     /// how likely all drafts up to one must be right for it to be tried
-    sure: f32,
+    sure: Option<f32>,
     /// draft the likeliest tokens instead of drawing them
     likeliest: bool,
     /// go on after the end of the text
@@ -331,15 +331,15 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, (draft
         }
         if !copy && (drafter.is_some() || spine.is_some()) {
             drafts = match (drafter.as_ref(), spine) {
-                (_, Some(s)) => s.drafts(e, anchor, &mut o.sampler, o.likeliest)?,
-                (Some(d), _) => d.draft(e, anchor, &mut o.sampler, o.likeliest)?,
+                (_, Some(s)) => s.drafts(e, anchor, How { sampler: &mut o.sampler, likeliest: o.likeliest, least: o.sure.unwrap_or(0.3), told: &[] })?,
+                (Some(d), _) => d.draft(e, anchor, &mut o.sampler, o.likeliest, &[])?,
                 _ => vec![],
             };
-            // this must not look at what was drawn, or the drafts would change the odds
-            let mut chance = 1.0;
+            // DSpine 2 ends them itself. This must not look at what was drawn, or the drafts would change the odds
+            let (mut chance, least) = (1.0, if spine.is_some() { 0.0 } else { o.sure.unwrap_or(0.35) });
             let likely = |d: &&sample::Draft| {
                 chance *= d.sure;
-                chance >= o.sure
+                chance >= least
             };
             drafts.truncate(drafts.iter().take_while(likely).count());
             drafting += pass.elapsed().as_secs_f64();

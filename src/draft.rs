@@ -235,7 +235,7 @@ impl<'a> Drafter<'a> {
     }
 
     /// Seven tokens for after `anchor`, the last real one.
-    pub fn draft(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
+    pub fn draft(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool, told: &[usize]) -> Result<Vec<Draft>> {
         let (k, w) = (&self.k, &self.w);
         let embed = self.m.gguf.tensor("token_embd.weight")?;
         let mut h = vec![0.0; N];
@@ -281,6 +281,6 @@ impl<'a> Drafter<'a> {
             e.head(xq, xs, t)?;
         }
         let best = e.top(BLOCK - 1, PICKS)?;
-        self.file.select(&w.hidden.read_f32((BLOCK - 1) * RANK)?, &best, anchor, sampler, likeliest)
+        self.file.select(&w.hidden.read_f32((BLOCK - 1) * RANK)?, &best, anchor, sampler, likeliest, told)
     }
 }

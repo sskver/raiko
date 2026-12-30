@@ -34,3 +34,7 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 
 - A worker session of Claude Code in its protected mode leaves empty `.env`, `package.json` and the like behind, all in
   `.git/info/exclude`. Its `.git/commondir` keeps Nix from finding the repository: remove that one.
+- A lab test with one small kernel said that CUDA graphs save 40% of each launch. In real passes they saved nothing: time an idea in
+  the real thing before building on it.
+- Judge drafts at every token, from the end of the text backwards (`raiko walk`). Every fifth token flatters, for real rounds
+  start where the last draft was wrong.

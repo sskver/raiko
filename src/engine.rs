@@ -870,10 +870,6 @@ impl<'a> Engine<'a> {
         unsafe { self.k.of(rows).dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
     }
 
-    /// Where the head leaves its logits.
-    pub fn out(&self) -> &Buffer {
-        &self.w.out
-    }
     /// The head's int8 rows and their scales.
     pub fn head_rows(&self) -> &[Buffer; 2] {
         &self.head.1

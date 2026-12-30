@@ -2,7 +2,7 @@
 //! drafts. The matrices are int8 and go through dense.rs, so each step leaves its result as int8 (32 values share a scale) where
 //! a matrix comes next. The recurrent part is recurrent.rs with other weights.
 
-use crate::shape::{DRAFT_GROUP as GROUP, DRAFT_GROUPS as GROUPS, HD, LANES, N, NKV, NQH, NROT, POOL, SPINE_BEST as BEST, SPINE_CANDIDATES as CANDIDATES, SPINE_CORE as CORE, SPINE_OUT as OUT, SPINE_PICKS as PICKS, SPINE_ROWS as ROWS};
+use crate::shape::{DRAFT_GROUP as GROUP, DRAFT_GROUPS as GROUPS, HD, LANES, N, NKV, NQH, NROT, POOL, SPINE_BEST as BEST, SPINE_CANDIDATES as CANDIDATES, SPINE_CORE as CORE, SPINE_OUT as OUT, SPINE_PICKS as PICKS, SPINE_ROWS as ROWS, SPINE_SURE as SURE};
 use crate::tensor::*;
 use crate::volta::*;
 
@@ -609,12 +609,16 @@ pub unsafe extern "ptx-kernel" fn spine_sift(top: *const f32, tokens: *mut u32) 
         store_int_if(t >= sum as u32 as usize, tokens.add(t) as *mut i32, -1);
     }
 }
-/// The norm of the embedding of the token in out[0], as int8. Grid 1, block 256, 32 bytes.
+/// The norm of the embedding of the token in out[0], as int8. Here and below: nothing to do if that is u32::MAX, for then the
+/// drafts have ended. Grid 1, block 256, 32 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_embed(out: *const u32, embed: *const u32, scales: *const u16, gamma: *const f32, xq: *mut i8, xs: *mut f32) {
     unsafe {
-        let t = thread();
-        let row = load_u32(out) as usize * N + t * 8;
+        let (t, token) = (thread(), load_u32(out));
+        if token == u32::MAX {
+            return;
+        }
+        let row = token as usize * N + t * 8;
         let (q, s) = (load2(embed.byte_add(row)), load_half(scales.add(row / 32)));
         let value = |i: usize| (q[i / 4] >> (i % 4 * 8)) as i8 as f32 * s;
         let (mut sum, mut i) = (0.0, 0);
@@ -644,8 +648,11 @@ pub unsafe extern "ptx-kernel" fn spine_embed(out: *const u32, embed: *const u32
 }
 /// silu(gate) up as int8, each the sum of what the row's state and the last token make. Grid 2 N / 256, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_mingle(a: *const f32, b: *const f32, xq: *mut i8, xs: *mut f32) {
+pub unsafe extern "ptx-kernel" fn spine_mingle(before: *const u32, a: *const f32, b: *const f32, xq: *mut i8, xs: *mut f32) {
     unsafe {
+        if load_u32(before) == u32::MAX {
+            return;
+        }
         let at = block() * 256 + thread();
         let of = |i: usize| load_f32(a.add(i)) + load_f32(b.add(i));
         store_quantized(silu(of(at)) * of(2 * N + at), xq, xs, at);
@@ -654,9 +661,12 @@ pub unsafe extern "ptx-kernel" fn spine_mingle(a: *const f32, b: *const f32, xq:
 /// The scores of the candidates: the head's int8 rows times x + more. Grid CANDIDATES / 8, block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_score(
-    head: *const u32, scales: *const u16, tokens: *const u32, x: *const f32, more: *const f32, y: *mut f32,
+    before: *const u32, head: *const u32, scales: *const u16, tokens: *const u32, x: *const f32, more: *const f32, y: *mut f32,
 ) {
     unsafe {
+        if load_u32(before) == u32::MAX {
+            return;
+        }
         let (i, lane) = (block() * 8 + thread() / 32, thread() % 32);
         let token = load_u32(tokens.add(i));
         let live = token != u32::MAX;
@@ -684,13 +694,22 @@ pub unsafe extern "ptx-kernel" fn spine_score(
     }
 }
 /// Draws the next token from the best `top_k` candidates that make up `top_p`, or takes the best if `chance` is negative.
-/// `told`: the token that is taken instead, for tests, or u32::MAX. out: [OUT], the token, how sure the best is, then BEST tokens and the odds of each. Grid 1, block 256, 192 bytes.
+/// `told`: the token that is taken instead, for tests, or u32::MAX. out: [OUT], the token, how sure the best is, how likely it is that all drafts up to this one are kept, then BEST
+/// tokens and the odds of each; before it the same of the draft before. `table`: [SURE], how often a draft at this depth is kept
+/// for how sure the drafter is. The drafts end where that is less than `least`, whatever is drawn there. Grid 1, block 256,
+/// 192 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_draw(
-    scores: *const f32, tokens: *const u32, out: *mut f32, sharp: f32, top_k: u32, top_p: f32, chance: f32, told: u32,
+    scores: *const f32, tokens: *const u32, out: *mut f32, sharp: f32, top_k: u32, top_p: f32, chance: f32, told: u32, table: *const f32,
+    least: f32,
 ) {
     unsafe {
         let (t, sm) = (thread(), shared());
+        let last = out.sub(OUT);
+        if load_u32(last as *const u32) == u32::MAX {
+            store_if(t == 0, out, f32::from_bits(u32::MAX));
+            return;
+        }
         let small = sm + BEST * 8; // before it [BEST][score, candidate]
         let mut v = load_f32(scores.add(t));
         let (mut n, count) = (0, times(BEST));
@@ -731,16 +750,21 @@ pub unsafe extern "ptx-kernel" fn spine_draw(
             n += 1;
         }
         let token = |n: usize| f32::from_bits(load_u32(tokens.add(get(sm + n * 8 + 4) as usize)));
-        store_if(t == 0, out, if told == u32::MAX { token(drawn) } else { f32::from_bits(told) });
-        store_if(t == 0, out.add(1), p[0] * r);
+        let sure = p[0] * r;
+        let step = if sure < 0.9 { (sure * 10.0) as u32 as usize } else if sure < 0.97 { SURE - 2 } else { SURE - 1 };
+        let all_kept = load_f32(last.add(2)) * load_f32(table.add(step));
+        let next = if told == u32::MAX { token(drawn) } else { f32::from_bits(told) };
+        store_if(t == 0, out, if all_kept < least { f32::from_bits(u32::MAX) } else { next });
+        store_if(t == 0, out.add(1), sure);
+        store_if(t == 0, out.add(2), all_kept);
         if hidden(t) < BEST {
-            store_if(true, out.add(2 + t), token(t));
+            store_if(true, out.add(3 + t), token(t));
             let (mut mine, mut n) = (0.0, 0);
             while n < BEST {
                 mine = if n == t { p[n] } else { mine };
                 n += 1;
             }
-            store_if(true, out.add(2 + BEST + t), mine * r);
+            store_if(true, out.add(3 + BEST + t), mine * r);
         }
     }
 }

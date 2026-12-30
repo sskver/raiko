@@ -10,7 +10,7 @@ use crate::dspine::{LAYERS, READS, RECURRENT, STATES, Seen, TAPS};
 use crate::engine::{Engine, PTX, Spot};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::*;
-use crate::pack::quantize_q8;
+use crate::pack::{quantize_q4, quantize_q8};
 use crate::reference::sigmoid;
 use crate::sample::{Draft, Sampler};
 use crate::tensors::Tensors;
@@ -31,11 +31,35 @@ const ROOM: usize = WIDE * RECURRENT_ROWS;
 const NARROW: usize = 512;
 const FF_ROWS: usize = 6144;
 
+/// How often a draft at each depth is kept if those before it are, for how sure the drafter is (SPINE_SURE): from `raiko walk`,
+/// 5,016 tokens that the model wrote at temperature 1, see LAB.md. Its own odds promise too much, most of all where it is sure.
+const KEPT: [[f32; SPINE_SURE]; ROWS] = [
+    [0.05, 0.29, 0.45, 0.47, 0.60, 0.66, 0.67, 0.69, 0.78, 0.79, 0.98],
+    [0.05, 0.38, 0.26, 0.39, 0.53, 0.58, 0.61, 0.63, 0.67, 0.77, 0.97],
+    [0.05, 0.18, 0.27, 0.41, 0.43, 0.54, 0.53, 0.58, 0.60, 0.69, 0.97],
+    [0.05, 0.09, 0.28, 0.31, 0.43, 0.48, 0.54, 0.62, 0.56, 0.67, 0.97],
+    [0.05, 0.32, 0.38, 0.38, 0.43, 0.49, 0.48, 0.54, 0.57, 0.70, 0.97],
+    [0.05, 0.17, 0.34, 0.28, 0.37, 0.48, 0.51, 0.58, 0.61, 0.61, 0.98],
+    [0.05, 0.08, 0.16, 0.25, 0.40, 0.51, 0.49, 0.51, 0.65, 0.67, 0.97],
+];
+
 type Look<'a> = &'a mut dyn FnMut(&str, &[f32]);
+
+/// How tokens are chosen.
+pub struct How<'a> {
+    pub sampler: &'a mut Sampler,
+    /// always the best, though the odds are the sampler's
+    pub likeliest: bool,
+    /// the drafts end where all together would be kept less often
+    pub least: f32,
+    /// for tests: these are taken, whatever the odds are
+    pub told: &'a [usize],
+}
 
 /// Where the engine has what is not copied, and how much of it counts.
 pub struct Inputs {
-    anchor: usize,
+    /// of the anchor's embedding
+    size: f32,
     /// tokens so far
     len: usize,
     kv: Vec<[u64; 2]>,
@@ -48,8 +72,16 @@ pub struct Inputs {
     logged: usize,
 }
 
-/// An int8 matrix and its scales.
-type Matrix = [Buffer; 2];
+/// A matrix of 4 or 8 bits and its scales.
+struct Matrix {
+    q: Buffer,
+    s: Buffer,
+    coarse: bool,
+}
+fn matrix(gpu: &Gpu, v: &[f32], coarse: bool) -> Result<Matrix> {
+    let [q, s] = if coarse { quantize_q4(v) } else { quantize_q8(v) };
+    Ok(Matrix { q: gpu.upload(&q)?, s: gpu.upload(&s)?, coarse })
+}
 
 struct Half {
     norm: Buffer,
@@ -103,7 +135,11 @@ pub struct Spine<'a> {
     /// the last part's halves for a row and for the token before, its way down, its norms
     tail: [Matrix; 3],
     tail_norms: [Buffer; 2],
-    embed: Matrix,
+    /// the embeddings in int8, and the model's head in 4 bits: it finds the candidates, the model's own rows judge them
+    embed: [Buffer; 2],
+    head: Matrix,
+    logits: Buffer,
+    kept: Buffer,
     b: HashMap<&'static str, Buffer>,
     lists: Vec<Buffer>,
     part: Buffer,
@@ -115,22 +151,21 @@ const BUFFERS: [&str; 34] = [
 ];
 
 impl<'a> Spine<'a> {
-    pub fn new(gpu: &Gpu, file: &Tensors, m: &'a Model) -> Result<Self> {
+    /// `coarse`: the large matrices in 4 bits, which drafts as well and is faster. In 8 each step is closer to Tencent's.
+    pub fn new(gpu: &Gpu, file: &Tensors, m: &'a Model, coarse: bool) -> Result<Self> {
         let module = gpu.module(PTX, Some(128))?;
         let mut k = HashMap::new();
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
             "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "draft_norm",
-            "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top",
+            "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_7", "coarse_6144_7",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
         }
         let floats = |name: &str| file.floats(name);
         let vector = |name: &str| gpu.upload(&floats(name)?);
-        let matrix = |v: &[f32]| -> Result<Matrix> {
-            let [q, s] = quantize_q8(v);
-            Ok([gpu.upload(&q)?, gpu.upload(&s)?])
-        };
+        let matrix = |v: &[f32]| matrix(gpu, v, false);
+        let rough = |v: &[f32]| self::matrix(gpu, v, coarse);
         // each row times its value of a gain
         let gained = |name: &str, gain: &str| -> Result<Vec<f32>> {
             let (w, gain) = (floats(name)?, floats(gain)?);
@@ -156,15 +191,15 @@ impl<'a> Spine<'a> {
             let qsa = |part: &str| f(&format!("qsa_reader.{part}"));
             Ok(Layer {
                 attention: half("input_layernorm", "attn_conv")?,
-                qkv: matrix(&[qsa("q_proj.weight")?, qsa("k_proj.weight")?, qsa("v_proj.weight")?].concat())?,
+                qkv: rough(&[qsa("q_proj.weight")?, qsa("k_proj.weight")?, qsa("v_proj.weight")?].concat())?,
                 rest: [vector(&name("qsa_reader.q_norm.weight"))?, vector(&name("qsa_reader.k_norm.weight"))?, vector(&name("qsa_reader.q_scale"))?, vector(&name("qsa_reader.sink_logits"))?],
-                output: matrix(&qsa("o_proj.weight")?)?,
+                output: rough(&qsa("o_proj.weight")?)?,
                 adapt: [matrix(&more(qsa("o_adapt_down.weight")?))?, matrix(&wider(qsa("o_adapt_up.weight")?, 256))?],
-                recurrent: reads.map(|(_, goes_on)| Self::recurrent_weights(gpu, file, l, goes_on)).transpose()?,
+                recurrent: reads.map(|(_, goes_on)| Self::recurrent_weights(gpu, file, l, goes_on, coarse)).transpose()?,
                 mlp: half("post_attention_layernorm", "mlp_conv")?,
-                gate_up: matrix(&[f("mlp.gate_proj.weight")?, f("mlp.up_proj.weight")?].concat())?,
-                down: matrix(&f("mlp.down_proj.weight")?)?,
-                inject: matrix(&gained(&name("ctx_inject_proj.weight"), &name("ctx_inject_gate"))?)?,
+                gate_up: rough(&[f("mlp.gate_proj.weight")?, f("mlp.up_proj.weight")?].concat())?,
+                down: rough(&f("mlp.down_proj.weight")?)?,
+                inject: rough(&gained(&name("ctx_inject_proj.weight"), &name("ctx_inject_gate"))?)?,
             })
         };
         let bridge = |n: usize| -> Result<Bridge> {
@@ -203,10 +238,14 @@ impl<'a> Spine<'a> {
             Ok(all)
         };
         let embed = [gpu.alloc(VOCAB * N)?, gpu.alloc(VOCAB * N / 16)?];
+        let head = Matrix { q: gpu.alloc(VOCAB * N / 2)?, s: gpu.alloc(VOCAB * N / 16)?, coarse: true };
         for from in (0..VOCAB).step_by(4096) {
             let [q, s] = quantize_q8(&table("token_embd.weight", &mut (from..VOCAB.min(from + 4096)))?);
             embed[0].write(from * N, &q)?;
             embed[1].write(from * N / 16, &s)?;
+            let [q, s] = quantize_q4(&table("output.weight", &mut (from..VOCAB.min(from + 4096)))?);
+            head.q.write(from * N / 2, &q)?;
+            head.s.write(from * N / 16, &s)?;
         }
         // the last part's input is a row, then the token before: a matrix for each half
         let tail = |part: usize| -> Result<Vec<f32>> {
@@ -221,13 +260,16 @@ impl<'a> Spine<'a> {
             bridges: (0..2).map(bridge).collect::<Result<_>>()?,
             first,
             share: gpu.upload(&share)?,
-            core_head: matrix(&table("output.weight", &mut core.iter().copied())?)?,
+            core_head: rough(&table("output.weight", &mut core.iter().copied())?)?,
             core_embed: gpu.upload(&table("token_embd.weight", &mut core.iter().copied())?.iter().map(|v| bf16::from_f32(*v).to_bits()).collect::<Vec<_>>())?,
             ask: [matrix(&floats("bridge.pfx_q.weight")?)?, matrix(&floats("bridge.pfx_k.weight")?)?, matrix(&floats("bridge.pfx_v.weight")?)?],
             last_norm: vector("norm.weight")?,
-            tail: [matrix(&tail(0)?)?, matrix(&tail(1)?)?, matrix(&floats("tail_corrector.down_proj.weight")?)?],
+            tail: [rough(&tail(0)?)?, self::matrix(gpu, &tail(1)?, true)?, self::matrix(gpu, &floats("tail_corrector.down_proj.weight")?, true)?],
             tail_norms: [vector("tail_corrector.h_norm.weight")?, vector("tail_corrector.embed_norm.weight")?],
             embed,
+            head,
+            logits: gpu.alloc(ROWS * VOCAB * 4)?,
+            kept: gpu.upload(KEPT.as_flattened())?,
             b: BUFFERS.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
             lists: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
             part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
@@ -235,12 +277,8 @@ impl<'a> Spine<'a> {
     }
 
     /// The weights as kernels/recurrent.rs wants the model's: q, k, v and gate rows, and the heads in the model's order.
-    fn recurrent_weights(gpu: &Gpu, file: &Tensors, l: usize, goes_on: bool) -> Result<Recurrent> {
+    fn recurrent_weights(gpu: &Gpu, file: &Tensors, l: usize, goes_on: bool, coarse: bool) -> Result<Recurrent> {
         let f = |part: &str| file.floats(&format!("layers.{l}.gdn_reader.{part}"));
-        let matrix = |v: &[f32]| -> Result<Matrix> {
-            let [q, s] = quantize_q8(v);
-            Ok([gpu.upload(&q)?, gpu.upload(&s)?])
-        };
         // `width` values for each of HS channels of a value head
         let heads = |from: &[f32], width: usize| {
             let mut to = vec![0.0; from.len()];
@@ -268,10 +306,11 @@ impl<'a> Spine<'a> {
         let gain = file.floats(&format!("layers.{l}.clsm_gate.base_scale"))?;
         let output = f("out_proj.weight")?.chunks_exact(NVH * HS).zip(gain).flat_map(|(row, gain)| heads(row, 1).into_iter().map(move |v| v * gain)).collect::<Vec<_>>();
         Ok(Recurrent {
-            input: matrix(&input)?,
-            gates: matrix(&gates)?,
+            input: matrix(gpu, &input, coarse)?,
+            // for recurrent.rs, which has only int8
+            gates: matrix(gpu, &gates, false)?,
             rest: [gpu.upload(&conv)?, gpu.upload(&a)?, gpu.upload(&dt)?, gpu.upload(&f("norm.weight")?)?],
-            output: matrix(&output)?,
+            output: matrix(gpu, &output, coarse)?,
         })
     }
 
@@ -284,11 +323,12 @@ impl<'a> Spine<'a> {
     }
     /// y = W x for `t` rows of int8 x, that many values wide.
     fn dense(&self, w: &Matrix, t: usize, [xq, xs]: [u64; 2], width: usize, y: u64) -> Result<()> {
-        let rows = w[0].bytes / width;
+        let rows = w.s.bytes * 16 / width;
         ensure!(rows * t <= ROOM, "a matrix makes too much");
+        let kind = if w.coarse { "coarse" } else { "dense" };
         // two blocks must fit a core with their inputs
         let blocks = (rows / 16).clamp(8, if width > N { 160 } else { 480 });
-        self.run(&format!("dense_{width}_{t}"), blocks, 256, t * width * 9 / 8, &[w[0].ptr, w[1].ptr, xq, xs, y, rows as u64])
+        self.run(&format!("{kind}_{width}_{t}"), blocks, 256, t * width * 9 / 8, &[w.q.ptr, w.s.ptr, xq, xs, y, rows as u64])
     }
     /// The same in bf16 for one row of f32, with one of the matrices for the first rows.
     fn plain(&self, w: &str, gain: &str, x: u64, y: u64, width: usize) -> Result<()> {
@@ -299,6 +339,18 @@ impl<'a> Spine<'a> {
     }
     fn round(&self, x: u64, y: u64, by: f32, [xq, xs]: [u64; 2], values: usize) -> Result<()> {
         self.run("spine_round", values / 256, 256, 0, &[x, y, by.to_bits() as u64, xq, xs])
+    }
+
+    /// Sends what only the CPU knows, all of it before the first launch. Returns the size of the anchor's embedding.
+    fn send(&self, anchor: usize, len: usize) -> Result<f32> {
+        let mut raw = vec![0.0; N];
+        self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, anchor, &mut raw);
+        self.b["raw"].write(0, &raw)?;
+        let turn = |p: usize, i: usize| (p as f64 * 1e7f64.powf(-2.0 * i as f64 / NROT as f64)).sin_cos();
+        let rope = |p: usize| (0..NROT / 2).map(move |i| turn(p, i).1 as f32).chain((0..NROT / 2).map(move |i| turn(p, i).0 as f32));
+        self.b["rope"].write(0, &(0..ROWS).flat_map(|r| rope(len + r)).collect::<Vec<_>>())?;
+        self.b["out"].write(0, &[anchor as u32, 0, 1f32.to_bits()])?;
+        Ok((raw.iter().map(|v| v * v).sum::<f32>() / N as f32).max(1e-6).sqrt())
     }
 
     /// Puts inputs that the CPU has where a draft wants them.
@@ -318,7 +370,7 @@ impl<'a> Spine<'a> {
         let log = self.gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?;
         let cells = seen.kv[0][0].len() / NKV / HD;
         let inputs = Inputs {
-            anchor: seen.anchor,
+            size: self.send(seen.anchor, seen.position)?,
             len: seen.position,
             kv: own[2..].chunks_exact(2).map(|b| [b[0].ptr, b[1].ptr]).collect(),
             far: 0,
@@ -334,6 +386,7 @@ impl<'a> Spine<'a> {
     pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
         let (notes, len) = (e.notes.as_ref().context("nobody takes notes")?, e.tokens.len());
         ensure!(len > 0, "nothing to go on from");
+        let size = self.send(anchor, len)?;
         for i in 0..=TAPS.len() {
             let (ring, at, row) = notes.row(if i < TAPS.len() { Spot::Tap(i) } else { Spot::Hidden }, len - 1);
             self.b["six"].copy_part(i * row, ring, at, row)?;
@@ -354,7 +407,7 @@ impl<'a> Spine<'a> {
         }
         let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs { anchor, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged })
+        Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged })
     }
     /// For checks: all that `look` has copied or chosen, by name.
     pub fn given(&self, seen: &Inputs) -> Result<Vec<(String, Vec<u32>)>> {
@@ -374,15 +427,13 @@ impl<'a> Spine<'a> {
     }
 
     /// Drafts for `verify`: drawn from the odds, or the likeliest.
-    pub fn drafts(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
-        self.draft(e, &self.look(e, anchor)?, sampler, likeliest, None, &[])
+    pub fn drafts(&self, e: &Engine, anchor: usize, how: How) -> Result<Vec<Draft>> {
+        self.draft(e, &self.look(e, anchor)?, how, None)
     }
 
-    /// The tokens after the anchor, as SpineReference::draft. The engine lends its head. `tap` sees the steps. Where `told` has
-    /// a token it is taken, whatever the odds are.
-    pub fn draft(
-        &self, e: &Engine, seen: &Inputs, sampler: &mut Sampler, likeliest: bool, mut tap: Option<Look>, told: &[usize],
-    ) -> Result<Vec<Draft>> {
+    /// The tokens after the anchor, as SpineReference::draft. The engine lends its head. `tap` sees the steps.
+    pub fn draft(&self, e: &Engine, seen: &Inputs, how: How, mut tap: Option<Look>) -> Result<Vec<Draft>> {
+        let How { sampler, likeliest, least, told } = how;
         let b = |name: &str| self.b[name].ptr;
         let (x, c, t) = ([b("xq"), b("xs")], [b("cq"), b("cs")], [b("tq"), b("ts")]);
         let look = |tap: &mut Option<Look>, name: &str, buffer: &str, values: usize| -> Result<()> {
@@ -394,10 +445,6 @@ impl<'a> Spine<'a> {
         };
         const ALL: usize = ROWS * N;
         self.start(seen, &mut tap)?;
-        let turn = |p: usize, i: usize| (p as f64 * 1e7f64.powf(-2.0 * i as f64 / NROT as f64)).sin_cos();
-        let rope = |p: usize| (0..NROT / 2).map(move |i| turn(p, i).1 as f32).chain((0..NROT / 2).map(move |i| turn(p, i).0 as f32));
-        self.b["rope"].write(0, &(0..ROWS).flat_map(|r| rope(seen.len + r)).collect::<Vec<_>>())?;
-
         self.run("draft_norm", ROWS, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
         for (l, layer) in self.layers.iter().enumerate() {
             look(&mut tap, &format!("h_in{l}"), "h", ALL)?;
@@ -443,25 +490,28 @@ impl<'a> Spine<'a> {
         look(&mut tap, "h_raw", "x", ALL)?;
 
         // the head, and the tokens that can come at each place
-        // SAFETY: they hold ROWS rows
-        unsafe { e.head(x[0], x[1], ROWS)? };
-        self.run("top", ROWS * LANES / 256, 256, 0, &[e.out().ptr, b("t1")])?;
+        self.run("coarse_2048_7", 640, 256, ALL * 9 / 8, &[self.head.q.ptr, self.head.s.ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
+        self.run("top", ROWS * LANES / 256, 256, 0, &[self.logits.ptr, b("t1")])?;
         self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens")])?;
 
         // the last part: a token depends on the one before
         self.run("draft_norm", ROWS, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
         self.dense(&self.tail[0], ROWS, c, N, b("rows"))?;
-        self.b["out"].write(0, &[seen.anchor as u32])?;
         let greedy = likeliest || sampler.temperature <= 0.0;
         let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
         let [head, scales] = e.head_rows();
         for s in 0..ROWS {
             let (out, tokens) = (|s: usize| self.at("out", s * SPINE_OUT), self.at("tokens", s * SPINE_CANDIDATES));
             self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr, self.embed[1].ptr, self.tail_norms[1].ptr, t[0], t[1]])?;
-            self.dense(&self.tail[1], 1, t, N, b("t1"))?;
-            self.run("spine_mingle", 2 * N / 256, 256, 0, &[self.at("rows", s * 4 * N), b("t1"), t[0], t[1]])?;
-            self.dense(&self.tail[2], 1, t, 2 * N, b("t2"))?;
-            self.run("spine_score", SPINE_CANDIDATES / 8, 256, 0, &[head.ptr, scales.ptr, tokens, self.at("x", s * N), b("t2"), b("scores")])?;
+            let after = |w: &Matrix, width: usize, y: u64| {
+                let rows = w.s.bytes * 16 / width;
+                let args = [out(s), w.q.ptr, w.s.ptr, t[0], t[1], y, rows as u64];
+                self.run(&format!("coarse_after_{width}"), (rows / 16).min(480), 256, width * 9 / 8, &args)
+            };
+            after(&self.tail[1], N, b("t1"))?;
+            self.run("spine_mingle", 2 * N / 256, 256, 0, &[out(s), self.at("rows", s * 4 * N), b("t1"), t[0], t[1]])?;
+            after(&self.tail[2], 2 * N, b("t2"))?;
+            self.run("spine_score", SPINE_CANDIDATES / 8, 256, 0, &[out(s), head.ptr, scales.ptr, tokens, self.at("x", s * N), b("t2"), b("scores")])?;
             if let Some(tap) = &mut tap {
                 self.gpu.sync()?;
                 let mut best = self.b["scores"].read_f32(SPINE_CANDIDATES)?;
@@ -469,17 +519,17 @@ impl<'a> Spine<'a> {
                 tap(&format!("scores{s}"), &best[..16]);
             }
             let chance = if greedy { -1.0 } else { sampler.chance() };
-            let how = [sharp.to_bits() as u64, sampler.top_k as u64, sampler.top_p.to_bits() as u64, chance.to_bits() as u64, told.get(s).map_or(u32::MAX, |t| *t as u32) as u64];
+            let how = [sharp.to_bits() as u64, sampler.top_k as u64, sampler.top_p.to_bits() as u64, chance.to_bits() as u64, told.get(s).map_or(u32::MAX, |t| *t as u32) as u64, self.kept.ptr + (s * SPINE_SURE * 4) as u64, least.to_bits() as u64];
             self.run("spine_draw", 1, 256, SPINE_BEST * 8 + 32, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
         }
         self.gpu.sync()?;
         let out = self.b["out"].read_f32((ROWS + 1) * SPINE_OUT)?;
         let draft = |o: &[f32]| {
             let token = |v: f32| v.to_bits() as usize;
-            let all = o[2..][..SPINE_BEST].iter().map(|t| token(*t)).zip(o[2 + SPINE_BEST..].iter().copied()).filter(|o| o.1 > 0.0);
+            let all = o[3..][..SPINE_BEST].iter().map(|t| token(*t)).zip(o[3 + SPINE_BEST..].iter().copied()).filter(|o| o.1 > 0.0);
             Draft { token: token(o[0]), sure: o[1], odds: if greedy { vec![(token(o[0]), 1.0)] } else { all.collect() } }
         };
-        Ok(out.chunks_exact(SPINE_OUT).skip(1).map(draft).collect())
+        Ok(out.chunks_exact(SPINE_OUT).skip(1).take_while(|o| o[0].to_bits() != u32::MAX).map(draft).collect())
     }
 
     /// "six" and the anchor to "h", the first layer's part of "contexts" in it.
@@ -497,9 +547,6 @@ impl<'a> Spine<'a> {
         let silu = |x: u64, y: u64, values: usize| self.run("spine_gate", values / 256, 256, 0, &[x, 0, y]);
         let add = |x: u64, y: u64, values: usize| self.run("spine_add", values / 256, 256, 0, &[x, y, N as u64, 1f32.to_bits() as u64]);
 
-        let mut raw = vec![0.0; N];
-        self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, seen.anchor, &mut raw);
-        self.b["raw"].write(0, &raw)?;
         for i in 0..5 {
             norm(self.at("six", i * N), &format!("aux_fusion.norms.{i}.weight"), self.at("rms", i * N))?;
         }
@@ -518,8 +565,7 @@ impl<'a> Spine<'a> {
         both("slot_init")?;
         self.plain("slot_init.down.weight", "", b("both"), b("t1"), 2 * N)?;
         silu(b("t1"), b("low"), 6 * 512)?;
-        let size = (raw.iter().map(|v| v * v).sum::<f32>() / N as f32).max(1e-6).sqrt();
-        self.run("spine_slots", 6 * 8, 256, 0, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), size.to_bits() as u64])?;
+        self.run("spine_slots", 6 * 8, 256, 0, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), seen.size.to_bits() as u64])?;
         self.b["h"].copy(0, &self.b["raw"], N * 4)?;
         add(b("first"), b("h"), N)?;
 
@@ -568,7 +614,7 @@ impl<'a> Spine<'a> {
         let [model, log] = seen.states[state];
         // as if this were the second half of a pass: then the state is only read
         let args = [
-            self.at("rows", 3 * RECURRENT_ROWS), b("conv"), r.gates[0].ptr, r.gates[1].ptr, conv, a, dt, norm, b("history"), model, t[0], t[1], log, b("t1"),
+            self.at("rows", 3 * RECURRENT_ROWS), b("conv"), r.gates.q.ptr, r.gates.s.ptr, conv, a, dt, norm, b("history"), model, t[0], t[1], log, b("t1"),
             b("zero") + (ROOM * 4 - 8) as u64, seen.logged as u64, WIDE as u64, 3,
         ];
         self.run("recurrent_7", NVH * 2, 512, ROWS * (HS * 12 + 128), &args)?;

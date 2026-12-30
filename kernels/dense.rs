@@ -134,6 +134,113 @@ dense! {
     dense_8192_4: 16, 1, 4, false;
 }
 
+/// `dense` for rows of 4 bits: a byte has a value of an even chunk above and its neighbour's of the next chunk below. Either
+/// half alone, moved up, is the value times 16 as int8. q: [rows][width / 2], d: f16 [rows][width / 32], with the 16.
+#[inline(always)]
+unsafe fn coarse<const PAIRS: usize, const CHUNKS: usize, const R: usize, const T: usize>(
+    q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32,
+) {
+    unsafe {
+        let (rows, width) = (rows as usize, CHUNKS * CHUNK);
+        let (t, x) = (thread(), shared());
+        let scales = x + T * width;
+        let mut e = t;
+        while e < T * width / 16 {
+            put4(x + e * 16, load4(xq.add(e * 4)));
+            e += threads();
+        }
+        let mut e = t;
+        while e < T * width / 32 {
+            put_f32(scales + e * 4, load_f32(xd.add(e)));
+            e += threads();
+        }
+        barrier();
+        let (warp, lane) = (t / 32, t % 32);
+        let mut row = (block() * (threads() / 32) + warp) * R;
+        while row < rows {
+            let mut w = [[[0u32; 4]; PAIRS]; R];
+            let mut s = [[0f32; CHUNKS]; R];
+            let mut r = 0;
+            while r < R {
+                let mut c = 0;
+                while c < CHUNKS {
+                    if c % 2 == 0 {
+                        w[r][c / 2] = load4(q.byte_add((row + r) * width / 2 + c / 2 * CHUNK + lane * 16));
+                    }
+                    s[r][c] = load_half(d.add(((row + r) * width + c * CHUNK + lane * 16) / 32));
+                    c += 1;
+                }
+                r += 1;
+            }
+            let mut acc = [[0f32; T]; R];
+            let mut c = 0;
+            while c < CHUNKS {
+                let mut k = 0;
+                while k < T {
+                    let at = k * width + c * CHUNK + lane * 16;
+                    let (v, vs) = (get4(x + at), get_f32(scales + at / 32 * 4));
+                    let mut r = 0;
+                    while r < R {
+                        let w = w[r][c / 2];
+                        let half = |w: u32| (if c % 2 == 0 { w } else { w << 4 }) & 0xf0f0_f0f0;
+                        let sum = dot4(half(w[0]), v[0], dot4(half(w[1]), v[1], dot4(half(w[2]), v[2], dot4(half(w[3]), v[3], 0))));
+                        acc[r][k] = fma(s[r][c] * vs, sum as f32, acc[r][k]);
+                        r += 1;
+                    }
+                    k += 1;
+                }
+                c += 1;
+            }
+            let mut r = 0;
+            while r < R {
+                let mut k = 0;
+                while k < T {
+                    let v = lane_sum(acc[r][k], 32);
+                    store_if(lane == 0, y.add(k * rows + row + r), v);
+                    k += 1;
+                }
+                r += 1;
+            }
+            row += blocks() * (threads() / 32) * R;
+        }
+    }
+}
+macro_rules! coarse {
+    ($($name:ident: $pairs:literal, $chunks:literal, $r:literal, $t:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32) {
+            unsafe { coarse::<$pairs, $chunks, $r, $t>(q, d, xq, xd, y, rows) }
+        }
+    )*};
+}
+/// The same unless `before` is u32::MAX, see kernels/dspine.rs.
+macro_rules! coarse_after {
+    ($($name:ident: $pairs:literal, $chunks:literal, $r:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            before: *const u32, q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32,
+        ) {
+            unsafe {
+                if load_u32(before) != u32::MAX {
+                    coarse::<$pairs, $chunks, $r, 1>(q, d, xq, xd, y, rows)
+                }
+            }
+        }
+    )*};
+}
+coarse_after! {
+    coarse_after_2048: 2, 4, 2;
+    coarse_after_4096: 4, 8, 1;
+}
+coarse! {
+    coarse_2048_1: 2, 4, 2, 1;
+    coarse_2048_6: 2, 4, 2, 6;
+    coarse_2048_7: 2, 4, 2, 7;
+    coarse_2048_10: 2, 4, 2, 10;
+    coarse_4096_7: 4, 8, 1, 7;
+    coarse_6144_7: 6, 12, 1, 7;
+}
+
 /// One lane's part of a bf16 row of 2048 . a float input: 8 values in each of the row's 8 chunks.
 #[inline(always)]
 pub unsafe fn bf16_row(w: [[u32; 4]; 8], x: *const f32, lane: usize) -> f32 {

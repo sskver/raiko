@@ -28,6 +28,29 @@ pub fn quantize_q8(v: &[f32]) -> [Vec<u8>; 2] {
     [q, s]
 }
 
+/// The two planes of 4 bit rows, as `coarse` in kernels/dense.rs takes them: of the scales around the largest value's, the one
+/// that loses least.
+pub fn quantize_q4(v: &[f32]) -> [Vec<u8>; 2] {
+    const HALF: usize = 512;
+    let (mut q, mut s) = (vec![0u8; v.len() / 2], vec![0; v.len() / 16]);
+    v.par_chunks_exact(2 * HALF).zip(q.par_chunks_exact_mut(HALF)).zip(s.par_chunks_exact_mut(HALF / 8)).for_each(|((v, q), s)| {
+        for (i, (v, s)) in v.chunks_exact(32).zip(s.chunks_exact_mut(2)).enumerate() {
+            let most = v.iter().fold(0f32, |m, v| if v.abs() > m.abs() { *v } else { m });
+            let to = |v: f32, scale: f32| (v / scale).round().clamp(-8.0, 7.0);
+            let lost = |scale: f32| v.iter().map(|v| (v - to(*v, scale) * scale).powi(2)).sum::<f32>();
+            let scale = if most == 0.0 { 0.0 } else { (0..12).map(|i| most / -(6.0 + i as f32 * 0.2)).min_by(|a, b| lost(*a).total_cmp(&lost(*b))).unwrap_or(0.0) };
+            let kept = half::f16::from_f32(scale / 16.0);
+            s.copy_from_slice(&kept.to_le_bytes());
+            let (at, high) = (i * 32 % HALF, i * 32 < HALF);
+            for (q, v) in q[at..at + 32].iter_mut().zip(v) {
+                let value = if kept.to_f32() == 0.0 { 0 } else { to(*v, kept.to_f32() * 16.0) as i8 as u8 & 15 };
+                *q |= if high { value << 4 } else { value };
+            }
+        }
+    });
+    [q, s]
+}
+
 /// The planes kernels/experts.rs describes.
 pub struct Planes {
     pub bits: usize,
@@ -110,4 +133,22 @@ pub fn to_bf16(data: &[u8]) -> Result<Vec<u8>> {
         out.extend(&v[2..]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_bits_go_where_the_kernel_looks() {
+        let v: Vec<f32> = (0..2048).map(|i| (i * 37 % 1001) as f32 / 500.0 - 1.0).collect();
+        let [q, s] = quantize_q4(&v);
+        for (i, v) in v.iter().enumerate() {
+            let (pair, chunk, at) = (i / 1024, i / 512 % 2, i % 512);
+            let byte = q[pair * 512 + at];
+            let half = ((if chunk == 0 { byte } else { byte << 4 }) & 0xf0) as i8 as f32;
+            let scale = half::f16::from_le_bytes([s[i / 32 * 2], s[i / 32 * 2 + 1]]).to_f32();
+            assert!((half * scale - v).abs() < 0.13, "{i}: {} is not {v}", half * scale);
+        }
+    }
 }

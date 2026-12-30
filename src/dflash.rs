@@ -50,15 +50,18 @@ impl DraftModel {
     }
 
     /// Goes through the candidates of each place from left to right and draws what fits after the last one drawn.
-    /// `hidden` is each place's projection. With `best` it always takes the likeliest.
-    pub fn select(&self, hidden: &[f32], candidates: &[Vec<(usize, f32)>], anchor: usize, sampler: &mut Sampler, best: bool) -> Result<Vec<Draft>> {
+    /// `hidden` is each place's projection. With `best` it always takes the likeliest. Where `told` has a token it is taken,
+    /// whatever the odds are.
+    pub fn select(
+        &self, hidden: &[f32], candidates: &[Vec<(usize, f32)>], anchor: usize, sampler: &mut Sampler, best: bool, told: &[usize],
+    ) -> Result<Vec<Draft>> {
         let (mut before, mut drafts) = (anchor, vec![]);
         let (last, next) = (self.raw("candidate_selector.predecessor_codebook")?, self.raw("candidate_selector.successor_codebook")?);
         let code = |book: &[u8], token: usize| {
             let row = &book[token * RANK * 2..][..RANK * 2];
             std::array::from_fn::<f32, RANK, _>(|i| bf16::from_le_bytes([row[i * 2], row[i * 2 + 1]]).to_f32())
         };
-        for (hidden, candidates) in hidden.chunks_exact(RANK).zip(candidates) {
+        for (i, (hidden, candidates)) in hidden.chunks_exact(RANK).zip(candidates).enumerate() {
             let mut p = code(last, before);
             p.iter_mut().zip(hidden).for_each(|(p, h)| *p *= h);
             let scores: Vec<_> = candidates.iter().map(|&(t, v)| (t, v + dot(&code(next, t), &p))).collect();
@@ -68,7 +71,7 @@ impl DraftModel {
             if best || sampler.temperature <= 0.0 {
                 odds = vec![(likeliest.0, 1.0)];
             }
-            before = sampler.draw(&odds);
+            before = told.get(i).copied().unwrap_or_else(|| sampler.draw(&odds));
             drafts.push(Draft { token: before, odds, sure: likeliest.1 });
         }
         Ok(drafts)
@@ -210,6 +213,6 @@ impl<'a> DraftReference<'a> {
             let logits = head.matvec_rows(output, 0, VOCAB, x);
             top(&logits, PICKS).into_iter().map(|i| (i, logits[i])).collect()
         };
-        self.file.select(&hidden, &x.chunks_exact(N).map(pick).collect::<Vec<_>>(), anchor, &mut Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 }, true)
+        self.file.select(&hidden, &x.chunks_exact(N).map(pick).collect::<Vec<_>>(), anchor, &mut Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 }, true, &[])
     }
 }

@@ -304,6 +304,32 @@ percent mean nothing):
 So agents gain some 7 to 8% and chat loses some 14%: there it keeps hardly more drafts and each round costs 1.5 ms more. incoai stays.
 30.2 GB of the card with DSpine2 alone.
 
+**Fifth step**, exact comparisons instead of runs. `raiko walk` makes both drafters draft at every token of 25 texts (5,016 tokens)
+and times rounds of each size; `walk.py` adds up from the end of a text what a rule for the number of drafts is worth. It gives
+4.53 / 3.52 tokens a round (agent, always 7 drafts) where writing gave 4.37 / 3.46: a sample at every fifth token gave 5.22, too
+much, because real rounds start right after a draft that was wrong.
+
+| tok/s, temperature 1, worked out | agent | chat | edit | 16K |
+|---|---|---|---|---|
+| incoai, own odds, 0.35 (as it is used) | 248 | 222 | 308 | 242 |
+| incoai, table, 0.3 | 253 | 225 | 313 | 245 |
+| DSpine2 int8, own odds, 0.35 | 273 | 205 | 353 | 266 |
+| DSpine2 4 bits, table, 0.3 | 287 | 216 | 370 | 276 |
+| the same with the saving of ended drafts, estimated | 290 | 219 | 371 | 277 |
+
+- **4 bits** for the drafter's large matrices, and for a copy of the head that finds the 256 candidates (the model's own rows judge
+  them): 3.67 -> 3.17 ms a draft, tokens a round 4.53 -> 4.54, 3.05 -> 3.03, 6.00 -> 5.96, 4.67 -> 4.65. A mask leaves a signed byte
+  that is the value times 16, so nothing has to be unpacked. The small convolution matrices gain nothing and stay int8.
+- **A table** of how often a draft is really kept, by depth and by how sure the drafter is, in place of its own odds: +1 to 2%.
+  Between 0.2 and 0.4 the limit hardly matters.
+- **The last part ends itself** below that limit: 3.17 ms with all 7 drafts, 2.91 with next to none.
+- **CUDA graphs: no.** 100 small launches of one kernel take 1.2 us each in a graph and 2.0 one by one, but a real pass or draft
+  gains 0 to 0.8% with 30 to 500 launches a graph: 7.17 -> 7.11 ms, 3.71 -> 3.71, 25.49 -> 25.41. Copies as nodes of the graph
+  were in. Taken out again.
+
+Real writing: at temperature 0 all 10 prompts give the text that raiko writes without drafts, with either drafter. 4 agent prompts
+246 (incoai) and 280 tok/s (DSpine2), 6 chat prompts 249 and 235. At temperature 1 DSpine2 writes 273 and 234. Peak 30.2 GB.
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.

@@ -91,7 +91,9 @@ pub const SPINE_PICKS: usize = 16;
 /// Tokens its last part chooses from, how many of those a draft can come from, and the numbers it leaves of each draft.
 pub const SPINE_CANDIDATES: usize = 256;
 pub const SPINE_BEST: usize = 20;
-pub const SPINE_OUT: usize = 2 + 2 * SPINE_BEST;
+pub const SPINE_OUT: usize = 3 + 2 * SPINE_BEST;
+/// Steps of how sure it is of a draft: tenths up to 0.9, then up to 0.97 and 1.
+pub const SPINE_SURE: usize = 11;
 /// Its value head's number in the model's recurrent states. It has the two that share a key head next to each other; in a
 /// GGUF, and so in raiko, they are NKH apart. Mixed up, all still runs, and drafts worse.
 pub const fn spine_head(h: usize) -> usize {

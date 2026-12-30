@@ -16,7 +16,7 @@ use crate::gpu::Place;
 use crate::model::*;
 use crate::reference::Reference;
 use crate::sample::{Draft, Sampler};
-use crate::spine::Spine;
+use crate::spine::{How, Spine};
 
 const NAMES: [&str; 6] = ["mixer_in", "mixer_out", "ffn_in", "ffn_out", "final", "experts"];
 const FFN_OUT: usize = 3;
@@ -139,7 +139,7 @@ pub fn drafts(engine: &mut Engine, gpu: &mut Drafter, cpu: &mut DraftReference, 
         cpu.context(&engine.taps(t)?);
         let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 };
         let pairs = |d: Vec<Draft>| d.iter().map(|d| (d.token, d.sure)).collect::<Vec<_>>();
-        let (a, b) = (pairs(gpu.draft(engine, next, &mut sampler, true)?), pairs(cpu.draft(next)?));
+        let (a, b) = (pairs(gpu.draft(engine, next, &mut sampler, true, &[])?), pairs(cpu.draft(next)?));
         all += b.len();
         for (a, b) in a.iter().zip(&b).take_while(|(a, b)| a.0 == b.0) {
             same += 1;
@@ -499,7 +499,7 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
         for _ in 0..MORE {
             // a draft, wrong tokens to take back, and the next pass
             if let Some(d) = d.as_mut() {
-                seen.extend(d.draft(e, token, &mut sampler, true)?.iter().flat_map(|d| [d.token as u32, d.sure.to_bits()]));
+                seen.extend(d.draft(e, token, &mut sampler, true, &[])?.iter().flat_map(|d| [d.token as u32, d.sure.to_bits()]));
             }
             e.forward(&[token, 1000, 2000], 3, None, None)?;
             let next = e.top(3, 1)?[0][0].0;
@@ -612,7 +612,7 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
             let mut look = |e: &Engine| -> Result<()> {
                 let n = e.tokens.len();
                 let inputs = inputs(e, spine, text[n])?;
-                seen.push((n, inputs, spine.drafts(e, text[n], &mut sampler, true)?.iter().map(|d| (d.token, d.sure.to_bits())).collect()));
+                seen.push((n, inputs, spine.drafts(e, text[n], How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] })?.iter().map(|d| (d.token, d.sure.to_bits())).collect()));
                 Ok(())
             };
             if wrong {
@@ -710,40 +710,67 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     Ok(())
 }
 
-/// At every fifth token of texts that the model wrote at temperature 1: the odds that the drafter gives the 7 tokens that
-/// came, against the model's. The product of min(1, one / other) is the chance that so many drafts are kept.
-pub fn worth(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
+/// At every token of texts that the model wrote at temperature 1: the 7 drafts after it, made as if they were the tokens that
+/// came. The chance that one is kept is min(1, its odds / the model's), so nothing is left to luck. And what rounds of each
+/// size take. walk.py works out from this how fast the text is written:
+/// `text start tokens`, `drafter place (sure kept)*7`, `round drafter ms*8`.
+pub fn walk(e: &mut Engine, (mut old, spine): (Option<&mut Drafter>, Option<&Spine>), texts: &[Vec<usize>]) -> Result<()> {
     let mut s = Sampler { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 1 };
     let of = |odds: &[(usize, f32)], token: usize| odds.iter().find(|o| o.0 == token).map_or(0.0, |o| o.1);
+    let drafters = [("incoai", old.is_some()), ("dspine", spine.is_some())].into_iter().filter(|d| d.1).map(|d| d.0).collect::<Vec<_>>();
     for text in texts {
-        let (mut kept, mut places) = ([0f32; SPINE_ROWS], 0);
         let (start, text) = (text[0], &text[1..]);
-        e.reset()?;
-        crate::cache::read_prompt(e, None, None, &text[..start - 4], &[], false)?;
-        let (mut model, mut drafter) = (vec![0.0; text.len()], vec![]);
+        println!("text {start} {}", text.len());
+        crate::cache::read_prompt(e, old.as_deref_mut(), None, &text[..start], &[], false)?;
+        let (mut model, mut rows) = (vec![0.0; text.len()], vec![]);
         // so many tokens are in, and the next is the anchor
-        for n in (start + 1..text.len()).step_by(5) {
-            let first = e.tokens.len();
-            e.forward(&text[first..n], n - first, None, None)?;
-            for (i, best) in e.top(n - first, 20)?.iter().enumerate() {
-                model[first + i + 1] = of(&s.target(best), text[first + i + 1]);
+        for n in start..text.len() {
+            model[n] = of(&s.target(&e.top(1, 20)?[0]), text[n]);
+            let next = &text[n + 1..text.len().min(n + 1 + SPINE_ROWS)];
+            for name in &drafters {
+                let drafts = match (*name, &old, spine) {
+                    ("incoai", Some(d), _) => d.draft(e, text[n], &mut s, false, next)?,
+                    (_, _, Some(d)) => d.drafts(e, text[n], How { sampler: &mut s, likeliest: false, least: 0.0, told: next })?,
+                    _ => vec![],
+                };
+                rows.push((*name, n, drafts.iter().zip(next).map(|(d, t)| (d.sure, of(&d.odds, *t))).collect::<Vec<_>>()));
             }
-            if n + SPINE_ROWS < text.len() {
-                let next = &text[n + 1..][..SPINE_ROWS];
-                let drafts = spine.draft(e, &spine.look(e, text[n])?, &mut s, false, None, next)?;
-                drafter.push((n, drafts.iter().zip(next).map(|(d, t)| of(&d.odds, *t)).collect::<Vec<_>>()));
+            e.forward(&text[n..n + 1], 1, None, None)?;
+            if let Some(d) = &mut old {
+                d.context(e, 1)?;
             }
         }
-        for (n, odds) in drafter {
-            let mut chance = 1.0;
-            for (k, q) in odds.iter().enumerate() {
-                chance *= (q / model[n + 1 + k]).min(1.0);
-                kept[k] += chance;
-            }
-            places += 1;
+        for (name, n, drafts) in rows {
+            print!("{name} {}", n - start);
+            drafts.iter().enumerate().for_each(|(k, (sure, q))| print!(" {sure:.5} {:.5}", (q / model[n + 1 + k].max(1e-6)).min(1.0)));
+            println!();
         }
-        let each: Vec<f32> = kept.iter().map(|k| k / places as f32).collect();
-        println!("{places} places after {start} tokens: {:.3} tokens a pass; kept to each depth {each:.3?}", 1.0 + each.iter().sum::<f32>());
+        // whole rounds as `generate` has them, but for what the drafts are
+        const TIMES: usize = 3;
+        for name in &drafters {
+            print!("round {name}");
+            for size in 1..=SPINE_ROWS + 1 {
+                let mut each = vec![];
+                for _ in 0..TIMES {
+                    let from = std::time::Instant::now();
+                    let drafts = match (*name, &old, spine) {
+                        ("incoai", Some(d), _) => d.draft(e, text[start], &mut s, false, &[])?,
+                        (_, _, Some(d)) => d.drafts(e, text[start], How { sampler: &mut s, likeliest: false, least: 0.0, told: &[] })?,
+                        _ => vec![],
+                    };
+                    e.forward(&text[start..start + size], size, None, None)?;
+                    let rows: Vec<_> = e.top(size, 20)?.iter().map(|best| s.target(best)).collect();
+                    s.verify(&drafts[..size - 1], &rows);
+                    if let Some(d) = old.as_mut().filter(|_| *name == "incoai") {
+                        d.context(e, size)?;
+                    }
+                    each.push(from.elapsed().as_secs_f32() * 1e3);
+                }
+                each.sort_by(f32::total_cmp);
+                print!(" {:.3}", each[TIMES / 2]);
+            }
+            println!();
+        }
     }
     Ok(())
 }
@@ -757,7 +784,9 @@ pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
     e.forward(&prompt[n..n + 4], 4, None, None)?;
     let (gpu, anchor) = (e.gpu.clone(), prompt[n + 4]);
     let mut s = Sampler { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 1 };
-    let mut draft = || spine.drafts(e, anchor, &mut s, false).map(|_| ());
+    // all of them, and hardly any
+    for least in [0.0, 0.99] {
+    let mut draft = || spine.drafts(e, anchor, How { sampler: &mut s, likeliest: false, least, told: &[] }).map(|_| ());
     draft()?;
     let start = std::time::Instant::now();
     (0..TIMES).try_for_each(|_| draft())?;
@@ -772,11 +801,12 @@ pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
         }
     }
     rows.sort_by(|a, b| b.2.total_cmp(&a.2));
-    println!("a draft: ms, times, us each; kernels with their blocks");
+    println!("a draft that ends below {least}: ms, times, us each; kernels with their blocks");
     for (name, count, ms) in &rows {
         println!("  {:>7.3} {:>4} {:>7.1}  {name}", ms / TIMES as f32, count / TIMES, ms * 1e3 / *count as f32);
     }
     println!("  {:>7.3} {:>4}  watched; not watched {whole:.3}", rows.iter().map(|r| r.2).sum::<f32>() / TIMES as f32, rows.iter().map(|r| r.1).sum::<usize>() / TIMES);
+    }
     Ok(())
 }
 
