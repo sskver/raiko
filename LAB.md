@@ -215,6 +215,24 @@ late. How far a match can be trusted is learned from the text. Temperature 0, to
 
 A pass of 8 tokens takes 19 ms, so 420 is the most there is. Longer passes would be next.
 
+## Three drafters
+
+All are DFlash 2 with the same files and settings, so they load as they are. tok/s, copies on:
+
+| | RadixArk (until now) | DBlaze-FT | **incoai** |
+|---|---|---|---|
+| four agent prompts with tools, six times, temperature 1 | 175 | 202 | **209** |
+| the same once, temperature 0 | 190 | 210 | **217** |
+| six chat prompts, temperature 1 | 187 | 192 | **200** |
+| the same, temperature 0 | 198 | 200 | 199 |
+| editing files, temperature 0 | 288 | 287 | 287 |
+
+The cutoff (`-s`, how likely all drafts so far must be) hardly matters: 0.2, 0.27, 0.35, 0.45 give 201, 202, 200, 195 tok/s in
+chat at temperature 1. It stays 0.35.
+
+Prompts of fewer than 56 tokens are now read in short passes: 35 tokens 85 ms, not 117. At 60 the long pass is ahead, 132 ms
+against 139, at 200 it is 169 against 437.
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every

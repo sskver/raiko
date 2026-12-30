@@ -198,9 +198,12 @@ fn group(ids: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     (index, all, place)
 }
 
+/// Fewer tokens than this are read sooner in short passes: a long one takes 100 ms even for a few.
+const SHORT: usize = 56;
+
 /// How many of `left` tokens the next long pass takes; 0 if it is not worth one.
 pub fn pass(left: usize, most: usize) -> usize {
-    if left < 32 {
+    if left < SHORT {
         return 0;
     }
     left.min(most)
