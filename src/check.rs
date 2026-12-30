@@ -939,6 +939,28 @@ pub fn walk(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
     Ok(())
 }
 
+/// All logits for each token of texts after their prompts, as f16 in FILE.0, FILE.1 and so on: to compare with the original model. The
+/// prompt is read and the rest goes through short passes, as if it were written.
+pub fn write_logits(e: &mut Engine, texts: &[Vec<usize>], file: &str) -> Result<()> {
+    use std::io::Write;
+    for (i, text) in texts.iter().enumerate() {
+        let (start, text) = (text[0], &text[1..]);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(format!("{file}.{i}"))?);
+        let mut write = |e: &Engine, rows: usize| -> Result<()> {
+            let bytes: Vec<u8> = e.logits(rows)?.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
+            Ok(out.write_all(&bytes)?)
+        };
+        crate::cache::read_prompt(e, None, &text[..start], &[], false)?;
+        write(e, 1)?;
+        for part in text[start..text.len() - 1].chunks(MAXT) {
+            e.forward(part, part.len(), None, None)?;
+            write(e, part.len())?;
+        }
+        println!("text {i}: {} tokens after {start}", text.len() - start);
+    }
+    Ok(())
+}
+
 /// Breaks each thing that DSpine 2 is told and counts what that costs. What costs nothing is not used, or was wrong before.
 pub fn spoil(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
     /// every so many tokens

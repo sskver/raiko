@@ -17,6 +17,7 @@ const ROWS: usize = LR + HC;
 const SLICE: usize = 512;
 const SLICES: usize = D / SLICE;
 const GROUPS: usize = 4;
+const BLOCKS: usize = SLICES * GROUPS;
 const COLS: usize = 32;
 const THREADS: usize = 1024;
 
@@ -193,7 +194,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             store_if(lane == 0, a.parts.add((slice * T + token) * ROWS + LR + group), sum);
         }
         stamp(7);
-        grid_barrier(a.counter);
+        grid_barrier(a.counter, BLOCKS as u32);
         stamp(8);
 
         // now everybody has read the old streams. What stays in registers are the normed ones
@@ -242,7 +243,7 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             store_if(true, a.inject.add(b * HC + t), total(b, LR + t));
         }
         stamp(9);
-        grid_barrier(a.counter);
+        grid_barrier(a.counter, BLOCKS as u32);
         stamp(10);
         if hidden(t) < T * LR / 8 {
             put4(lq + t * 16, read4_shared_l2(low_q.byte_add(t * 16) as *const u32));
@@ -291,8 +292,17 @@ macro_rules! mix {
             r: *mut f32, last: *const f32, last_inject: *const f32, norm: *const f32,
             down: *const u32, down_scale: *const u16, up: *const u32, up_scale: *const u16,
             mixed: *mut f32, mixed_q: *mut i8, mixed_scale: *mut f32, inject: *mut f32, parts: *mut f32, counter: *mut u32,
+            next_a: *const u32, next_b: *const u32, bytes_a: u32, bytes_b: u32,
         ) {
             unsafe {
+                // the cores that `mix` leaves free. They wait until it has its own weights
+                if hidden(block()) >= BLOCKS {
+                    if bytes_a > 0 {
+                        wait_for_others(counter, BLOCKS as u32);
+                        fetch(BLOCKS, Next([next_a, next_b], [bytes_a as usize, bytes_b as usize]));
+                    }
+                    return;
+                }
                 mix::<$t, { 2 * usize::next_power_of_two($t) }>(Args {
                     r, last, last_inject, norm, down, down_scale, up, up_scale, mixed, mixed_q, mixed_scale, inject, parts, counter,
                 })

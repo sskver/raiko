@@ -283,11 +283,10 @@ pub fn lane_sums<const P: usize>(mut v: [f32; P], lane: usize, lanes: usize) -> 
 /// Every block of the launch waits here for the others. All of them must be on the GPU at once, and their number a
 /// power of two. counter[0] counts arrivals and is never reset; counter[1] is set when a block gives up waiting.
 #[inline(always)]
-pub unsafe fn grid_barrier(counter: *mut u32) {
+pub unsafe fn grid_barrier(counter: *mut u32, n: u32) {
     barrier();
     if hidden(thread()) == 0 {
         unsafe {
-            let n = blocks() as u32;
             let old: u32;
             asm!("membar.gl;", "atom.global.add.u32 {}, [{}], 1;", out(reg32) old, in(reg64) counter, options(nostack));
             let base = old & !(n - 1);
@@ -361,6 +360,54 @@ pub fn index_from_lane(v: u32, xor: u32) -> u32 {
 #[inline(always)]
 pub fn value_from_lane(v: f32, xor: u32) -> f32 {
     from_lane(v, xor)
+}
+/// Two pieces of memory that the next kernel reads first: where, and how many bytes.
+#[derive(Clone, Copy)]
+pub struct Next(pub [*const u32; 2], pub [usize; 2]);
+/// What a kernel's blocks from `main` on do: bring those to the L2 cache while the others are busy and the memory is not.
+#[inline(always)]
+pub unsafe fn fetch(main: usize, next: Next) {
+    const AT_ONCE: usize = 8;
+    unsafe {
+        let all = next.1[0] + next.1[1];
+        let (at, step) = (((block() - main) * threads() + thread()) * 16, (blocks() - main) * threads() * 16);
+        let (mut sum, mut from) = (0, at);
+        while from < all {
+            let (mut v, mut i) = ([0; AT_ONCE], 0);
+            while i < AT_ONCE {
+                let p = from + i * step;
+                let p = if p < all { p } else { from };
+                let second = p >= next.1[0];
+                v[i] = load4((if second { next.0[1] } else { next.0[0] }).byte_add(if second { p - next.1[0] } else { p }))[0];
+                i += 1;
+            }
+            i = 0;
+            while i < AT_ONCE {
+                sum ^= v[i];
+                i += 1;
+            }
+            from += AT_ONCE * step;
+        }
+        // so that the compiler does not leave the loads out: no block has that number
+        store_if(sum == 0x1234_5678 && hidden(block()) == usize::MAX >> 32, next.0[0].cast_mut().cast(), 0.0);
+    }
+}
+/// Waits until all `n` blocks have met at the next `grid_barrier`, or not much longer than they need for that.
+#[inline(always)]
+pub unsafe fn wait_for_others(counter: *const u32, n: u32) {
+    if hidden(thread()) == 0 {
+        let now = || unsafe {
+            let v: u32;
+            asm!("ld.volatile.global.u32 {}, [{}];", out(reg32) v, in(reg64) counter, options(nostack));
+            v
+        };
+        let until = (now() | (n - 1)) + 1;
+        let mut tries = 0;
+        while (now().wrapping_sub(until) as i32) < 0 && tries < 40 {
+            tries += 1;
+        }
+    }
+    barrier();
 }
 /// True in one block only, the last of all the launch's to get here; what the others wrote before is then visible.
 /// `counter` starts at zero and is back at zero after.

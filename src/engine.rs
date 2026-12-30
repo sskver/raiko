@@ -21,6 +21,9 @@ pub const ATTEND_SHARED: usize = 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2;
 /// The hyper-connection read's weights: norm, down with its inject rows, up; and the inject rows once more for long
 /// passes, as f16 [D][HC].
 pub struct Mix(pub [Buffer; 6]);
+/// Blocks that `mix` has more, for the cores that it leaves free, and the bytes that they fetch.
+const FREE: usize = 16;
+const AHEAD: usize = 4 << 20;
 
 pub enum Mixer {
     Recurrent {
@@ -620,18 +623,24 @@ impl<'a> Engine<'a> {
         self.kept = n;
     }
 
-    fn mix(&self, t: usize, w: &Mix, fresh: bool) -> Result<()> {
+    /// `next`: what is read after it.
+    fn mix(&self, t: usize, w: &Mix, fresh: bool, next: [&Buffer; 2]) -> Result<()> {
         let s = &self.w;
         let [norm, dq, ds, uq, us, _] = &w.0;
+        let all = t;
         for (first, t) in halves(t) {
+            // what fits the L2 cache, and after the last half only. With one or two tokens `mix` is done before that is there
+            let room = if first + t == all && all > 2 { AHEAD } else { 0 };
+            let a = next[0].bytes.min(room);
+            let bytes = [a, next[1].bytes.min(room - a)];
             let at = |b: &Buffer, bytes: usize| b.ptr + (first * bytes) as u64;
             let (last, inject) = if fresh { (s.nothing.ptr, s.nothing.ptr) } else { (at(&s.last, N * 4), at(&s.inject, HC * 4)) };
             let args = [
                 at(&s.streams, D * 4), last, inject, norm.ptr, dq.ptr, ds.ptr, uq.ptr, us.ptr, at(&s.x, N * 4), at(&s.xq, N), at(&s.xs, N / 8),
-                at(&s.inject, HC * 4), s.parts.ptr, s.counter.ptr,
+                at(&s.inject, HC * 4), s.parts.ptr, s.counter.ptr, next[0].ptr, next[1].ptr, bytes[0] as u64, bytes[1] as u64,
             ];
             // SAFETY: mix.rs's parameters, for at most MAXT tokens
-            unsafe { self.k.of(t).mix.launch(64, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args)? };
+            unsafe { self.k.of(t).mix.launch(64 + if room > 0 { FREE } else { 0 }, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args)? };
         }
         Ok(())
     }
@@ -848,13 +857,14 @@ impl<'a> Engine<'a> {
                 self.add_ngram(t)?;
                 fresh = true;
             }
-            self.mix(t, &layer.mix[0], fresh)?;
+            let [input, scales] = match &layer.mixer { Mixer::Recurrent { input, .. } | Mixer::Attention { input, .. } => input };
+            self.mix(t, &layer.mix[0], fresh, [input, scales])?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
             self.note(l, false, &self.w.x, self.tokens.len(), t)?;
             self.mixer(t, l)?;
             self.note(l, true, &self.w.iq, self.tokens.len(), t)?;
             see(&mut tap, "mixer_out", l, &self.w.last, N)?;
-            self.mix(t, &layer.mix[1], false)?;
+            self.mix(t, &layer.mix[1], false, [&layer.router, &layer.shared_gate_up[0]])?;
             see(&mut tap, "ffn_in", l, &self.w.x, N)?;
             self.experts(t, layer)?;
             see(&mut tap, "ffn_out", l, &self.w.last, N)?;
@@ -869,7 +879,7 @@ impl<'a> Engine<'a> {
             self.w.streams.write(0, &inputs[self.layers.len()])?;
             fresh = true;
         }
-        self.mix(t, &self.head.0, fresh)?;
+        self.mix(t, &self.head.0, fresh, self.head.1.each_ref())?;
         self.note_hidden(&self.w.x, self.tokens.len(), t)?;
         see(&mut tap, "final", self.layers.len(), &self.w.x, N)?;
         let at = |b: &Buffer, n: usize| b.ptr + ((t - rows) * n) as u64;

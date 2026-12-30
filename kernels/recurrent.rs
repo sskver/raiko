@@ -428,7 +428,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let sum = lane_sum(o * o, 32);
         let squares = g.squares.add((k * VALUES + h) * 4);
         store_if(live && lane == 0, squares.add(half * 2 + c / 32), sum);
-        grid_barrier(g.counter);
+        grid_barrier(g.counter, blocks() as u32);
         stamp(7);
         // and the other half has read the old log
         let logs = half == 0 && t < T * 64;
