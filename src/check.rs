@@ -5,6 +5,8 @@ use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
 
+use crate::dflash::DraftReference;
+use crate::draft::Drafter;
 use crate::engine::{Engine, MAXT};
 use crate::model::*;
 use crate::reference::Reference;
@@ -89,7 +91,8 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
             }
             Ok(())
         };
-        let got = engine.forward(&prompt[at..at + t], Some(&inputs), Some(&mut tap))?;
+        engine.forward(&prompt[at..at + t], 1, Some(&inputs), Some(&mut tap))?;
+        let got = engine.logits(1)?;
         at += t;
         let want = &logits[at - 1];
         let e = rms(got.iter().zip(want).map(|(a, b)| a - b)) / rms(want.iter().copied());
@@ -109,5 +112,65 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     let wrong = |e: f64| e.is_nan() || e > 0.1;
     let bad = other.iter().any(|o| wrong(o.3.abs() as f64)) || worst.iter().flatten().any(|w| wrong(w.0));
     ensure!(!bad, "something is wrong: rounding to int8 costs one or two percent, not this");
+    undo(engine, prompt)
+}
+
+/// Drafts on the GPU and the CPU after every pass.
+pub fn drafts(engine: &mut Engine, gpu: &mut Drafter, cpu: &mut DraftReference, prompt: &[usize], sizes: &[usize]) -> Result<()> {
+    engine.reset()?;
+    let (mut at, mut pass, mut same, mut all, mut worst) = (0, 0, 0, 0, 0f32);
+    while at < prompt.len() {
+        let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at).min(MAXT);
+        pass += 1;
+        engine.forward(&prompt[at..at + t], 1, None, None)?;
+        at += t;
+        let next = engine.top(1, 1)?[0][0].0;
+        gpu.context(engine, t)?;
+        cpu.context(&engine.taps(t)?);
+        let (a, b) = (gpu.draft(engine, next)?, cpu.draft(next)?);
+        all += b.len();
+        for (a, b) in a.iter().zip(&b).take_while(|(a, b)| a.0 == b.0) {
+            same += 1;
+            worst = worst.max((a.1 - b.1).abs());
+        }
+        println!("{at} tokens: GPU {a:.2?}\n{:>w$} CPU {b:.2?}", "", w = at.to_string().len() + 8);
+    }
+    println!("{same} of {all} drafts are the CPU's, their probabilities off by {worst:.3} at most");
+    ensure!(same * 10 > all * 8, "the GPU drafts something else");
+    Ok(())
+}
+
+/// Reads the prompt once in whole passes and once in uneven ones with wrong tokens to take back after each. Both must
+/// expect the same.
+pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    let mut all: Vec<Vec<Vec<(usize, f32)>>> = vec![];
+    for wrong in [false, true] {
+        engine.reset()?;
+        let (mut at, mut pass, mut best) = (0, 0, vec![]);
+        while at < prompt.len() {
+            pass += 1;
+            let t = if wrong { pass * 5 % MAXT + 1 } else { MAXT }.min(prompt.len() - at);
+            let mut tokens = prompt[at..at + t].to_vec();
+            if wrong {
+                tokens.resize(MAXT, 1000 + pass);
+            }
+            let rows = tokens.len();
+            engine.forward(&tokens, rows, None, None)?;
+            engine.keep(t);
+            at += t;
+            let top = engine.top(rows, 20)?;
+            if pass <= 4 {
+                for (row, top) in engine.logits(rows)?.chunks_exact(VOCAB).zip(&top) {
+                    let want = crate::reference::top(row, 20);
+                    ensure!(top.iter().map(|b| b.0).eq(want.iter().copied()), "the GPU's top 20 is not the host's");
+                }
+            }
+            best.extend(top.into_iter().take(t));
+        }
+        all.push(best);
+    }
+    let same = all[0].iter().zip(&all[1]).take_while(|(a, b)| a == b).count();
+    println!("wrong tokens taken back: the top 20 logits of {same} of {} tokens are the same to the last bit", prompt.len());
+    ensure!(same == prompt.len(), "wrong tokens leave something behind");
     Ok(())
 }

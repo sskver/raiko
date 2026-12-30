@@ -17,4 +17,8 @@ fn main() {
         .status()
         .expect("running rustc");
     assert!(status.success(), "the kernels do not compile");
+    // a panic, such as for a division by zero, has nowhere to go on the GPU
+    let ptx = std::fs::read_to_string(&out).unwrap();
+    let missing = ptx.lines().find(|l| l.contains("panic_const"));
+    assert!(missing.is_none(), "a kernel can panic: {missing:?}");
 }

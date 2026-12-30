@@ -1,6 +1,10 @@
 //! Gated DeltaNet, after its input matrix: the causal convolution, the state update and the normed, gated output. A
 //! block of 1024 threads takes one value head with its whole 128 x 128 state. A column of the state belongs to 8
 //! neighbouring lanes, 16 rows each.
+//!
+//! Drafts can be wrong, and a state cannot go back. So a pass does not store the state it ends with: it logs what each
+//! token does to it, a factor and the two vectors of a rank-1 update. The next pass learns how many of those tokens were
+//! kept, and applies their updates to the state it has to load anyway.
 
 use crate::volta::*;
 
@@ -14,6 +18,8 @@ const INPUT: usize = CHANNELS + VALUES * S; // and the output's gate
 /// tokens takes no work.
 const RING: usize = 16;
 const THREADS: usize = 1024;
+/// A token's update of a head: its key, delta for every column, and the factor.
+const LOG: usize = 2 * S + 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -30,6 +36,8 @@ pub struct Args {
     state: *mut f32,       // [VALUES][S columns][S rows]
     y: *mut i8,            // [T][VALUES * S]
     y_scale: *mut f32,
+    log: *mut f32,         // [T][VALUES][LOG], of the pass before, then of this one
+    kept: usize,           // tokens of the pass before that stay
     position: usize,       // of the first token
 }
 
@@ -44,6 +52,37 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let gates = squares + passes * THREADS / 8; // [T][8]: beta in 4 parts, alpha in 4
         let out = gates + T * 32; // [T][S]
         let out_squares = out + T * S * 4; // [T][32]
+
+        // the state after the kept tokens
+        let (column, part) = (t / 8, t % 8);
+        let at = g.state.add((h * S + column) * S + part * 16);
+        let mut s = [[0f32; 4]; 4];
+        let mut i = 0;
+        while i < 4 {
+            s[i] = read4(at.add(i * 4));
+            i += 1;
+        }
+        let mut k = 0;
+        while k < g.kept {
+            let log = g.log.add((k * VALUES + h) * LOG);
+            let (delta, keep) = (read(log.add(S + column)), read(log.add(2 * S)));
+            let mut i = 0;
+            while i < 4 {
+                let key = read4(log.add(part * 16 + i * 4));
+                let mut j = 0;
+                while j < 4 {
+                    s[i][j] = fma(key[j], delta, s[i][j] * keep);
+                    j += 1;
+                }
+                i += 1;
+            }
+            k += 1;
+        }
+        let mut i = 0;
+        while i < 4 {
+            store4(at.add(i * 4), s[i]);
+            i += 1;
+        }
 
         // beta and alpha of this head, a warp for a quarter row
         if hidden(warp) < 8 {
@@ -96,15 +135,12 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         }
         barrier();
 
+        // everyone has read the old log
+        let live = t < T * S;
+        let k = if live { t / S } else { 0 };
+        store_if(live, g.log.add((k * VALUES + h) * LOG + t % S), get_f32(qkv + ((k * 3 + 1) * S + t % S) * 4));
+
         // the state, token after token
-        let (column, part) = (t / 8, t % 8);
-        let at = g.state.add((h * S + column) * S + part * 16);
-        let mut s = [[0f32; 4]; 4];
-        let mut i = 0;
-        while i < 4 {
-            s[i] = read4(at.add(i * 4));
-            i += 1;
-        }
         let (a, dt) = (load_f32(g.a.add(h)), load_f32(g.dt.add(h)));
         let four = |at: usize| get_f32(at) + get_f32(at + 4) + get_f32(at + 8) + get_f32(at + 12);
         let mut k = 0;
@@ -131,6 +167,9 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             }
             let v = get_f32(qkv + (k * 3 * S + 2 * S + column) * 4);
             let delta = (v - lane_sum(old, 8)) * beta * nk;
+            let log = g.log.add((k * VALUES + h) * LOG + S);
+            store_if(part == 0, log.add(column), delta);
+            store_if(t == 0, log.add(S), keep);
             let (mut o, mut i) = (0.0, 0);
             while i < 4 {
                 let (key, q) = (get4_f32(at_k + i * 16), get4_f32(at_q + i * 16));
@@ -148,11 +187,6 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             // each column is there 8 times
             put_f32(out_squares + (k * 32 + warp) * 4, lane_sum(o * o * 0.125, 32));
             k += 1;
-        }
-        let mut i = 0;
-        while i < 4 {
-            store4(at.add(i * 4), s[i]);
-            i += 1;
         }
         barrier();
 
@@ -178,11 +212,11 @@ macro_rules! recurrent {
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             input: *const f32, x: *const f32, gates_q: *const u32, gates_s: *const u16, conv: *const f32, a: *const f32,
-            dt: *const f32, norm: *const f32, history: *mut f32, state: *mut f32, y: *mut i8, y_scale: *mut f32, position: u32,
+            dt: *const f32, norm: *const f32, history: *mut f32, state: *mut f32, y: *mut i8, y_scale: *mut f32, log: *mut f32, kept: u32, position: u32,
         ) {
             unsafe {
                 recurrent::<$t>(Args {
-                    input, x, gates_q, gates_s, conv, a, dt, norm, history, state, y, y_scale, position: position as usize,
+                    input, x, gates_q, gates_s, conv, a, dt, norm, history, state, y, y_scale, log, kept: kept as usize, position: position as usize,
                 })
             }
         }

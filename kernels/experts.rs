@@ -278,16 +278,17 @@ unsafe fn route<const T: usize>(
         }
         barrier();
         if hidden(t) < T * TOPK {
-            // the job's number: how many experts were first picked before this one was
-            let f = get(first + t * 4) as usize;
+            // jobs are in the experts' order: then a token adds up its picks in the same order whatever else is in the
+            // pass, and the result is the same to the last bit
+            let (f, id) = (get(first + t * 4) as usize, get(ids + t * 4));
             let (mut job, mut jobs, mut i) = (0, 0, 0);
             while i < T * TOPK {
                 let new = (get(first + i * 4) as usize == i) as usize;
-                job += if i < f { new } else { 0 };
+                job += if get(ids + i * 4) < id { new } else { 0 };
                 jobs += new;
                 i += 1;
             }
-            store_int_if(f == t, (&raw mut (*plan).expert).cast::<i32>().add(job), get(ids + t * 4) as i32);
+            store_int_if(f == t, (&raw mut (*plan).expert).cast::<i32>().add(job), id as i32);
             store_int_if(true, (&raw mut (*plan).pick).cast::<i32>().add(job * MAXT + t / TOPK), t as i32);
             store_int_if(t == 0, &raw mut (*plan).jobs, jobs as i32);
         }

@@ -1,5 +1,7 @@
 mod bench;
 mod check;
+mod dflash;
+mod draft;
 mod engine;
 mod gguf;
 mod gpu;
@@ -15,6 +17,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
+use dflash::{DraftModel, DraftReference};
+use draft::Drafter;
 use engine::Engine;
 use gpu::Gpu;
 use model::Model;
@@ -23,9 +27,12 @@ use reference::Reference;
 const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
-raiko run MODEL IDS [-n N] [-g GPU]  greedy text on the GPU
-raiko check MODEL IDS [-t SIZES] [-g GPU]
+raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU]
+                                      greedy text on the GPU; DRAFTER: a DFlash 2 model.safetensors;
+                                      SURE: how likely a draft must be right to be tried
+raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
+raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
@@ -44,21 +51,35 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check"), path, ids, ref rest @ ..] => {
-            let (mut n, mut gpu, mut sizes) = (64, 0, vec![1, 3, 8]);
+        [cmd @ ("run" | "check" | "undo"), path, ids, ref rest @ ..] => {
+            let (mut n, mut gpu, mut sizes, mut drafter, mut sure) = (64, 0, vec![1, 3, 8], None, 0.35);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
                     ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-d", v] => drafter = Some(*v),
+                    ["-s", v] => sure = v.parse().context("-s")?,
                     ["-t", v] => sizes = numbers(v)?,
                     _ => bail!("{USAGE}"),
                 }
             }
             let (m, ids) = (Model::open(path)?, numbers(ids)?);
             let start = Instant::now();
-            let mut e = Engine::new(Gpu::open(gpu)?, &m)?;
+            let gpu = Gpu::open(gpu)?;
+            let mut e = Engine::new(gpu.clone(), &m)?;
+            let file = drafter.map(DraftModel::open).transpose()?;
+            let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
-            if cmd == "check" { check::run(&mut e, &m, &ids, &sizes) } else { generate(&mut e, &ids, n) }
+            if cmd == "undo" {
+                return check::undo(&mut e, &ids);
+            }
+            if cmd == "run" {
+                return generate(&mut e, &ids, n, sure, drafter);
+            }
+            if let (Some(gpu), Some(file)) = (&mut drafter, &file) {
+                return check::drafts(&mut e, gpu, &mut DraftReference::new(file, &m)?, &ids, &sizes);
+            }
+            check::run(&mut e, &m, &ids, &sizes)
         }
         ["bench", path, ref rest @ ..] => {
             let (mut gpu, mut only, mut other) = (0, None, None);
@@ -80,24 +101,52 @@ fn numbers(s: &str) -> Result<Vec<usize>> {
     s.split(',').map(|t| t.trim().parse().with_context(|| format!("not a number: {t:?}"))).collect()
 }
 
-fn generate(e: &mut Engine, prompt: &[usize], n: usize) -> Result<()> {
+/// Greedy text, with drafts if there is a drafter.
+fn generate(e: &mut Engine, prompt: &[usize], n: usize, sure: f32, mut drafter: Option<Drafter>) -> Result<()> {
     let start = Instant::now();
-    let mut logits = vec![];
     for t in prompt.chunks(engine::MAXT) {
-        logits = e.forward(t, None, None)?;
-    }
-    let read = start.elapsed().as_secs_f64();
-    let start = Instant::now();
-    let mut out = vec![];
-    for i in 0..n {
-        out.push(argmax(&logits).to_string());
-        if i + 1 < n {
-            logits = e.forward(&[argmax(&logits)], None, None)?;
+        e.forward(t, 1, None, None)?;
+        if let Some(d) = &mut drafter {
+            d.context(e, t.len())?;
         }
     }
-    let wrote = start.elapsed().as_secs_f64();
-    println!("{}", out.join(","));
-    eprintln!("read {} tokens at {:.0} tok/s, wrote {n} at {:.1} tok/s", e.len() + 1 - n, prompt.len() as f64 / read, (n - 1) as f64 / wrote);
+    let read = start.elapsed().as_secs_f64();
+    let mut out = vec![e.top(1, 1)?[0][0].0];
+    let (mut passes, mut kept, mut spent) = (0, vec![0; engine::MAXT], 0.0);
+    let (mut drafting, mut drafted) = (0.0, 0);
+    while out.len() < n {
+        let start = Instant::now();
+        let mut tokens = vec![out[out.len() - 1]];
+        if let Some(d) = &drafter {
+            // as long as all of them are likely enough to be right
+            let mut chance = 1.0;
+            let likely = |d: &&(usize, f32)| {
+                chance *= d.1;
+                chance >= sure
+            };
+            tokens.extend(d.draft(e, tokens[0])?.iter().take_while(likely).map(|d| d.0));
+            drafting += start.elapsed().as_secs_f64();
+        }
+        e.forward(&tokens, tokens.len(), None, None)?;
+        let best = e.top(tokens.len(), 1)?;
+        let right = tokens[1..].iter().zip(&best).take_while(|(t, b)| **t == b[0].0).count();
+        e.keep(right + 1);
+        out.extend(best[..=right].iter().map(|b| b[0].0));
+        if let Some(d) = &mut drafter {
+            d.context(e, right + 1)?;
+        }
+        spent += start.elapsed().as_secs_f64();
+        drafted += tokens.len() - 1;
+        passes += 1;
+        kept[right] += 1;
+    }
+    println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+    eprintln!("read {} tokens at {:.0} tok/s", prompt.len(), prompt.len() as f64 / read);
+    eprintln!(
+        "wrote {} in {passes} passes, {:.2} a pass, {:.1} ms each: {:.1} tok/s",
+        out.len() - 1, (out.len() - 1) as f64 / passes as f64, spent * 1e3 / passes as f64, (out.len() - 1) as f64 / spent
+    );
+    eprintln!("{drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}", drafting * 1e3 / passes as f64);
     Ok(())
 }
 

@@ -7,3 +7,5 @@ Strata (https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Nik
 
 v100-ash (https://github.com/AikoKiss/v100-ash), MIT License, Copyright (c) 2026 AikoKiss:
 - kernels/volta.rs: shared memory sized at launch, from Rust
+
+DFlash 2: src/dflash.rs follows the authors' reference code, github.com/z-lab/dflash (MIT, Copyright (c) 2026 Z Lab).

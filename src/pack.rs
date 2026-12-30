@@ -16,6 +16,18 @@ pub fn split_q8(data: &[u8]) -> [Vec<u8>; 2] {
     [q, s]
 }
 
+/// Floats as Q8_0, in the same two parts.
+pub fn quantize_q8(v: &[f32]) -> [Vec<u8>; 2] {
+    let (mut q, mut s) = (vec![0; v.len()], vec![0; v.len() / 16]);
+    v.par_chunks_exact(32).zip(q.par_chunks_exact_mut(32)).zip(s.par_chunks_exact_mut(2)).for_each(|((v, q), s)| {
+        let scale = half::f16::from_f32(v.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0);
+        s.copy_from_slice(&scale.to_le_bytes());
+        let r = if scale.to_f32() > 0.0 { 1.0 / scale.to_f32() } else { 0.0 };
+        q.iter_mut().zip(v).for_each(|(q, v)| *q = (v * r).round().clamp(-127.0, 127.0) as i8 as u8);
+    });
+    [q, s]
+}
+
 /// The planes kernels/experts.rs describes.
 pub struct Planes {
     pub bits: usize,

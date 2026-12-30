@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
+use crate::dflash::TAPS;
 use crate::model::*;
 use crate::pack::{Planes, planes, split_q8, to_bf16};
 
@@ -22,6 +23,11 @@ const NGRAM_ROWS: usize = D + N;
 /// Shares attention splits its tokens into (kernels/attention.rs).
 const SHARES: usize = 32;
 
+/// What a token does to a recurrent head's state (kernels/recurrent.rs).
+const LOG: usize = 2 * HS + 4;
+/// Lanes that share a row of logits (kernels/top.rs).
+const LANES: usize = 4096;
+
 /// The hyper-connection read's weights: norm, down with its inject rows, up.
 struct Mix([Buffer; 5]);
 
@@ -33,6 +39,7 @@ enum Mixer {
         rest: [Buffer; 6],
         history: Buffer,
         state: Buffer,
+        log: Buffer,
     },
     Attention {
         input: [Buffer; 2],
@@ -84,6 +91,7 @@ struct Kernels {
     gather: Kernel,
     ngram_gate: Kernel,
     ngram_conv: Kernel,
+    top: Kernel,
 }
 
 /// What passes from kernel to kernel.
@@ -115,6 +123,9 @@ struct Work {
     plan: Buffer,
     words: Buffer,
     out: Buffer,
+    top: Buffer,
+    /// inputs of the layers the drafter looks at: [TAPS][MAXT][N]
+    taps: Buffer,
 }
 
 /// Sees each layer's results: name, layer, values for every token of the pass.
@@ -130,6 +141,8 @@ pub struct Engine<'a> {
     head: (Mix, [Buffer; 2]),
     rope: Buffer,
     tokens: Vec<usize>,
+    /// tokens of the last pass that stay
+    kept: usize,
 }
 
 fn kernels(gpu: &Gpu) -> Result<Kernels> {
@@ -157,6 +170,7 @@ fn kernels(gpu: &Gpu) -> Result<Kernels> {
         gather: large.kernel("attention_gather")?,
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
+        top: large.kernel("top")?,
     })
 }
 
@@ -256,6 +270,7 @@ impl Loader<'_> {
                 ],
                 history: self.gpu.zeros(16 * NCH * 4)?,
                 state: self.gpu.zeros(NVH * HS * HS * 4)?,
+                log: self.gpu.zeros(MAXT * NVH * LOG * 4)?,
             }
         };
         // each expert's gate rows, then its up rows
@@ -340,13 +355,32 @@ impl<'a> Engine<'a> {
             hs: floats(picks * FF / 32)?,
             plan: gpu.zeros((1 + MAXT * TOPK * (1 + MAXT)) * 4)?,
             words: floats(NGRAM_ROWS)?,
-            out: gpu.zeros(VOCAB * 4)?,
+            out: floats(VOCAB)?,
+            top: floats(5 * LANES)?,
+            taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![] })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0 })
     }
 
-    pub fn len(&self) -> usize {
-        self.tokens.len()
+    /// Forgets all tokens.
+    pub fn reset(&mut self) -> Result<()> {
+        self.gpu.sync()?;
+        for l in &self.layers {
+            if let Mixer::Recurrent { history, state, .. } = &l.mixer {
+                history.clear()?;
+                state.clear()?;
+            }
+        }
+        self.ngram.history.clear()?;
+        self.tokens.clear();
+        self.kept = 0;
+        Ok(())
+    }
+
+    /// Of the last pass, only the first `n` tokens stay.
+    pub fn keep(&mut self, n: usize) {
+        self.tokens.truncate(self.tokens.len() - self.kept + n);
+        self.kept = n;
     }
 
     fn mix(&self, t: usize, w: &Mix, fresh: bool) -> Result<()> {
@@ -372,11 +406,11 @@ impl<'a> Engine<'a> {
             unsafe { k.dense_4096.launch(160, (256, 1), t * NVH * HS * 9 / 8, &args) }
         };
         match &self.layers[l].mixer {
-            Mixer::Recurrent { input: i, output: o, rest, history, state } => {
+            Mixer::Recurrent { input: i, output: o, rest, history, state, log } => {
                 input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
-                let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys].map(|b| b.ptr).to_vec();
-                args.push(pos);
+                let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys, log].map(|b| b.ptr).to_vec();
+                args.extend([self.kept as u64, pos]);
                 let passes = (t * 3 * HS).div_ceil(1024);
                 // SAFETY: recurrent.rs's parameters
                 unsafe { k.recurrent.launch(NVH, (1024, 1), passes * 4224 + t * (32 + HS * 4 + 128), &args)? };
@@ -444,11 +478,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Takes 1 to MAXT more tokens and gives the logits after the last. With `inputs`, every layer starts from those
+    /// Takes 1 to MAXT more tokens and leaves the logits after the last `rows` of them on the GPU. With `inputs`, every layer starts from those
     /// streams instead of the ones the layer before made; `tap` sees what the layers do.
-    pub fn forward(&mut self, tokens: &[usize], inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<Vec<f32>> {
+    pub fn forward(&mut self, tokens: &[usize], rows: usize, inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<()> {
         let t = tokens.len();
-        ensure!((1..=MAXT).contains(&t), "{t} tokens in one pass");
+        ensure!((1..=MAXT).contains(&t) && (1..=t).contains(&rows), "{t} tokens in one pass");
         ensure!(self.tokens.len() + t <= CONTEXT, "raiko only does {CONTEXT} tokens for now");
         let (mut streams, mut words) = (vec![], vec![]);
         let mut all = self.tokens.clone();
@@ -488,6 +522,9 @@ impl<'a> Engine<'a> {
             }
             self.mix(t, &layer.mix[0], fresh)?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
+            if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
+                self.w.taps.copy(i * MAXT * N * 4, &self.w.x, t * N * 4)?;
+            }
             self.mixer(t, l)?;
             see(&mut tap, "mixer_out", l, &self.w.last, N)?;
             self.mix(t, &layer.mix[1], false)?;
@@ -507,14 +544,61 @@ impl<'a> Engine<'a> {
         }
         self.mix(t, &self.head.0, fresh)?;
         see(&mut tap, "final", NL, &self.w.x, N)?;
-        let at = |b: &Buffer, n: usize| b.ptr + ((t - 1) * n) as u64;
-        let [q, s] = &self.head.1;
-        let args = [q.ptr, s.ptr, at(&self.w.xq, N), at(&self.w.xs, N / 8), self.w.out.ptr, VOCAB as u64];
-        // SAFETY: dense.rs's parameters, for the last token alone
-        unsafe { self.k.sized[0].dense_2048.launch(640, (256, 1), N * 9 / 8, &args)? };
+        let at = |b: &Buffer, n: usize| b.ptr + ((t - rows) * n) as u64;
+        // SAFETY: both hold `rows` rows from there on
+        unsafe { self.head(at(&self.w.xq, N), at(&self.w.xs, N / 8), rows)? };
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
         self.tokens = all;
-        self.w.out.read_f32(VOCAB)
+        self.kept = t;
+        Ok(())
+    }
+
+    /// Logits of `rows` int8 rows, for `top` or `logits`.
+    ///
+    /// # Safety
+    /// The pointers must be to that many rows and their scales.
+    pub unsafe fn head(&self, xq: u64, xs: u64, rows: usize) -> Result<()> {
+        let [q, s] = &self.head.1;
+        // SAFETY: dense.rs's parameters
+        unsafe { self.k.sized[rows - 1].dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
+    }
+
+    pub fn taps_buffer(&self) -> &Buffer {
+        &self.w.taps
+    }
+
+    /// All logits of the last pass, one row after the other.
+    pub fn logits(&self, rows: usize) -> Result<Vec<f32>> {
+        self.w.out.read_f32(rows * VOCAB)
+    }
+
+    /// The `k` best tokens of each row, best first.
+    pub fn top(&self, rows: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>> {
+        // SAFETY: top.rs's parameters
+        unsafe { self.k.top.launch(rows * LANES / 256, (256, 1), 0, &[self.w.out.ptr, self.w.top.ptr])? };
+        let all = self.w.top.read_f32(rows * 5 * LANES)?;
+        all.chunks_exact(5 * LANES).enumerate().map(|(row, v)| {
+            let pairs = |at: usize| v[at * LANES..][..LANES].iter().zip(&v[(at + 1) * LANES..][..LANES]);
+            let mut best: Vec<(usize, f32)> = pairs(0).chain(pairs(2)).map(|(v, i)| (i.to_bits() as usize, *v)).collect();
+            let by = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+            best.select_nth_unstable_by(k, by);
+            best.truncate(k);
+            best.sort_unstable_by(by);
+            let third = v[4 * LANES..].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if best[k - 1].1 < third {
+                // a lane had three of them
+                let all = self.w.out.read_f32((row + 1) * VOCAB)?;
+                let all = &all[row * VOCAB..];
+                return Ok(crate::reference::top(all, k).into_iter().map(|i| (i, all[i])).collect());
+            }
+            Ok(best)
+        }).collect()
+    }
+
+    /// What the drafter wants to know of the last pass's first `n` tokens: [n][TAPS][N].
+    pub fn taps(&self, n: usize) -> Result<Vec<f32>> {
+        let all = self.w.taps.read_f32(TAPS.len() * MAXT * N)?;
+        Ok((0..n).flat_map(|k| (0..TAPS.len()).flat_map(move |i| (i * MAXT + k) * N..(i * MAXT + k + 1) * N)).map(|i| all[i]).collect())
     }
 }

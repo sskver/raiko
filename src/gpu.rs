@@ -37,6 +37,7 @@ driver! {
     cuMemFree_v2(u64);
     cuMemcpyHtoD_v2(u64, *const c_void, usize);
     cuMemsetD8_v2(u64, u8, usize);
+    cuMemcpyDtoD_v2(u64, u64, usize);
     cuMemcpyDtoH_v2(*mut c_void, u64, usize);
     cuModuleLoadDataEx(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleUnload(Handle);
@@ -196,6 +197,13 @@ impl Buffer {
         let d = &self.gpu.0.driver;
         // SAFETY: in bounds, and the copy is done when the call returns
         d.check(unsafe { (d.cuMemcpyHtoD_v2)(self.ptr + at as u64, v.as_ptr().cast(), n) }, "copying to the GPU")
+    }
+    /// Copies the first `bytes` of another buffer.
+    pub fn copy(&self, at: usize, from: &Buffer, bytes: usize) -> Result<()> {
+        ensure!(at + bytes <= self.bytes && bytes <= from.bytes, "copy past the end of a GPU buffer");
+        let d = &self.gpu.0.driver;
+        // SAFETY: both ranges are inside their buffers
+        d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr, bytes) }, "copying GPU memory")
     }
     pub fn clear(&self) -> Result<()> {
         let d = &self.gpu.0.driver;

@@ -16,7 +16,7 @@ pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     const W: usize = 32;
     let mut acc = [0.0f32; W];
     let (ca, cb) = (a.chunks_exact(W), b.chunks_exact(W));
@@ -29,12 +29,12 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + rest
 }
 
-fn inv_rms(x: &[f32], eps: f32) -> f32 {
+pub fn inv_rms(x: &[f32], eps: f32) -> f32 {
     1.0 / (dot(x, x) / x.len() as f32 + eps).sqrt()
 }
 
 /// Indices of the `k` largest values, largest first; the lower index wins a tie.
-fn top(v: &[f32], k: usize) -> Vec<usize> {
+pub fn top(v: &[f32], k: usize) -> Vec<usize> {
     let mut id: Vec<usize> = (0..v.len()).collect();
     let by = |&a: &usize, &b: &usize| v[b].partial_cmp(&v[a]).unwrap_or(Ordering::Equal).then(a.cmp(&b));
     if k < id.len() {
