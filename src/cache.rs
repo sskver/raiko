@@ -9,8 +9,7 @@ use std::rc::Rc;
 
 use anyhow::{Result, ensure};
 
-use crate::draft::Drafter;
-use crate::engine::{Engine, Part, fit};
+use crate::engine::{Engine, fit};
 use crate::gpu::{Gpu, Place, Store};
 use crate::read;
 
@@ -99,7 +98,7 @@ impl Cache {
     }
 
     /// Takes a snapshot of the conversation on the GPU. Does nothing if there is no room for it.
-    pub fn save(&mut self, e: &Engine, d: Option<&Drafter>, minor: bool) -> Result<()> {
+    pub fn save(&mut self, e: &Engine, minor: bool) -> Result<()> {
         let len = e.tokens.len();
         ensure!(!e.broken, "there is nothing to save after a failed pass");
         self.clock += 1;
@@ -110,7 +109,7 @@ impl Cache {
         }
         let rows = e.token_rows();
         let size: usize = rows.iter().map(|r| r.1 * CHUNK).sum();
-        let parts = parts(e, d, len, e.logged);
+        let parts = e.state(len, e.logged);
         let state_size = parts.iter().map(|p| p.bytes).sum();
         if len.div_ceil(CHUNK) * size + state_size > self.limit {
             // it would push out all others and still not fit
@@ -157,21 +156,18 @@ impl Cache {
     }
 
     /// Gets the GPU to where the most of `prompt` is behind it, and says how much that is. At least a token is left.
-    pub fn resume(&mut self, e: &mut Engine, mut d: Option<&mut Drafter>, prompt: &[usize]) -> Result<usize> {
+    pub fn resume(&mut self, e: &mut Engine, prompt: &[usize]) -> Result<usize> {
         let before = &prompt[..prompt.len() - 1];
         // rows of tokens that were there before a failed pass are still good
         let same = common(&e.tokens, before);
         let best = (0..self.snapshots.len()).filter(|&i| self.snapshots[i].fits(before)).max_by_key(|&i| self.snapshots[i].len);
         let found = best.map_or(0, |i| self.snapshots[i].len);
         // the GPU may be there already
-        if !e.broken && same == e.tokens.len() && same >= found && d.as_ref().is_none_or(|d| d.len() == same) {
+        if !e.broken && same == e.tokens.len() && same >= found {
             return Ok(same);
         }
         let Some(best) = best else {
             e.reset()?;
-            if let Some(d) = d {
-                d.reset();
-            }
             return Ok(0);
         };
         self.clock += 1;
@@ -190,15 +186,12 @@ impl Cache {
             }
         }
         let mut at = 0;
-        for p in parts(e, d.as_deref(), s.len, s.logged) {
+        for p in e.state(s.len, s.logged) {
             s.state.load(at, p.buffer, p.at, p.bytes)?;
             at += p.bytes;
         }
         let (len, logged, chunks) = (s.len, s.logged, s.chunks.clone());
         e.go_to(&prompt[..len], logged);
-        if let Some(d) = &mut d {
-            d.go_to(len);
-        }
         // the chunks it shares may know more tokens than it, of a conversation that went on: `save` finds that out
         let old = std::mem::replace(&mut self.live, chunks);
         self.release(old);
@@ -208,22 +201,19 @@ impl Cache {
 
 /// The shortest way between two snapshots that is worth one.
 const NEAR: usize = 32;
-/// Tokens between two on the way through a long prompt. Each costs about 100 ms, half of it for the drafter's window.
+/// Tokens between two on the way through a long prompt. Each costs about 100 ms.
 const FAR: usize = 15000;
 
 /// Reads what the GPU does not know yet of a prompt, and leaves the logits after it on the GPU. Says how many tokens it
 /// knew. `marks`: places where other prompts may part from this one, in order; snapshots are taken there, or a few
 /// tokens before, where a long pass can end. `slow`: in short passes, as text is written.
 pub fn read_prompt(
-    e: &mut Engine, mut d: Option<&mut Drafter>, mut cache: Option<&mut Cache>, prompt: &[usize], marks: &[usize], slow: bool,
+    e: &mut Engine, mut cache: Option<&mut Cache>, prompt: &[usize], marks: &[usize], slow: bool,
 ) -> Result<usize> {
     let known = match &mut cache {
-        Some(cache) => cache.resume(e, d.as_deref_mut(), prompt)?,
+        Some(cache) => cache.resume(e, prompt)?,
         None => {
             e.reset()?;
-            if let Some(d) = &mut d {
-                d.reset();
-            }
             0
         }
     };
@@ -238,21 +228,10 @@ pub fn read_prompt(
         let tokens = &prompt[at..at + taken];
         if n > 0 { e.read(tokens, None)? } else { e.forward(tokens, 1, None, None)? }
         at += taken;
-        if let Some(d) = &mut d {
-            // a snapshot wants the drafter to know all of its window
-            if n > 0 { d.context_long(e, n, if save { 0 } else { prompt.len() - at })? } else { d.context(e, taken)? }
-        }
         if let Some(cache) = cache.as_deref_mut().filter(|_| save) {
-            cache.save(e, d.as_deref(), !there)?;
+            cache.save(e, !there)?;
             last = at;
         }
     }
     Ok(known)
-}
-
-/// All of a state, in the order it is saved.
-fn parts<'a>(e: &'a Engine, d: Option<&'a Drafter>, len: usize, logged: usize) -> Vec<Part<'a>> {
-    let mut parts = e.state(len, logged);
-    parts.extend(d.into_iter().flat_map(|d| d.state()));
-    parts
 }

@@ -10,8 +10,7 @@ use anyhow::{Result, ensure};
 use half::bf16;
 use rayon::prelude::*;
 
-use crate::dflash::{GROUPS, convolve, matmul, norm};
-use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, SPINE_CORE, SPINE_PICKS as BRIDGE_PICKS, SPINE_ROWS as ROWS, VOCAB, spine_head};
+use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, SPINE_CORE, SPINE_GROUP as GROUP, SPINE_GROUPS as GROUPS, SPINE_PICKS as BRIDGE_PICKS, SPINE_ROWS as ROWS, VOCAB, spine_head};
 use crate::reference::{Reference, dot, inv_rms, sigmoid, silu, top};
 use crate::tensors::Tensors;
 
@@ -53,6 +52,36 @@ pub struct SpineReference<'a> {
     core: Vec<usize>,
     core_head: Vec<f32>,
     core_embed: Vec<f32>,
+}
+
+/// RMS norm of every row, as long as `weight`.
+fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
+    let row = |x: &[f32]| {
+        let r = inv_rms(x, EPS);
+        x.iter().zip(weight).map(|(x, w)| x * w * r).collect::<Vec<_>>()
+    };
+    x.chunks_exact(weight.len()).flat_map(row).collect()
+}
+
+/// Every row of x times a matrix.
+fn matmul(w: &[f32], x: &[f32], width: usize) -> Vec<f32> {
+    let (rows, t) = (w.len() / width, x.len() / width);
+    let mut y = vec![0.0; rows * t];
+    let by_row: Vec<Vec<f32>> = w.par_chunks_exact(width).with_min_len(16).map(|w| x.chunks_exact(width).map(|x| dot(w, x)).collect()).collect();
+    for (r, v) in by_row.iter().enumerate() {
+        v.iter().enumerate().for_each(|(k, v)| y[k * rows + r] = *v);
+    }
+    y
+}
+
+/// Each row and the one before it, weighted: `base` a value and tap, `dynamic` [row][..] a group and tap.
+fn convolve(x: &[f32], dynamic: &[f32], from: usize, base: &[f32]) -> Vec<f32> {
+    let value = |i: usize| {
+        let (row, c) = (i / N, i % N);
+        let tap = |tap: usize| base[tap * N + c] + dynamic[row * 4 * GROUPS + from + tap * GROUPS + c / GROUP];
+        x[i] * tap(0) + if row > 0 { x[i - N] * tap(1) } else { 0.0 }
+    };
+    (0..x.len()).map(value).collect()
 }
 
 fn softmax(x: &[f32]) -> Vec<f32> {

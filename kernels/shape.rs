@@ -45,26 +45,6 @@ pub const NGRAM_ROWS: usize = D + N;
 /// Experts of a token, the shared one included.
 pub const PICKS: usize = TOPK + 1;
 
-// ---- the drafter, DFlash 2 ----
-
-pub const DRAFT_LAYERS: usize = 5;
-/// Layers of the big model it looks at.
-pub const DRAFT_TAPS: usize = 5;
-pub const DRAFT_HEADS: usize = 16;
-pub const DRAFT_KV: usize = 2;
-pub const DRAFT_HD: usize = 128;
-pub const DRAFT_FF: usize = 3 * N;
-/// The last real token and the seven to come.
-pub const DRAFT_BLOCK: usize = 8;
-/// Tokens it looks back.
-pub const DRAFT_WINDOW: usize = 2048;
-/// Values that share a dynamic convolution weight, and how many such groups there are.
-pub const DRAFT_GROUP: usize = 16;
-pub const DRAFT_GROUPS: usize = N / DRAFT_GROUP;
-/// Slots of its ring that one GPU block looks at, and blocks for a key/value head: the last has the draft's own rows.
-pub const DRAFT_KEYS: usize = 128;
-pub const DRAFT_SHARES: usize = DRAFT_WINDOW / DRAFT_KEYS + 1;
-
 // ---- how raiko works ----
 
 /// Tokens a short pass can take.
@@ -86,6 +66,9 @@ pub const PLAN: usize = 4;
 pub const ROUTE_BLOCKS: usize = NEXP / 8 + 1 + FF / 8;
 /// DSpine 2: the tokens it drafts, those its bridges choose from, and how many of them count.
 pub const SPINE_ROWS: usize = 7;
+/// Values that share a weight of its small convolutions, and how many such groups there are.
+pub const SPINE_GROUP: usize = 16;
+pub const SPINE_GROUPS: usize = N / SPINE_GROUP;
 pub const SPINE_CORE: usize = 8192;
 pub const SPINE_PICKS: usize = 16;
 /// Tokens its last part chooses from, how many of those a draft can come from, and the numbers it leaves of each draft.

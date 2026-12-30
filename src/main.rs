@@ -2,8 +2,6 @@ mod bench;
 mod cache;
 mod check;
 mod copy;
-mod dflash;
-mod draft;
 mod dspine;
 mod engine;
 mod gguf;
@@ -29,8 +27,6 @@ use anyhow::{Context, Result, bail};
 
 use cache::Cache;
 use copy::Copies;
-use dflash::{DraftModel, DraftReference};
-use draft::Drafter;
 use engine::Engine;
 use gpu::{Gpu, Place};
 use model::Model;
@@ -41,18 +37,18 @@ use reference::Reference;
 const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
-raiko run MODEL IDS [-n N] [-d DRAFTER | --spine DSPINE2] [-s SURE] [-g GPU] [--temp T] [--top-p P] [--top-k K] [--seed S]
+raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P] [--top-k K] [--seed S]
                [--drafts drawn|likeliest] [--endless yes] [--slow yes] [--copy no]
                                       text on the GPU, for one or more prompts (IDS:IDS, IDS: numbers
-                                      with commas, or @FILE); DRAFTER: a DFlash 2
-                                      model.safetensors; SURE: how likely a draft must be right to be tried
+                                      with commas, or @FILE); DRAFTER: the
+                                      model.safetensors of DSpine 2; SURE: how likely a draft must be right to be tried
 all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-r TOKENS], how
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
-raiko test MODEL [-d DRAFTER] [--spine DSPINE2] [--truth FILE] [-g GPU]
+raiko test MODEL [-d DRAFTER] [--truth FILE] [-g GPU]
                                       all of the checks below, about two minutes; for after every change
-raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
+raiko check MODEL IDS [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
 raiko judge MODEL IDS [--truth FILE] [-g GPU]
@@ -63,16 +59,17 @@ raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS] [--noise PART]
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko pairs MODEL IDS, raiko chunks MODEL IDS
                                       compare the kernels for many tokens with those for one, and with f64
-raiko passes MODEL IDS [--spine DSPINE2]
+raiko passes MODEL IDS [-d DRAFTER]
                                       what the passes that write text spend their time on, or what its drafts do
-raiko walk MODEL TEXTS [-d DRAFTER] [--spine DSPINE2]
+raiko walk MODEL TEXTS -d DRAFTER
                                       drafts at every token of texts that the model wrote, each the prompt's length and then
                                       all tokens, for walk.py: what a way to use drafts is worth, the same every time
-raiko live MODEL IDS --spine DRAFTER   what DSpine 2 is told after wrong drafts, against a run without any
+raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
+raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects that to cost drafts
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
-raiko lab [-g GPU] [-k limits|tile|attention|small|graph|copy]       experiments that need no model, see LAB.md
+raiko lab [-g GPU] [-k limits|tile|attention|small|switch|copy]       experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
@@ -91,9 +88,8 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "walk" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "walk" | "spoil" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
-            let mut spined = None;
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
@@ -121,7 +117,6 @@ fn main() -> Result<()> {
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = Some(v.parse().context("-s")?),
                     ["-t", v] => sizes = numbers(v)?,
-                    ["--spine", v] => spined = Some(*v),
                     _ => bail!("{USAGE}"),
                 }
             }
@@ -132,17 +127,11 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, context, keep, most)?;
             e.laps = profile.then(Default::default);
-            let mut spine = None;
-            if let Some(path) = spined {
-                e.take_notes()?;
-                spine = Some(Spine::new(&gpu, &tensors::Tensors::open(path)?, &m, true)?);
-            }
-            let file = drafter.map(DraftModel::open).transpose()?;
-            let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
+            let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, place, (room * 1e9) as usize));
             if cmd == "cache" {
-                return check::cache(&mut e, &mut drafter, &prompts, place);
+                return check::cache(&mut e, spine.as_ref(), &prompts, place);
             }
             if cmd == "read" {
                 return prompts.iter().try_for_each(|p| check::read(&mut e, p));
@@ -150,8 +139,9 @@ fn main() -> Result<()> {
             if let (Some(spine), "live") = (&spine, cmd) {
                 return check::live(&mut e, spine, ids);
             }
-            if cmd == "walk" {
-                return check::walk(&mut e, (drafter.as_mut(), spine.as_ref()), &prompts);
+            if let ("walk" | "spoil", spine) = (cmd, &spine) {
+                let spine = spine.as_ref().context("this needs -d DRAFTER")?;
+                return if cmd == "walk" { check::walk(&mut e, spine, &prompts) } else { check::spoil(&mut e, spine, &prompts) };
             }
             if cmd == "passes" {
                 if let Some(spine) = &spine {
@@ -175,23 +165,19 @@ fn main() -> Result<()> {
                 let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy };
                 let (mut tokens, mut time) = (0, 0.0);
                 for prompt in &prompts {
-                    let (n, t) = generate(&mut e, &m, prompt, &mut o, (&mut drafter, &spine), &mut cache)?;
+                    let (n, t) = generate(&mut e, &m, prompt, &mut o, spine.as_ref(), &mut cache)?;
                     tokens += n;
                     time += t;
                 }
                 eprintln!("all: wrote {tokens} at {:.1} tok/s", tokens as f64 / time);
                 return Ok(());
             }
-            if let (Some(gpu), Some(file)) = (&mut drafter, &file) {
-                return check::drafts(&mut e, gpu, &mut DraftReference::new(file, &m)?, ids, &sizes);
-            }
             check::run(&mut e, &m, ids, &sizes)
         }
         ["test", path, ref rest @ ..] => {
-            let (mut gpu, mut drafter, mut known, mut spined) = (0, None, None, None);
+            let (mut gpu, mut drafter, mut known) = (0, None, None);
             for o in rest.chunks(2) {
                 match o {
-                    ["--spine", v] => spined = Some(*v),
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
                     ["--truth", v] => known = Some(*v),
@@ -201,14 +187,8 @@ fn main() -> Result<()> {
             let m = Model::open(path)?;
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST)?;
-            let file = drafter.map(DraftModel::open).transpose()?;
-            let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
-            let mut spine = None;
-            if let Some(path) = spined {
-                e.take_notes()?;
-                spine = Some(Spine::new(&gpu, &tensors::Tensors::open(path)?, &m, true)?);
-            }
-            check::all(&mut e, &m, &mut drafter, file.as_ref(), known, spine.as_ref())
+            let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
+            check::all(&mut e, &m, known, spine.as_ref())
         }
         ["spine", path, file, ref cases @ ..] => {
             let m = Model::open(path)?;
@@ -268,6 +248,11 @@ fn main() -> Result<()> {
     }
 }
 
+fn open_drafter<'a>(e: &mut Engine, m: &'a Model, path: &str) -> Result<Spine<'a>> {
+    e.take_notes()?;
+    Spine::new(&e.gpu, &tensors::Tensors::open(path)?, m, true)
+}
+
 /// Numbers with commas between them, or @FILE with those.
 fn numbers(s: &str) -> Result<Vec<usize>> {
     if let Some(path) = s.strip_prefix('@') {
@@ -279,6 +264,9 @@ fn numbers(s: &str) -> Result<Vec<usize>> {
 /// Tokens at the end of a prompt that start the answer. Clients may leave out what the answer began with (its thoughts), so
 /// the next prompt may only be the same up to here.
 const ANSWER: usize = 5;
+
+/// Drafts end where all of them together are kept less often. Between 0.2 and 0.4 it hardly matters.
+const LEAST: f32 = 0.3;
 
 struct Options {
     n: usize,
@@ -295,12 +283,12 @@ struct Options {
     copy: bool,
 }
 
-fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, (drafter, spine): (&mut Option<Drafter>, &Option<Spine>), cache: &mut Option<Cache>) -> Result<(usize, f64)> {
+fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine: Option<&Spine>, cache: &mut Option<Cache>) -> Result<(usize, f64)> {
     let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
     let picks = o.sampler.top_k.max(1);
     let start = Instant::now();
     let marks = [prompt.len().saturating_sub(ANSWER)];
-    let known = cache::read_prompt(e, drafter.as_mut(), cache.as_mut(), prompt, &marks, o.slow)?;
+    let known = cache::read_prompt(e, cache.as_mut(), prompt, &marks, o.slow)?;
     if let Some(laps) = &e.laps {
         let (_, mut sums) = laps.take();
         sums.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -319,7 +307,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, (draft
         c.extend(&out);
         c
     });
-    let (mut usual, mut copied) = (if drafter.is_some() || spine.is_some() { 2.0 } else { 0.5 }, (0, 0, 0));
+    let (mut usual, mut copied) = (if spine.is_some() { 2.0 } else { 0.5 }, (0, 0, 0));
     while out.len() < o.n && (o.endless || !out.contains(&end)) {
         let pass = Instant::now();
         let anchor = out[out.len() - 1];
@@ -329,19 +317,9 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, (draft
         if !copy {
             drafts.clear();
         }
-        if !copy && (drafter.is_some() || spine.is_some()) {
-            drafts = match (drafter.as_ref(), spine) {
-                (_, Some(s)) => s.drafts(e, anchor, How { sampler: &mut o.sampler, likeliest: o.likeliest, least: o.sure.unwrap_or(0.3), told: &[] })?,
-                (Some(d), _) => d.draft(e, anchor, &mut o.sampler, o.likeliest, &[])?,
-                _ => vec![],
-            };
-            // DSpine 2 ends them itself. This must not look at what was drawn, or the drafts would change the odds
-            let (mut chance, least) = (1.0, if spine.is_some() { 0.0 } else { o.sure.unwrap_or(0.35) });
-            let likely = |d: &&sample::Draft| {
-                chance *= d.sure;
-                chance >= least
-            };
-            drafts.truncate(drafts.iter().take_while(likely).count());
+        if let Some(s) = spine.filter(|_| !copy) {
+            let least = o.sure.unwrap_or(LEAST);
+            drafts = s.drafts(e, anchor, How { sampler: &mut o.sampler, likeliest: o.likeliest, least, told: &[] })?;
             drafting += pass.elapsed().as_secs_f64();
         }
         let tokens: Vec<usize> = std::iter::once(anchor).chain(drafts.iter().map(|d| d.token)).collect();
@@ -353,13 +331,10 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, (draft
             new.truncate(i + 1);
         }
         e.keep(new.len());
-        if let Some(d) = drafter {
-            d.context(e, new.len())?;
-        }
         let right = new.iter().zip(&drafts).take_while(|(a, b)| **a == b.token).count();
         if copy {
             copied = (copied.0 + 1, copied.1 + drafts.len(), copied.2 + right);
-        } else if drafter.is_some() || spine.is_some() {
+        } else if spine.is_some() {
             usual += (right as f32 - usual) * 0.05;
         }
         if let Some(c) = &mut copies {
@@ -376,7 +351,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, (draft
     let mut kept_note = String::new();
     if let Some(cache) = cache {
         let start = Instant::now();
-        cache.save(e, drafter.as_ref(), false)?;
+        cache.save(e, false)?;
         let (n, size, ms) = (cache.snapshots(), cache.taken as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);
         kept_note = format!("; knew {known}; cache: {n} snapshots, {size:.2} GB, {ms:.1} ms for the last");
     }

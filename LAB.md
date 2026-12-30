@@ -351,6 +351,14 @@ So the inputs are right, and 4 bits cost at most some 2%. The texts are raiko's,
 7 drafts, the first 400 to 500 tokens of each answer: GSM8K 5.48 (10 prompts), MT-Bench (40) 3.26 thinking and 3.04 not. Tencent reports
 5.76 (math) and 3.96 (chat), counted at fixed places; writing gives some 10% less.
 
+**Only DSpine2.** incoai's DFlash2 is out of raiko (the last commit with it: 507d952), and with it the copies of its inputs: 30.2 ->
+29.9 GB at the peak, 10 of 10 texts the same. What is to beat stays: 253 / 225 / 313 / 245 tok/s for agent / chat / edit / 16K, with
+a table, from `raiko walk`.
+
+**Each input broken on purpose** is a check of its own now (`raiko spoil`, in `raiko test`), on the GPU's drafter with the 6 chat
+texts of testdata/chat.txt, 402 places: old hidden -4%, old taps -20%, old last inputs -17%, those reversed -9%, the two states
+swapped -15%, the keys of another layer -29%, its values -58%. Less than 1% is an error.
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.
@@ -373,6 +381,32 @@ ms a pass at 5K tokens. Memory: the bytes a kernel has to read (and write) at 88
 | the rest | 53 | 0.55 | | 0.83 | | |
 | all, watched | 375 | 8.34 | 3.7 | 19.5 | 6.8 | |
 | the pass as it is | | 7.67 | | 18.9 | | |
+
+### Again on 30 December, at 3 and 4 tokens
+
+Most rounds in chat have few drafts. ms a pass at 5K tokens, by what is over the reading at 4 tokens; `raiko passes` prints it. 8, 21.6
+and 27 different experts in a layer. Uploads and the rest are left out: 0.1 ms.
+
+| | launches | 1 token | reading | over | 3 tokens | reading | over | 4 tokens | reading | over |
+|---|---|---|---|---|---|---|---|---|---|---|
+| mix | 81 | 1.39 | 0.42 | 0.97 | 1.70 | 0.44 | 1.27 | 1.77 | 0.44 | **1.33** |
+| route | 40 | 0.65 | 0.15 | 0.50 | 0.76 | 0.15 | 0.61 | 0.82 | 0.15 | **0.67** |
+| attention: attend | 10 | 0.44 | 0.05 | 0.39 | 0.81 | 0.14 | 0.67 | 0.85 | 0.19 | **0.66** |
+| experts' down | 40 | 0.66 | 0.35 | 0.31 | 1.42 | 0.86 | 0.56 | 1.64 | 1.06 | 0.59 |
+| experts' gate and up | 40 | 0.85 | 0.48 | 0.37 | 1.84 | 1.31 | 0.53 | 2.21 | 1.63 | 0.58 |
+| matrices of 4096 inputs | 40 | 0.81 | 0.41 | 0.40 | 0.91 | 0.41 | 0.50 | 0.94 | 0.41 | 0.53 |
+| matrices of 2048 inputs | 40 | 1.45 | 1.14 | 0.31 | 1.58 | 1.14 | 0.44 | 1.66 | 1.14 | 0.52 |
+| recurrent | 30 | 0.38 | 0.09 | 0.30 | 0.47 | 0.09 | 0.38 | 0.50 | 0.09 | 0.41 |
+| choosing blocks | 20 | 0.24 | 0.00 | 0.23 | 0.26 | 0.00 | 0.25 | 0.26 | 0.00 | 0.25 |
+| the head | 1 | 0.65 | 0.61 | 0.04 | 0.69 | 0.61 | 0.08 | 0.71 | 0.61 | 0.10 |
+| all, watched | 381 | 7.86 | 3.77 | 4.09 | 10.85 | 5.21 | 5.63 | 11.83 | 5.79 | 6.04 |
+| the pass as it is | | 7.19 | | | 10.13 | | | 11.16 | | |
+
+### Going from one kernel to another costs nothing (`raiko lab -k switch`)
+
+100 launches in a row, two or three kernels in turn against the mean of each alone, with shares of the L1 for shared memory from 1 to
+48 KB, the same or different: -0.10 to +0.09 us a launch, for launches of 2 to 50 us (once +0.87 of 47). So neither the order of the
+kernels nor their shared memory explains why real launches gained nothing from CUDA graphs.
 
 ### route and down, evened out
 

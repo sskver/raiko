@@ -135,8 +135,6 @@ pub struct Work {
     top: Buffer,
     /// where `top` lands: new memory for it each time would take longer than the copy
     landing: RefCell<Store>,
-    /// inputs of the layers the drafter looks at: [TAPS][WIDE][N]
-    taps: Buffer,
 }
 
 /// Sees each layer's results: name, layer, values for every token of the pass.
@@ -485,7 +483,6 @@ impl<'a> Engine<'a> {
             out: floats(VOCAB)?,
             top: floats(5 * LANES)?,
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
-            taps: floats(TAPS.len() * N)?,
         };
         Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, spy: None, laps: None })
     }
@@ -746,6 +743,31 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// For checks: the bytes of memory that all launches of a kernel in a pass of `t` tokens have to read, if the layers use so
+    /// many experts each. Nothing for those that only read what others have just made.
+    pub fn reads(&self, kernel: &str, t: usize, used: &[usize]) -> usize {
+        let whole = |b: &[Buffer]| b.iter().map(|b| b.bytes).sum::<usize>();
+        // a part of the experts, for each layer
+        let experts = |of: &dyn Fn(&Layer) -> usize| self.layers.iter().zip(used).map(|(l, n)| of(l) / NEXP * n).sum();
+        let mixers = |recurrent: &dyn Fn(&Mixer) -> usize| self.layers.iter().map(|l| recurrent(&l.mixer)).sum::<usize>();
+        let len = self.tokens.len();
+        match kernel {
+            "head" => whole(&self.head.1),
+            "dense_2048" => mixers(&|m| match m { Mixer::Recurrent { input, .. } | Mixer::Attention { input, .. } => whole(input) }),
+            "dense_4096" => mixers(&|m| match m { Mixer::Recurrent { output, .. } | Mixer::Attention { output, .. } => whole(output) }),
+            "exact" => self.ngram.input.bytes + mixers(&|m| if let Mixer::Attention { index, .. } = m { index.bytes } else { 0 }),
+            // and the streams, which it also writes
+            "mix" => (2 * self.layers.len() + 1) * (D * 4 * t * 2) + self.layers.iter().flat_map(|l| &l.mix).chain([&self.head.0]).map(|m| whole(&m.0[..5])).sum::<usize>(),
+            "recurrent" => mixers(&|m| if let Mixer::Recurrent { state, rest, .. } = m { state.bytes + whole(rest) } else { 0 }),
+            "attention_attend" => mixers(&|m| if let Mixer::Attention { .. } = m { t * len.min(self.keep * POOL) * NKV * HD * 4 } else { 0 }),
+            "choose_score" => mixers(&|m| if let Mixer::Attention { .. } = m { len / POOL * IXD * 2 } else { 0 }),
+            "route" => self.layers.iter().map(|l| l.router.bytes + whole(&l.shared_gate_up)).sum(),
+            "gate_up" => experts(&|l| whole(&l.gate_up.0)),
+            "down" => experts(&|l| whole(&l.down.0)) + self.layers.iter().map(|l| whole(&l.shared_down)).sum::<usize>(),
+            _ => 0,
+        }
+    }
+
     /// The experts `route` chose, TOPK a token.
     fn picks(&self, t: usize) -> Result<Vec<f32>> {
         let plan: Vec<i32> = self.w.plan.read_f32(PLAN + WIDE * TOPK * (1 + WIDE))?.iter().map(|v| v.to_bits() as i32).collect();
@@ -824,9 +846,6 @@ impl<'a> Engine<'a> {
             self.mix(t, &layer.mix[0], fresh)?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
             self.note(l, false, &self.w.x, self.tokens.len(), t)?;
-            if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
-                self.w.taps.copy(i * WIDE * N * 4, &self.w.x, t * N * 4)?;
-            }
             self.mixer(t, l)?;
             self.note(l, true, &self.w.iq, self.tokens.len(), t)?;
             see(&mut tap, "mixer_out", l, &self.w.last, N)?;
@@ -875,10 +894,6 @@ impl<'a> Engine<'a> {
         &self.head.1
     }
 
-    pub fn taps_buffer(&self) -> &Buffer {
-        &self.w.taps
-    }
-
     /// All logits of the last pass, one row after the other.
     pub fn logits(&self, rows: usize) -> Result<Vec<f32>> {
         self.w.out.read_f32(rows * VOCAB)
@@ -901,12 +916,6 @@ impl<'a> Engine<'a> {
             }
             Ok(best)
         }).collect()
-    }
-
-    /// What the drafter wants to know of the last pass's first `n` tokens: [n][TAPS][N].
-    pub fn taps(&self, n: usize) -> Result<Vec<f32>> {
-        let all = self.w.taps.read_f32(TAPS.len() * WIDE * N)?;
-        Ok((0..n).flat_map(|k| (0..TAPS.len()).flat_map(move |i| (i * WIDE + k) * N..(i * WIDE + k + 1) * N)).map(|i| all[i]).collect())
     }
 }
 

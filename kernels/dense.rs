@@ -127,7 +127,6 @@ dense! {
     dense_4096_8: 8, 1, 8, false;
     dense_4096_16: 8, 1, 16, false;
     dense_6144_7: 12, 1, 7, false;
-    dense_6144_8: 12, 1, 8, false;
     dense_8192_1: 16, 1, 1, false;
     dense_8192_2: 16, 1, 2, false;
     dense_8192_3: 16, 1, 3, false;

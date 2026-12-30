@@ -2,7 +2,7 @@
 //! drafts. The matrices are int8 and go through dense.rs, so each step leaves its result as int8 (32 values share a scale) where
 //! a matrix comes next. The recurrent part is recurrent.rs with other weights.
 
-use crate::shape::{DRAFT_GROUP as GROUP, DRAFT_GROUPS as GROUPS, HD, LANES, N, NKV, NQH, NROT, POOL, SPINE_BEST as BEST, SPINE_CANDIDATES as CANDIDATES, SPINE_CORE as CORE, SPINE_OUT as OUT, SPINE_PICKS as PICKS, SPINE_ROWS as ROWS, SPINE_SURE as SURE};
+use crate::shape::{HD, LANES, N, NKV, NQH, NROT, POOL, SPINE_BEST as BEST, SPINE_CANDIDATES as CANDIDATES, SPINE_CORE as CORE, SPINE_GROUP as GROUP, SPINE_GROUPS as GROUPS, SPINE_OUT as OUT, SPINE_PICKS as PICKS, SPINE_ROWS as ROWS, SPINE_SURE as SURE};
 use crate::tensor::*;
 use crate::volta::*;
 
@@ -294,6 +294,23 @@ unsafe fn convolve(now: f32, before: f32, d: *const f32, base: *const f32, row: 
         let d = d.add(row * 4 * GROUPS + c / GROUP);
         let v = now * (load_f32(base.add(c)) + load_f32(d));
         if row > 0 { fma(before, load_f32(base.add(N + c)) + load_f32(d.add(GROUPS)), v) } else { v }
+    }
+}
+
+/// The RMS norm of rows, in floats and as int8. Grid rows, block 1024, 128 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_norm_q(h: *const f32, gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32) {
+    unsafe {
+        let at = |i: usize| block() * N + i * 1024 + thread();
+        let v = [load_f32(h.add(at(0))), load_f32(h.add(at(1)))];
+        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let mut i = 0;
+        while i < 2 {
+            let v = v[i] * r * load_f32(gamma.add(i * 1024 + thread()));
+            store_if(true, x.add(at(i)), v);
+            store_quantized(v, xq, xs, at(i));
+            i += 1;
+        }
     }
 }
 

@@ -56,6 +56,24 @@ pub struct How<'a> {
     pub told: &'a [usize],
 }
 
+/// What `Spine::spoil` can break: old is of 5 tokens before, and others are the model's other layers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spoil {
+    Nothing,
+    OldHidden,
+    OldTaps,
+    OldInputs,
+    InputsReversed,
+    StatesSwapped,
+    KeysOfOthers,
+    ValuesOfOthers,
+}
+impl Spoil {
+    pub const ALL: [Self; 8] = [
+        Self::Nothing, Self::OldHidden, Self::OldTaps, Self::OldInputs, Self::InputsReversed, Self::StatesSwapped, Self::KeysOfOthers, Self::ValuesOfOthers,
+    ];
+}
+
 /// Where the engine has what is not copied, and how much of it counts.
 pub struct Inputs {
     /// of the anchor's embedding
@@ -157,7 +175,7 @@ impl<'a> Spine<'a> {
         let mut k = HashMap::new();
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
-            "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "draft_norm",
+            "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
             "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_7", "coarse_6144_7",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
@@ -409,6 +427,43 @@ impl<'a> Spine<'a> {
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
         Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged })
     }
+    /// For checks: makes something of what `look` has found wrong.
+    pub fn spoil(&self, e: &Engine, seen: &mut Inputs, what: Spoil) -> Result<()> {
+        const BACK: usize = 5;
+        let notes = e.notes.as_ref().context("nobody takes notes")?;
+        let old = seen.len.checked_sub(1 + BACK + 3).context("a longer text")? + 2;
+        let six = |i: usize, spot: Spot| {
+            let (ring, at, row) = notes.row(spot, old);
+            self.b["six"].copy_part(i * row, ring, at, row)
+        };
+        let three = |of: &dyn Fn(usize) -> usize| -> Result<()> {
+            for (i, ten) in TENS.iter().enumerate() {
+                for k in 0..3 {
+                    let to = [self.b[ten[0]].ptr + (k * N) as u64, self.b[ten[1]].ptr + (k * N / 8) as u64];
+                    let (ring, at, _) = notes.row(Spot::State(i), of(k));
+                    self.round(ring.ptr + at as u64, 0, 0.0, to, N)?;
+                }
+            }
+            Ok(())
+        };
+        match what {
+            Spoil::Nothing => {}
+            Spoil::OldHidden => six(TAPS.len(), Spot::Hidden)?,
+            Spoil::OldTaps => (0..TAPS.len()).try_for_each(|i| six(i, Spot::Tap(i)))?,
+            Spoil::OldInputs => three(&|k| old + k - 2)?,
+            Spoil::InputsReversed => three(&|k| seen.len - 1 - k)?,
+            Spoil::StatesSwapped => seen.states.swap(0, 1),
+            Spoil::KeysOfOthers => {
+                let first = seen.kv[0][0];
+                (0..LAYERS).for_each(|l| seen.kv[l][0] = seen.kv.get(l + 1).map_or(first, |kv| kv[0]));
+            }
+            Spoil::ValuesOfOthers => {
+                let first = seen.kv[0][1];
+                (0..LAYERS).for_each(|l| seen.kv[l][1] = seen.kv.get(l + 1).map_or(first, |kv| kv[1]));
+            }
+        }
+        Ok(())
+    }
     /// For checks: all that `look` has copied or chosen, by name.
     pub fn given(&self, seen: &Inputs) -> Result<Vec<(String, Vec<u32>)>> {
         self.gpu.sync()?;
@@ -445,7 +500,7 @@ impl<'a> Spine<'a> {
         };
         const ALL: usize = ROWS * N;
         self.start(seen, &mut tap)?;
-        self.run("draft_norm", ROWS, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q", ROWS, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
         for (l, layer) in self.layers.iter().enumerate() {
             look(&mut tap, &format!("h_in{l}"), "h", ALL)?;
             let begin = |half: &Half| -> Result<()> {
@@ -475,7 +530,7 @@ impl<'a> Spine<'a> {
             end(&layer.attention, [b("y"), b("y2"), third], 0, &layer.mlp.norm)?;
             if let Some(bridge) = l.checked_sub(LAYERS - self.bridges.len()).map(|n| &self.bridges[n]) {
                 self.bridge(bridge)?;
-                self.run("draft_norm", ROWS, 1024, 128, &[b("h"), layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
+                self.run("spine_norm_q", ROWS, 1024, 128, &[b("h"), layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
             }
             look(&mut tap, &format!("h_mid{l}"), "h", ALL)?;
 
@@ -495,7 +550,7 @@ impl<'a> Spine<'a> {
         self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens")])?;
 
         // the last part: a token depends on the one before
-        self.run("draft_norm", ROWS, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
+        self.run("spine_norm_q", ROWS, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
         self.dense(&self.tail[0], ROWS, c, N, b("rows"))?;
         let greedy = likeliest || sampler.temperature <= 0.0;
         let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
@@ -572,7 +627,7 @@ impl<'a> Spine<'a> {
         self.plain("context_proj.weight", "", b("six"), b("base"), 6 * N)?;
         self.run("spine_context", 5 * 8, 256, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
         let [q, s] = [b("tq"), b("ts")];
-        self.run("draft_norm", LAYERS, 1024, 128, &[b("t1"), w("context_norm.weight"), b("t2"), q, s])?;
+        self.run("spine_norm_q", LAYERS, 1024, 128, &[b("t1"), w("context_norm.weight"), b("t2"), q, s])?;
         for (l, layer) in self.layers.iter().enumerate() {
             self.dense(&layer.inject, 1, [q + (l * N) as u64, s + (l * N / 8) as u64], N, self.at("contexts", l * N))?;
         }
@@ -626,7 +681,7 @@ impl<'a> Spine<'a> {
         let b = |name: &str| self.b[name].ptr;
         let (x, t) = ([b("xq"), b("xs")], [b("tq"), b("ts")]);
         const ASK: usize = ROWS - 1;
-        self.run("draft_norm", ASK, 1024, 128, &[b("h"), w.norms[0].ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q", ASK, 1024, 128, &[b("h"), w.norms[0].ptr, b("x"), x[0], x[1]])?;
         self.dense(&w.read, ASK, x, N, b("t1"))?;
         self.run("spine_gate_q", ASK * NARROW / 256, 256, 0, &[b("t1"), 2 * NARROW as u64, NARROW as u64, 1, t[0], t[1]])?;
         self.dense(&w.read_up, ASK, t, NARROW, b("t2"))?;
@@ -634,8 +689,8 @@ impl<'a> Spine<'a> {
         self.dense(&self.core_head, ASK, x, N, b("rows"))?;
         self.b["y3"].copy(0, &self.b["raw"], N * 4)?;
         self.run("spine_guess", ASK, 256, 160, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
-        self.run("draft_norm", ROWS, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
-        self.run("draft_norm", ROWS, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q", ROWS, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
+        self.run("spine_norm_q", ROWS, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
         self.dense(&self.ask[0], ROWS, x, N, b("turned_q"))?;
         self.dense(&self.ask[1], ROWS, t, N, b("turned_k"))?;
         self.dense(&self.ask[2], ROWS, t, N, b("t1"))?;

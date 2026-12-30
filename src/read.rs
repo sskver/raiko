@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
-use crate::dflash::TAPS;
 use crate::engine::*;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
@@ -79,7 +78,6 @@ pub struct Work {
     all: Buffer,
     index: Buffer,
     tasks: Buffer,
-    pub taps: Buffer,
     /// embeddings and n-gram values on their way to the GPU, and picks on their way back
     embeds: RefCell<Store>,
     words: RefCell<Store>,
@@ -155,7 +153,6 @@ impl Work {
             all: floats(1)?,
             index: floats(TOPK)?,
             tasks: gpu.zeros(tasks * 12)?,
-            taps: floats(TAPS.len() * N)?,
             embeds: RefCell::new(gpu.store(Place::Ram, most * N * 4)?),
             words: RefCell::new(gpu.store(Place::Ram, most * N * 2)?),
             picked: RefCell::new(gpu.store(Place::Ram, most * TOPK * 4)?),
@@ -457,9 +454,6 @@ impl Engine<'_> {
                 self.read_mix(t, &layer.mix[0], write && l != self.m.ngram_layer)?;
                 see("mixer_in", l, &s.x, t)?;
                 self.note(l, false, &s.x, self.tokens.len(), t)?;
-                if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
-                    s.taps.copy(i * s.most * N * 4, &s.x, t * N * 4)?;
-                }
                 t = self.read_mixer(t, l, last_only && l + 1 == self.layers.len())?;
                 self.note(l, true, &s.iq, before + tokens.len() - t, t)?;
                 self.lap("mixer out")?;

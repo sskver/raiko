@@ -23,6 +23,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     if only.is_none_or(|o| o == "small") {
         small(gpu)?;
     }
+    if only.is_none_or(|o| o == "switch") {
+        switch(gpu)?;
+    }
     if only.is_none_or(|o| o == "copy") {
         copy(gpu)?;
     }
@@ -37,6 +40,49 @@ fn best(gpu: &Gpu, run: impl Fn() -> Result<()>) -> Result<f32> {
         time = time.min(gpu.time(&run)?);
     }
     Ok(time)
+}
+
+/// Does going from one kernel to another take time, or from one share of the L1 for shared memory to another?
+fn switch(gpu: &Gpu) -> Result<()> {
+    const LAUNCHES: usize = 100;
+    let out = gpu.zeros(4096)?;
+    let module = &gpu.module(PTX, Some(168))?;
+    let kernels = [module.kernel("lab_float")?, module.kernel("lab_int8")?, module.kernel("lab_tensor_4")?];
+    // the middle of 15, in us a launch, for launches that take turns: (kernel, KB of shared memory)
+    let time = |turns: &[(usize, usize)], blocks: usize, n: u64| -> Result<f64> {
+        let mut all = vec![];
+        for _ in 0..15 {
+            gpu.sync()?;
+            let start = Instant::now();
+            for i in 0..LAUNCHES {
+                let (k, kb) = turns[i % turns.len()];
+                // SAFETY: lab.rs's parameters, and no kernel uses more than its 32 KB
+                unsafe { kernels[k].launch(blocks, (256, 1), kb * 1024, &[out.ptr, if k == 2 { n / 4 } else { n }])? };
+            }
+            gpu.sync()?;
+            all.push(start.elapsed().as_secs_f64() * 1e6 / LAUNCHES as f64);
+        }
+        all.sort_by(f64::total_cmp);
+        Ok(all[all.len() / 2])
+    };
+    println!("us a launch, {LAUNCHES} in a row: taking turns, against the mean of each alone");
+    for (blocks, n) in [(80, 0u64), (160, 0), (160, 40), (160, 200)] {
+        println!("  {blocks} blocks, n {n}");
+        for (what, turns) in [
+            ("float, int8; 32 KB", &[(0, 32), (1, 32)][..]),
+            ("float, tensor; 32 KB", &[(0, 32), (2, 32)]),
+            ("float alone; 1 KB, 32 KB", &[(0, 1), (0, 32)]),
+            ("float alone; 1 KB, 48 KB", &[(0, 1), (0, 48)]),
+            ("float alone; 16 KB, 48 KB", &[(0, 16), (0, 48)]),
+            ("float, int8; 1 KB, 32 KB", &[(0, 1), (1, 32)]),
+            ("all three; 1, 16, 48 KB", &[(0, 1), (1, 32), (2, 48)]),
+        ] {
+            let alone = turns.iter().map(|t| time(&[*t], blocks, n)).sum::<Result<f64>>()? / turns.len() as f64;
+            let both = time(turns, blocks, n)?;
+            println!("    {what:<28} {both:>6.2} against {alone:>6.2}: {:+.2}", both - alone);
+        }
+    }
+    Ok(())
 }
 
 fn limits(gpu: &Gpu) -> Result<()> {

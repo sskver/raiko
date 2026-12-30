@@ -8,15 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::cache::{Cache, read_prompt};
-use crate::dflash::{DraftModel, DraftReference};
-use crate::draft::Drafter;
 use crate::dspine::{READS, STATES};
 use crate::engine::{Engine, fit};
 use crate::gpu::Place;
 use crate::model::*;
 use crate::reference::Reference;
 use crate::sample::{Draft, Sampler};
-use crate::spine::{How, Spine};
+use crate::spine::{How, Spine, Spoil};
 
 const NAMES: [&str; 6] = ["mixer_in", "mixer_out", "ffn_in", "ffn_out", "final", "experts"];
 const FFN_OUT: usize = 3;
@@ -122,34 +120,6 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     let bad = other.iter().any(|o| wrong(o.3.abs() as f64)) || worst.iter().flatten().any(|w| wrong(w.0));
     ensure!(!bad, "something is wrong: rounding to int8 costs one or two percent, not this");
     undo(engine, prompt)
-}
-
-/// Drafts on the GPU and the CPU after every pass.
-pub fn drafts(engine: &mut Engine, gpu: &mut Drafter, cpu: &mut DraftReference, prompt: &[usize], sizes: &[usize]) -> Result<()> {
-    engine.reset()?;
-    let (mut at, mut pass, mut same, mut all, mut worst) = (0, 0, 0, 0, 0f32);
-    while at < prompt.len() {
-        let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at);
-        let t = fit(t);
-        pass += 1;
-        engine.forward(&prompt[at..at + t], 1, None, None)?;
-        at += t;
-        let next = engine.top(1, 1)?[0][0].0;
-        gpu.context(engine, t)?;
-        cpu.context(&engine.taps(t)?);
-        let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 };
-        let pairs = |d: Vec<Draft>| d.iter().map(|d| (d.token, d.sure)).collect::<Vec<_>>();
-        let (a, b) = (pairs(gpu.draft(engine, next, &mut sampler, true, &[])?), pairs(cpu.draft(next)?));
-        all += b.len();
-        for (a, b) in a.iter().zip(&b).take_while(|(a, b)| a.0 == b.0) {
-            same += 1;
-            worst = worst.max((a.1 - b.1).abs());
-        }
-        println!("{at} tokens: GPU {a:.2?}\n{:>w$} CPU {b:.2?}", "", w = at.to_string().len() + 8);
-    }
-    println!("{same} of {all} drafts are the CPU's, their probabilities off by {worst:.3} at most");
-    ensure!(same * 10 > all * 8, "the GPU drafts something else");
-    Ok(())
 }
 
 /// Reads the prompt in passes of MAXT, in passes of WIDE, and in both by turns with wrong tokens to take back after each. All
@@ -481,7 +451,7 @@ pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 
 /// Reads two prompts and goes on with each, then comes back to both from snapshots, in several ways. What the model
 /// expects then, and what the drafter drafts, must be the same to the last bit.
-pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], place: Place) -> Result<()> {
+pub fn cache(e: &mut Engine, spine: Option<&Spine>, prompts: &[Vec<usize>], place: Place) -> Result<()> {
     const MORE: usize = 24;
     ensure!(prompts.len() == 2 && prompts.iter().all(|p| p.len() > 200), "two prompts of more than 200 tokens");
     let gpu = e.gpu.clone();
@@ -492,26 +462,24 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
     let all = [&prompts[0], &prompts[1], &forked];
     let mut run = |e: &mut Engine, cache: &mut Cache, p: &[usize]| -> Result<(usize, f64, Vec<u32>)> {
         let start = std::time::Instant::now();
-        let known = read_prompt(e, d.as_mut(), Some(cache), p, &[same.min(p.len()), p.len() - 5], false)?;
+        let known = read_prompt(e, Some(cache), p, &[same.min(p.len()), p.len() - 5], false)?;
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let mut seen: Vec<u32> = e.logits(1)?.iter().map(|v| v.to_bits()).collect();
         let mut token = e.top(1, 1)?[0][0].0;
         for _ in 0..MORE {
             // a draft, wrong tokens to take back, and the next pass
-            if let Some(d) = d.as_mut() {
-                seen.extend(d.draft(e, token, &mut sampler, true, &[])?.iter().flat_map(|d| [d.token as u32, d.sure.to_bits()]));
+            if let Some(d) = spine {
+                let how = How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] };
+                seen.extend(d.drafts(e, token, how)?.iter().flat_map(|d| [d.token as u32, d.sure.to_bits()]));
             }
             e.forward(&[token, 1000, 2000], 3, None, None)?;
             let next = e.top(3, 1)?[0][0].0;
             seen.extend(e.logits(3)?[..VOCAB].iter().map(|v| v.to_bits()));
             e.keep(1);
-            if let Some(d) = d.as_mut() {
-                d.context(e, 1)?;
-            }
             token = next;
         }
         // the end of an answer
-        cache.save(e, d.as_ref(), false)?;
+        cache.save(e, false)?;
         Ok((known, ms, seen))
     };
     // the first once more, with its answer and something new: goes on after an answer
@@ -627,11 +595,11 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
                     e.keep(*right);
                     if leave && i == 4 {
                         let mut cache = Cache::new(&e.gpu, Place::Ram, 2 << 30);
-                        cache.save(e, None, false)?;
+                        cache.save(e, false)?;
                         // somebody else's text in between
                         e.reset()?;
                         e.forward(&text[500..516], 1, None, None)?;
-                        let known = cache.resume(e, None, &text[..n + right + 1])?;
+                        let known = cache.resume(e, &text[..n + right + 1])?;
                         ensure!(known == n + right, "came back to {known} tokens, not {}", n + right);
                     }
                     look(e)?;
@@ -669,7 +637,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     let mut rows: Vec<(String, usize, Vec<f32>)> = vec![];
-    let sizes = [1, 2, 4, MAXT, WIDE];
+    let sizes = [1, 2, 3, 4, MAXT, WIDE];
     let mut totals = vec![];
     for (i, &t) in sizes.iter().enumerate() {
         let next = &prompt[n..n + t];
@@ -684,9 +652,16 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
         totals.push(start.elapsed().as_secs_f32() * 1e3 / TIMES as f32);
         for _ in 0..TIMES {
             for (name, ms) in gpu.watch(|| pass(e))? {
-                // the blocks do not matter here, and the size is part of many names
-                let name = name.split(" in ").next().unwrap_or(&name).to_string();
-                let name = name.strip_suffix(&format!("_{t}")).unwrap_or(&name).to_string();
+                // the size is part of many names, and the bits of some
+                let (name, blocks) = name.split_once(" in ").unwrap_or((&name, ""));
+                let name = name.strip_suffix(&format!("_{t}")).unwrap_or(name);
+                let name = match name {
+                    "dense_2048" if blocks == "640" => "head",
+                    _ if name.starts_with("gate_up") => "gate_up",
+                    _ if name.starts_with("down") => "down",
+                    _ => name,
+                };
+                let name = name.to_string();
                 let at = rows.iter().position(|r| r.0 == name).unwrap_or_else(|| {
                     rows.push((name, 0, vec![0.0; sizes.len()]));
                     rows.len() - 1
@@ -696,6 +671,34 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
             }
         }
     }
+    // what its reads alone would take, at the speed that the V100 reaches
+    const SPEED: f32 = 880e6;
+    let mut gaps = vec![];
+    for t in [1, 3, 4] {
+        let mut used = vec![];
+        e.forward(&prompt[n..n + t], t, None, Some(&mut |name: &str, _: usize, mut v: Vec<f32>| {
+            if name == "experts" {
+                v.sort_by(f32::total_cmp);
+                v.dedup();
+                used.push(v.len());
+            }
+            Ok(())
+        }))?;
+        let i = sizes.iter().position(|s| *s == t).context("a size that was not timed")?;
+        gaps.push(rows.iter().map(|r| (r.2[i], e.reads(&r.0, t, &used) as f32 / SPEED)).collect::<Vec<_>>());
+        println!("{t} tokens use {:.1} experts in a layer", used.iter().sum::<usize>() as f32 / used.len() as f32);
+        e.keep(0);
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|a, b| (gaps[2][*b].0 - gaps[2][*b].1).total_cmp(&(gaps[2][*a].0 - gaps[2][*a].1)));
+    println!("ms, of which reading at 880 GB/s, and the rest: for 1, 3 and 4 tokens; launches");
+    for i in order {
+        let each = gaps.iter().map(|g| format!("{:>8.3} {:>6.3} {:>6.3} |", g[i].0, g[i].1, g[i].0 - g[i].1)).collect::<String>();
+        println!("  {:<28}{each} {:>4}", rows[i].0, rows[i].1 / TIMES);
+    }
+    let sums = gaps.iter().map(|g| g.iter().fold((0.0, 0.0), |s, g| (s.0 + g.0, s.1 + g.1)));
+    println!("  {:<28}{}", "all", sums.map(|s| format!("{:>8.3} {:>6.3} {:>6.3} |", s.0, s.1, s.0 - s.1)).collect::<String>());
+
     let last = sizes.len() - 1;
     rows.sort_by(|a, b| b.2[last].total_cmp(&a.2[last]));
     println!("ms a pass, for {sizes:?} tokens after {n}; launches; us a launch for 1 and {WIDE}");
@@ -710,68 +713,105 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// How likely a drafter keeps `told` one after the other: for each min(1, its odds / the model's).
+fn chances(drafts: &[Draft], told: &[usize], model: &[f32]) -> Vec<(f32, f32)> {
+    let of = |d: &Draft, token: usize| d.odds.iter().find(|o| o.0 == token).map_or(0.0, |o| o.1);
+    drafts.iter().zip(told).zip(model).map(|((d, t), p)| (d.sure, (of(d, *t) / p.max(1e-6)).min(1.0))).collect()
+}
+/// Goes through a text of the model one token at a time, the first number its prompt's length. `see` gets the place of each
+/// token of the answer, when that is the next, and what follows it. Returns the model's odds of each token.
+fn walk_text(e: &mut Engine, text: &[usize], s: &Sampler, mut see: impl FnMut(&mut Engine, usize, &[usize]) -> Result<()>) -> Result<Vec<f32>> {
+    let (start, text) = (text[0], &text[1..]);
+    read_prompt(e, None, &text[..start], &[], false)?;
+    let mut model = vec![0.0; text.len()];
+    for n in start..text.len() {
+        model[n] = s.target(&e.top(1, 20)?[0]).iter().find(|o| o.0 == text[n]).map_or(0.0, |o| o.1);
+        see(e, n, &text[n..text.len().min(n + 1 + SPINE_ROWS)])?;
+        e.forward(&text[n..n + 1], 1, None, None)?;
+    }
+    Ok(model)
+}
+
 /// At every token of texts that the model wrote at temperature 1: the 7 drafts after it, made as if they were the tokens that
-/// came. The chance that one is kept is min(1, its odds / the model's), so nothing is left to luck. And what rounds of each
-/// size take. walk.py works out from this how fast the text is written:
-/// `text start tokens`, `drafter place (sure kept)*7`, `round drafter ms*8`.
-pub fn walk(e: &mut Engine, (mut old, spine): (Option<&mut Drafter>, Option<&Spine>), texts: &[Vec<usize>]) -> Result<()> {
+/// came, so nothing is left to luck. And what rounds of each size take. walk.py works out from this how fast the text is
+/// written: `text start tokens`, `dspine place (sure kept)*7`, `round dspine ms*8`.
+pub fn walk(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
     let mut s = Sampler { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 1 };
-    let of = |odds: &[(usize, f32)], token: usize| odds.iter().find(|o| o.0 == token).map_or(0.0, |o| o.1);
-    let drafters = [("incoai", old.is_some()), ("dspine", spine.is_some())].into_iter().filter(|d| d.1).map(|d| d.0).collect::<Vec<_>>();
+    let odds = Sampler { ..s };
     for text in texts {
+        println!("text {} {}", text[0], text.len() - 1);
+        let mut rows = vec![];
+        let model = walk_text(e, text, &odds, |e, n, told| {
+            rows.push((n, spine.drafts(e, told[0], How { sampler: &mut s, likeliest: false, least: 0.0, told: &told[1..] })?));
+            Ok(())
+        })?;
         let (start, text) = (text[0], &text[1..]);
-        println!("text {start} {}", text.len());
-        crate::cache::read_prompt(e, old.as_deref_mut(), None, &text[..start], &[], false)?;
-        let (mut model, mut rows) = (vec![0.0; text.len()], vec![]);
-        // so many tokens are in, and the next is the anchor
-        for n in start..text.len() {
-            model[n] = of(&s.target(&e.top(1, 20)?[0]), text[n]);
-            let next = &text[n + 1..text.len().min(n + 1 + SPINE_ROWS)];
-            for name in &drafters {
-                let drafts = match (*name, &old, spine) {
-                    ("incoai", Some(d), _) => d.draft(e, text[n], &mut s, false, next)?,
-                    (_, _, Some(d)) => d.drafts(e, text[n], How { sampler: &mut s, likeliest: false, least: 0.0, told: next })?,
-                    _ => vec![],
-                };
-                rows.push((*name, n, drafts.iter().zip(next).map(|(d, t)| (d.sure, of(&d.odds, *t))).collect::<Vec<_>>()));
-            }
-            e.forward(&text[n..n + 1], 1, None, None)?;
-            if let Some(d) = &mut old {
-                d.context(e, 1)?;
-            }
-        }
-        for (name, n, drafts) in rows {
-            print!("{name} {}", n - start);
-            drafts.iter().enumerate().for_each(|(k, (sure, q))| print!(" {sure:.5} {:.5}", (q / model[n + 1 + k].max(1e-6)).min(1.0)));
+        for (n, drafts) in rows {
+            print!("dspine {}", n - start);
+            chances(&drafts, &text[n + 1..], &model[n + 1..]).iter().for_each(|(sure, kept)| print!(" {sure:.5} {kept:.5}"));
             println!();
         }
         // whole rounds as `generate` has them, but for what the drafts are
         const TIMES: usize = 3;
-        for name in &drafters {
-            print!("round {name}");
-            for size in 1..=SPINE_ROWS + 1 {
-                let mut each = vec![];
-                for _ in 0..TIMES {
-                    let from = std::time::Instant::now();
-                    let drafts = match (*name, &old, spine) {
-                        ("incoai", Some(d), _) => d.draft(e, text[start], &mut s, false, &[])?,
-                        (_, _, Some(d)) => d.drafts(e, text[start], How { sampler: &mut s, likeliest: false, least: 0.0, told: &[] })?,
-                        _ => vec![],
-                    };
-                    e.forward(&text[start..start + size], size, None, None)?;
-                    let rows: Vec<_> = e.top(size, 20)?.iter().map(|best| s.target(best)).collect();
-                    s.verify(&drafts[..size - 1], &rows);
-                    if let Some(d) = old.as_mut().filter(|_| *name == "incoai") {
-                        d.context(e, size)?;
-                    }
-                    each.push(from.elapsed().as_secs_f32() * 1e3);
-                }
-                each.sort_by(f32::total_cmp);
-                print!(" {:.3}", each[TIMES / 2]);
+        print!("round dspine");
+        for size in 1..=SPINE_ROWS + 1 {
+            let mut each = vec![];
+            for _ in 0..TIMES {
+                let from = std::time::Instant::now();
+                let drafts = spine.drafts(e, text[start], How { sampler: &mut s, likeliest: false, least: 0.0, told: &[] })?;
+                e.forward(&text[start..start + size], size, None, None)?;
+                let rows: Vec<_> = e.top(size, 20)?.iter().map(|best| s.target(best)).collect();
+                s.verify(&drafts[..size - 1], &rows);
+                each.push(from.elapsed().as_secs_f32() * 1e3);
             }
-            println!();
+            each.sort_by(f32::total_cmp);
+            print!(" {:.3}", each[TIMES / 2]);
+        }
+        println!();
+    }
+    Ok(())
+}
+
+/// Breaks each thing that DSpine 2 is told and counts what that costs. What costs nothing is not used, or was wrong before.
+pub fn spoil(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
+    /// every so many tokens
+    const STEP: usize = 3;
+    /// the least that is no accident
+    const COST: f32 = 0.01;
+    let mut s = Sampler { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 1 };
+    let odds = Sampler { ..s };
+    let (mut kept, mut places) = ([0f32; Spoil::ALL.len()], 0);
+    for text in texts {
+        let mut rows = vec![];
+        let model = walk_text(e, text, &odds, |e, n, told| {
+            if (n - text[0]).is_multiple_of(STEP) && told.len() > SPINE_ROWS {
+                let each = Spoil::ALL.iter().map(|what| {
+                    let mut seen = spine.look(e, told[0])?;
+                    spine.spoil(e, &mut seen, *what)?;
+                    spine.draft(e, &seen, How { sampler: &mut s, likeliest: false, least: 0.0, told: &told[1..] }, None)
+                });
+                rows.push((n, each.collect::<Result<Vec<_>>>()?));
+            }
+            Ok(())
+        })?;
+        for (n, each) in rows {
+            for (kept, drafts) in kept.iter_mut().zip(each) {
+                let mut all = 1.0;
+                *kept += 1.0 + chances(&drafts, &text[n + 2..], &model[n + 1..]).iter().map(|c| { all *= c.1; all }).sum::<f32>();
+            }
+            places += 1;
         }
     }
+    println!("tokens a pass at {places} places, always 7 drafts");
+    let mut free = vec![];
+    for (what, spoiled) in Spoil::ALL.iter().zip(kept) {
+        let cost = 1.0 - spoiled / kept[0];
+        println!("  {:<28} {:.3} {:+6.1}%", format!("{what:?}"), spoiled / places as f32, -100.0 * cost);
+        if *what != Spoil::Nothing && cost < COST {
+            free.push(format!("{what:?}"));
+        }
+    }
+    ensure!(free.is_empty(), "costs nothing: {}", free.join(", "));
     Ok(())
 }
 
@@ -812,7 +852,7 @@ pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
 
 /// Everything above that needs no hour, with one load of the model. `truth`: the CPU's results for the first tokens of
 /// testdata/prompt.txt, from `raiko truth`.
-pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&DraftModel>, known: Option<&str>, spine: Option<&Spine>) -> Result<()> {
+pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>) -> Result<()> {
     let prompt: Vec<usize> = include_str!("../testdata/prompt.txt").split(',').map(|t| t.trim().parse()).collect::<Result<_, _>>()?;
     let short = &prompt[..19];
     let mut failed = vec![];
@@ -830,20 +870,17 @@ pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&Dra
     e.keep = 3;
     report("layers against the CPU, and taking tokens back", run(e, m, short, &[16, 3, 8]));
     e.keep = keep;
-    if let (Some(gpu), Some(file)) = (d.as_mut(), file) {
-        gpu.reset();
-        // one near tie makes up to 7 drafts others: with few tokens that is already too many
-        report("drafts against the CPU", DraftReference::new(file, m).and_then(|mut cpu| drafts(e, gpu, &mut cpu, &prompt[..90], &[8, 3, 16])));
-        gpu.reset();
-    }
     report("long passes against short ones", read(e, &prompt[..3003]));
     if let Some(spine) = spine {
         report("what DSpine 2 is told after wrong drafts", live(e, spine, &prompt));
+        let numbers = |line: &str| line.split(',').map(|t| t.trim().parse()).collect::<Result<Vec<usize>, _>>();
+        let texts = include_str!("../testdata/chat.txt").lines().map(numbers).collect::<Result<Vec<_>, _>>()?;
+        report("all that DSpine 2 is told counts", spoil(e, spine, &texts));
     }
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));
     let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];
-    report("coming back to conversations", cache(e, d, &two, Place::Ram));
+    report("coming back to conversations", cache(e, spine, &two, Place::Ram));
     match known {
         Some(path) => report("all of it against the CPU", judge(e, m, &prompt[..3003], Some(path))),
         None => println!("---- against the CPU: skipped, it needs --truth FILE (see `raiko truth`)\n"),

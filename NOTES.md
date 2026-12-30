@@ -38,3 +38,6 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
   the real thing before building on it.
 - Judge drafts at every token, from the end of the text backwards (`raiko walk`). Every fifth token flatters, for real rounds
   start where the last draft was wrong.
+- A test that feeds a copy of the program with the program's own inputs cannot find wrong inputs. Break each on purpose
+  (`raiko spoil`): what costs nothing is a bug. Or ask somebody else's code for them.
+- Kernels are loaded under names put together from parts ("exact" + "_" + tokens). A text search does not find who uses them.
