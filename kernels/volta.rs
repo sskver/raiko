@@ -437,3 +437,27 @@ pub fn lane_max(mut v: f32) -> f32 {
 pub fn warp_sync() {
     unsafe { asm!("bar.warp.sync 0xffffffff;", options(nostack)) }
 }
+
+/// Two values as f16.
+#[inline(always)]
+pub fn pack(a: f32, b: f32) -> u32 {
+    let v: u32;
+    unsafe {
+        asm!("{{", ".reg .f16 a;", ".reg .f16 b;", "cvt.rn.f16.f32 a, {};", "cvt.rn.f16.f32 b, {};", "mov.b32 {}, {{a, b}};", "}}",
+            in(reg32) a, in(reg32) b, lateout(reg32) v, options(pure, nomem, nostack))
+    };
+    v
+}
+
+/// 8 bytes to shared memory in one instruction.
+#[inline(always)]
+pub unsafe fn put2(at: usize, v: [u32; 2]) {
+    unsafe { asm!("st.shared.v2.u32 [{}], {{{}, {}}};", in(reg32) at as u32, in(reg32) v[0], in(reg32) v[1], options(nostack)) }
+}
+/// 8 bytes from shared memory.
+#[inline(always)]
+pub unsafe fn get2(at: usize) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    unsafe { asm!("ld.shared.v2.u32 {{{}, {}}}, [{}];", out(reg32) a, out(reg32) b, in(reg32) at as u32, options(readonly, nostack)) };
+    [a, b]
+}

@@ -44,6 +44,9 @@ pub fn is_attention(layer: usize) -> bool {
     layer % 4 == 3
 }
 
+/// Tokens in the longest n-gram.
+pub const NGRAM: usize = 3;
+
 pub struct Model {
     pub gguf: Gguf,
     pub eps: f32,
@@ -89,7 +92,7 @@ impl Model {
         self.gguf.tensor(&format!("blk.{l}.{name}"))
     }
 
-    /// The n-gram embedding of the last token: 2- and 3-grams, hashed into rows of a table.
+    /// The n-gram embedding of the last token, for which NGRAM tokens are enough: 2- and 3-grams, hashed into rows of a table.
     pub fn ngram(&self, tokens: &[usize]) -> Result<Vec<f32>> {
         let g = &self.gguf;
         let mult = g.ints("qwen4exp.ple.layer_multipliers")?;

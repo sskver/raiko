@@ -1,6 +1,8 @@
 //! Attention, after its input matrices: `prepare` norms and rotates the heads and adds the tokens to the cache, `attend`
 //! does the softmax over a share of the cached tokens, `gather` puts the shares together and applies the gate.
 
+use crate::both::PAIR_SHARES;
+use crate::tensor::*;
 use crate::volta::*;
 
 const Q: usize = 16; // query heads
@@ -16,7 +18,7 @@ const POOL: usize = 4;
 const RING: usize = 2048; // rows of raw index keys kept, a position's at position % RING
 
 /// Shares of the tokens for each query and key/value head.
-const SHARES: usize = 32;
+const SHARES: usize = 33;
 /// Tokens a block of `attend` takes at once.
 const CELLS: usize = 32;
 const HEADS: usize = Q / KV; // query heads for each key/value head
@@ -118,13 +120,18 @@ unsafe fn attend(
     position: usize,
 ) {
     unsafe {
-        let (t, b, sm) = (thread(), block(), shared());
+        let (t, sm) = (thread(), shared());
         let (warp, lane) = (t / 32, t % 32);
-        let (token, kv, share) = (b / (KV * SHARES), b / SHARES % KV, b % SHARES);
+        // blocks run in about this order: all tokens look at the same share of the past together, and neighbours want
+        // mostly the same of it, so that it comes from the L2 cache
+        let tokens = blocks() / (KV * SHARES);
+        core::hint::assert_unchecked(tokens > 0);
+        let (share, kv, token) = (block() / tokens / KV, block() / tokens % KV, block() % tokens);
+        let b = (token * KV + kv) * SHARES + share;
         // the chosen blocks, then the tokens of the unfinished one
-        let blocks = (position + token + 1) / POOL;
-        let chosen = blocks > keep;
-        let kept = if chosen { keep } else { blocks } * POOL;
+        let finished = (position + token + 1) / POOL;
+        let chosen = finished > keep;
+        let kept = if chosen { keep } else { finished } * POOL;
         let cells = kept + (position + token + 1) % POOL;
         let list = list.add(token * keep);
         let size = cells.div_ceil(SHARES * CELLS) * CELLS;
@@ -152,7 +159,7 @@ unsafe fn attend(
             while c < CELLS {
                 let cell = if at + c < end { at + c } else { at };
                 let cell = if cell >= kept {
-                    blocks * POOL + cell - kept
+                    finished * POOL + cell - kept
                 } else if chosen {
                     load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
                 } else {
@@ -200,6 +207,422 @@ unsafe fn attend(
         }
         store_if(lane == 0, sums.add((b * HEADS + warp) * 2), most);
         store_if(lane == 0, sums.add((b * HEADS + warp) * 2 + 1), total);
+    }
+}
+
+/// `attend` on the tensor cores: a share is 64 cells, all worked on at once. Shared memory is what limits `attend`, which
+/// reads every key for each of the 8 heads; here a matrix instruction reads it once.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn attention_attend_read(
+    q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
+) {
+    const CELLS: usize = 64;
+    const LOADS: usize = CELLS * S / 8 / 256; // of 8 values, for each thread
+    const PITCH: usize = S + 8; // values from a row to the next
+    const WEIGHTS: usize = CELLS + 8; // the same for the weights
+    unsafe {
+        let (t, sm, keep) = (thread(), shared(), keep as usize);
+        let (warp, lane) = (t / 32, t % 32);
+        let tokens = blocks() / (KV * SHARES);
+        core::hint::assert_unchecked(tokens > 0);
+        let (share, kv, token) = (block() / tokens / KV, block() / tokens % KV, block() % tokens);
+        let place = ((token * KV + kv) * SHARES + share) * HEADS;
+
+        let finished = (position as usize + token + 1) / POOL;
+        let chosen = finished > keep;
+        let kept = if chosen { keep } else { finished } * POOL;
+        let cells = kept + (position as usize + token + 1) % POOL;
+        let list = list.add(token * keep);
+        let first = share * CELLS;
+        if first >= cells {
+            // nothing in it: no weight, and numbers that do no harm
+            store_if(true, sums.add((place + t % HEADS) * 2), -1e30);
+            store_if(true, sums.add((place + t % HEADS) * 2 + 1), 0.0);
+            let mut h = 0;
+            while h < HEADS {
+                store_if(true, part.add((place + h) * S + t), 0.0);
+                h += 1;
+            }
+            return;
+        }
+        let count = if cells - first < CELLS { cells - first } else { CELLS };
+
+        let queries = sm; // f16 [16][PITCH], half of the rows empty
+        // a warp's 16 rows of 20 floats, where the queries were: so two blocks fit a core
+        let results = sm;
+        let rows = results + 8 * 1280; // f16 [CELLS][PITCH]: the keys, then the values
+        let weights = rows + CELLS * PITCH * 2; // f16 [16][WEIGHTS], half empty
+
+        // everything is asked for at once
+        let (mut keys, mut values) = ([[0u32; 4]; LOADS], [[0u32; 4]; LOADS]);
+        let mut i = 0;
+        while i < LOADS {
+            let e = i * 256 + t;
+            let row = if e / (S / 8) < count { e / (S / 8) } else { 0 };
+            let cell = first + row;
+            let cell = if cell >= kept {
+                finished * POOL + cell - kept
+            } else if chosen {
+                load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
+            } else {
+                cell
+            };
+            let at = (cell * KV + kv) * S + e % (S / 8) * 8;
+            keys[i] = load4(k.add(at) as *const u32);
+            values[i] = load4(v.add(at) as *const u32);
+            i += 1;
+        }
+        let q = q.add((token * Q + kv * HEADS) * S);
+        let mut i = 0;
+        while i < HEADS * S / 1024 {
+            let e = i * 1024 + t * 4;
+            let x = load4(q.add(e) as *const u32).map(f32::from_bits);
+            let to = queries + (e / S * PITCH + e % S) * 2;
+            put(to, pack(x[0], x[1]));
+            put(to + 4, pack(x[2], x[3]));
+            put(to + HEADS * PITCH * 2, 0);
+            put(to + HEADS * PITCH * 2 + 4, 0);
+            i += 1;
+        }
+        if t < HEADS * CELLS / 2 {
+            put(weights + ((HEADS + t / (CELLS / 2)) * WEIGHTS + t % (CELLS / 2) * 2) * 2, 0);
+        }
+        let to = |i: usize| rows + ((i * 256 + t) / (S / 8) * PITCH + (i * 256 + t) % (S / 8) * 8) * 2;
+        let mut i = 0;
+        while i < LOADS {
+            put4(to(i), keys[i]);
+            i += 1;
+        }
+        barrier();
+
+        // the scores: 16 cells for a warp, and half of the sum
+        let mut s = [0f32; 8];
+        let mut d = 0;
+        while d < S / 32 {
+            let at = (warp / 4 * (S / 32) + d) * 32;
+            let a = load_inputs(queries + at, PITCH);
+            multiply(a, load_weights(rows + warp % 4 * 16 * PITCH * 2 + at, PITCH), &mut s);
+            d += 1;
+        }
+        barrier();
+        let own = results + warp * 1280;
+        store_sums(own, s);
+        barrier();
+
+        // a warp a head, 2 cells a lane
+        let cell = lane * 2;
+        let score = |c: usize| {
+            let at = results + c / 16 * 1280 + (warp * 20 + c % 16) * 4;
+            if c < count { (get_f32(at) + get_f32(at + 4 * 1280)) * (1.0 / 16.0) } else { -1e30 }
+        };
+        let (a, b) = (score(cell), score(cell + 1));
+        let most = lane_max(larger(a, b));
+        let weight = |c: usize, s: f32| if c < count { exp(s - most) } else { 0.0 };
+        let (a, b) = (weight(cell, a), weight(cell + 1, b));
+        let total = lane_sum(a + b, 32);
+        put(weights + (warp * WEIGHTS + cell) * 2, pack(a, b));
+        store_if(lane == 0, sums.add((place + warp) * 2), most);
+        store_if(lane == 0, sums.add((place + warp) * 2 + 1), total);
+        let mut i = 0;
+        while i < LOADS {
+            put4(to(i), values[i]);
+            i += 1;
+        }
+        barrier();
+
+        // the weighted sums: 32 of the 256 places for a warp
+        let mut s = [[0f32; 8]; 2];
+        let mut c = 0;
+        while c < CELLS / 16 {
+            let a = load_inputs(weights + c * 32, WEIGHTS);
+            let b = rows + (c * 16 * PITCH + warp * 32) * 2;
+            multiply_values(a, load_values(b, PITCH), &mut s[0]);
+            multiply_values(a, load_values(b + 32, PITCH), &mut s[1]);
+            c += 1;
+        }
+        let mut i = 0;
+        while i < 2 {
+            store_sums(own, s[i]);
+            warp_sync();
+            let v = get4_f32(own + lane / 4 * 80 + lane % 4 * 16);
+            store4(part.add((place + lane / 4) * S + warp * 32 + i * 16 + lane % 4 * 4), v);
+            warp_sync();
+            i += 1;
+        }
+    }
+}
+
+/// Cells a GPU block of `attention_pair` works on.
+const PAIR_CELLS: usize = 64;
+
+/// How many finished blocks a pair looks at, and whether the second token may look at the one after those.
+#[inline(always)]
+unsafe fn pair_count(counts: *const u32, pair: usize, listed: bool, first: usize) -> (usize, bool) {
+    unsafe {
+        let c = load_u32(counts.add(pair));
+        if listed { ((c & 0x7fff_ffff) as usize, c >> 31 != 0) } else { (first, true) }
+    }
+}
+
+/// Two neighbouring tokens on the tensor cores: their 8 heads each fill the 16 rows, and most of what they look at is
+/// the same. A pair walks the blocks that either token picked, and each sees only its own. The block the first token
+/// stands in comes last, and is looked at cell by cell: the second token may see more of it.
+/// part: [pairs][KV][PARTS][2 HEADS][S]; sums the same with [2]. `listed`: is there a list (choose.rs), or do
+/// both look at everything? Grid pairs * KV * PARTS, block 256.
+/// PARTS, AHEAD and TWO are for experiments: GPU blocks for a pair, whether to fetch the next cells early, and pairs at all.
+#[inline(always)]
+pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool, const SPLIT: bool>(
+    q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32, keep: u32,
+    position: u32, tokens: u32, listed: u32, starts: *const u32,
+) {
+    const CELLS: usize = PAIR_CELLS;
+    const LOADS: usize = CELLS * S / 8 / 256; // of 8 values, for each thread
+    const PITCH: usize = S + 8; // values from a row to the next
+    const WEIGHTS: usize = CELLS + 8; // the same for the weights
+    unsafe {
+        let (t, sm, listed) = (thread(), shared(), listed != 0);
+        let (warp, lane) = (t / 32, t % 32);
+        let pairs = blocks() / (KV * PARTS);
+        core::hint::assert_unchecked(pairs > 0);
+        // neighbours look at the same share of the past at the same time, and find it in the L2 cache
+        let (share, kv, pair) = (block() / pairs / KV, block() / pairs % KV, block() % pairs);
+        let place = ((pair * KV + kv) * PARTS + share) * 2 * HEADS;
+        let each = if TWO { 2 } else { 1 };
+        let two = TWO && pair * 2 + 1 < tokens as usize;
+        let at_a = position as usize + pair * each;
+        let finished = (at_a + 1) / POOL;
+        let (count, open) = pair_count(counts, pair, listed, finished);
+        let list = list.add(pair * each * keep as usize);
+        let (mut first, cells, next) = if SPLIT {
+            // all pairs of a group have the same stretch of the past for a share, so what one loads the others find in L2
+            let at = starts.add(pair * (PARTS + 1) + share);
+            (load_u32(at) as usize * POOL, load_u32(at.add(1)) as usize * POOL, CELLS)
+        } else {
+            (share * CELLS, (count + 1) * POOL, PARTS * CELLS)
+        };
+        if first >= cells {
+            return;
+        }
+        // of the block the first token stands in, how many cells each may see
+        let own_a = at_a + 1 - finished * POOL;
+        let own_b = if two && open { if own_a + 1 < POOL { own_a + 1 } else { POOL } } else { 0 };
+        // a block of the walk: its first cell, and how many of its cells each may see
+        let visit = |j: usize| {
+            if j * POOL >= cells {
+                (finished * POOL, 0, 0)
+            } else if j < count {
+                let entry = if listed { load_u32(list.add(j)) } else { j as u32 | 3 << 30 };
+                let sees = |yes: bool| if yes { POOL } else { 0 };
+                ((entry & 0x3fff_ffff) as usize * POOL, sees(entry >> 30 & 1 != 0), sees(two && entry >> 31 != 0))
+            } else {
+                (finished * POOL, own_a, own_b)
+            }
+        };
+
+        // 44 KB, so that two blocks fit a core
+        let queries = sm; // f16 [16][PITCH]
+        let rows = queries + 16 * PITCH * 2; // f16 [CELLS][PITCH]: the keys, then the values
+        let results = rows; // between those: a warp's 16 rows of 20 floats
+        let weights = rows + CELLS * PITCH * 2; // f16 [16][WEIGHTS]
+        let scales = weights + 16 * WEIGHTS * 2; // [16], what a new largest score does to a row's sums so far
+
+        // a warp takes 8 rows, so two blocks, and a lane 8 values of each
+        let fetch = |from: *const u16, first: usize| {
+            let at = |half: usize| from.add((visit(first / POOL + warp * 2 + half).0 * KV + kv) * S + lane * 8) as *const u32;
+            let at = [at(0), at(1)];
+            let mut x = [[0u32; 4]; LOADS];
+            let mut i = 0;
+            while i < LOADS {
+                x[i] = load4(at[i / POOL].add(i % POOL * KV * S / 2));
+                i += 1;
+            }
+            x
+        };
+        let mut keys = fetch(k, first);
+        let mut i = 0;
+        while i < 2 * HEADS * S / 1024 {
+            let e = i * 1024 + t * 4;
+            let (row, c) = (e / S, e % S);
+            let token = pair * each + if two { row / HEADS } else { 0 };
+            let x = load4(q.add(((token * Q + kv * HEADS) + row % HEADS) * S + c) as *const u32).map(f32::from_bits);
+            let to = queries + (row * PITCH + c) * 2;
+            put(to, pack(x[0], x[1]));
+            put(to + 4, pack(x[2], x[3]));
+            i += 1;
+        }
+        // the sums stay in the registers the tensor cores use. Which rows those are for, one of their loads tells
+        put_f32(results + (t / 16 * 20 + t % 16) * 4, (t / 16) as f32);
+        barrier();
+        let row_of = load_sums(results).map(|r| scales + r as usize * 4);
+        barrier();
+
+        let to = |i: usize| rows + ((warp * 8 + i) * PITCH + lane * 8) * 2;
+        let own = results + warp * 1280;
+        // for this warp's row of each token: the largest score so far, and the sum of the weights
+        let (mut most, mut total) = ([-1e30f32; 2], [0f32; 2]);
+        let mut sum = [[0f32; 8]; 2];
+        while first < cells {
+            if !AHEAD {
+                keys = fetch(k, first);
+            }
+            let mut i = 0;
+            while i < LOADS {
+                put4(to(i), keys[i]);
+                i += 1;
+            }
+            barrier();
+
+            // the values are on their way while the scores are made: 16 cells for a warp, and half of the sum
+            let mut values = if AHEAD { fetch(v, first) } else { [[0; 4]; LOADS] };
+            let mut s = [0f32; 8];
+            let mut d = 0;
+            while d < S / 32 {
+                let at = (warp / 4 * (S / 32) + d) * 32;
+                multiply(load_inputs(queries + at, PITCH), load_weights(rows + warp % 4 * 16 * PITCH * 2 + at, PITCH), &mut s);
+                d += 1;
+            }
+            barrier();
+            store_sums(own, s);
+            barrier();
+
+            // a warp has the same head of both tokens, a lane 2 cells
+            let c = lane * 2;
+            let (_, a, b) = visit((first + c) / POOL);
+            let sees = [[c % POOL < a, c % POOL + 1 < a], [c % POOL < b, c % POOL + 1 < b]];
+            let mut who = 0;
+            while who < 2 {
+                let row = who * HEADS + warp;
+                let score = |i: usize| {
+                    let at = results + (c + i) / 16 * 1280 + (row * 20 + (c + i) % 16) * 4;
+                    // no infinities: a token that sees nothing here gets no weight, and no NaN
+                    if sees[who][i] { (get_f32(at) + get_f32(at + 4 * 1280)) * (1.0 / 16.0) } else { -1e30 }
+                };
+                let (a, b) = (score(0), score(1));
+                let top = larger(most[who], lane_max(larger(a, b)));
+                let scale = exp(most[who] - top);
+                let weight = |i: usize, s: f32| if sees[who][i] { exp(s - top) } else { 0.0 };
+                let (a, b) = (weight(0, a), weight(1, b));
+                put(weights + (row * WEIGHTS + c) * 2, pack(a, b));
+                total[who] = total[who] * scale + lane_sum(a + b, 32);
+                most[who] = top;
+                put_f32(scales + row * 4, scale);
+                who += 1;
+            }
+            barrier();
+            if !AHEAD {
+                values = fetch(v, first);
+            }
+            let mut i = 0;
+            while i < LOADS {
+                put4(to(i), values[i]);
+                i += 1;
+            }
+            // the next keys are on their way while these are summed
+            first += next;
+            if AHEAD {
+                keys = fetch(k, first);
+            }
+            barrier();
+
+            // the weighted sums: 32 of the 256 places for a warp
+            let mut i = 0;
+            while i < 8 {
+                let scale = get_f32(row_of[i]);
+                sum[0][i] *= scale;
+                sum[1][i] *= scale;
+                i += 1;
+            }
+            let mut c = 0;
+            while c < CELLS / 16 {
+                let a = load_inputs(weights + c * 32, WEIGHTS);
+                let b = rows + (c * 16 * PITCH + warp * 32) * 2;
+                multiply_values(a, load_values(b, PITCH), &mut sum[0]);
+                multiply_values(a, load_values(b + 32, PITCH), &mut sum[1]);
+                c += 1;
+            }
+            barrier();
+        }
+        let mut i = 0;
+        while i < 2 {
+            store_sums(own, sum[i]);
+            warp_sync();
+            let mut who = 0;
+            while who < 2 {
+                let row = who * HEADS + lane / 4;
+                let v = get4_f32(own + row * 80 + lane % 4 * 16);
+                store4(part.add((place + row) * S + warp * 32 + i * 16 + lane % 4 * 4), v);
+                who += 1;
+            }
+            warp_sync();
+            i += 1;
+        }
+        let mut who = 0;
+        while who < 2 {
+            let row = who * HEADS + warp;
+            store_if(lane == 0, sums.add((place + row) * 2), most[who]);
+            store_if(lane == 0, sums.add((place + row) * 2 + 1), total[who]);
+            who += 1;
+        }
+    }
+}
+
+macro_rules! pair {
+    ($($name:ident: $parts:expr, $ahead:literal, $two:literal, $split:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32,
+            keep: u32, position: u32, tokens: u32, listed: u32, starts: *const u32,
+        ) {
+            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts) }
+        }
+    )*};
+}
+pair! {
+    attention_pair: PAIR_SHARES, false, true, false;
+}
+#[cfg(lab)]
+pair! {
+    lab_pair_4: 4, false, true, false;
+    lab_pair_8: 8, false, true, false;
+    lab_pair_16: 16, false, true, false;
+    lab_pair_ahead: 16, true, true, false;
+    lab_solo: 16, false, false, false;
+    lab_solo_ahead: 16, true, false, false;
+    lab_split: 8, false, true, true;
+}
+
+/// `gather` for those pairs, y as f16. Grid tokens * Q, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn attention_gather_pair(
+    part: *const f32, sums: *const f32, input: *const f32, y: *mut u16, counts: *const u32, position: u32, listed: u32,
+) {
+    unsafe {
+        let (t, sm) = (thread(), shared());
+        let (token, head) = (block() / Q, block() % Q);
+        let (pair, row) = (token / 2, token % 2 * HEADS + head % HEADS);
+        let (count, _) = pair_count(counts, pair, listed != 0, (position as usize + pair * 2 + 1) / POOL);
+        let shares = ((count + 1) * POOL).div_ceil(PAIR_CELLS);
+        let shares = if shares < PAIR_SHARES { shares } else { PAIR_SHARES };
+        let place = |share: usize| ((pair * KV + head / HEADS) * PAIR_SHARES + share) * 2 * HEADS + row;
+        if hidden(t) < shares {
+            put_f32(sm + t * 8, load_f32(sums.add(place(t) * 2)));
+            put_f32(sm + t * 8 + 4, load_f32(sums.add(place(t) * 2 + 1)));
+        }
+        barrier();
+        let (mut most, mut i) = (-1e30, 0);
+        while i < shares {
+            most = larger(most, get_f32(sm + i * 8));
+            i += 1;
+        }
+        let (mut total, mut sum, mut i) = (0.0, 0.0, 0);
+        while i < shares {
+            let w = exp(get_f32(sm + i * 8) - most);
+            total = fma(w, get_f32(sm + i * 8 + 4), total);
+            sum = fma(w, load_f32(part.add(place(i) * S + t)), sum);
+            i += 1;
+        }
+        let gate = sigmoid(load_f32(input.add(token * INPUT + (head * 2 + 1) * S + t)));
+        store_half_if(true, y.add((token * Q + head) * S + t), sum * inverse(total) * gate);
     }
 }
 

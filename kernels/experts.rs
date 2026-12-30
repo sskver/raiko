@@ -181,13 +181,13 @@ unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u32))
 }
 
 /// `pick` for many tokens, 8 a block of 256 threads. ids: [tokens][TOPK]; weight: [tokens][TOPK + 1], the shared
-/// expert's last.
+/// expert's last. `stride`: from a token's logits to the next.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn read_pick(logits: *const f32, ids: *mut i32, weight: *mut f32, tokens: u32) {
+pub unsafe extern "ptx-kernel" fn read_pick(logits: *const f32, stride: u32, ids: *mut i32, weight: *mut f32, tokens: u32) {
     unsafe {
         let (token, lane) = (block() * 8 + thread() / 32, thread() % 32);
         if hidden(token) < tokens as usize {
-            let logits = logits.add(token * (EXPERTS + 1));
+            let logits = logits.add(token * stride as usize);
             pick(logits, weight.add(token * (TOPK + 1)), |k, id| store_int_if(lane == 0, ids.add(token * TOPK + k), id as i32));
             store_if(lane == 0, weight.add(token * (TOPK + 1) + TOPK), sigmoid(read(logits.add(EXPERTS))));
         }

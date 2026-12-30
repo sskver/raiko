@@ -1,6 +1,10 @@
 //! The model on the GPU.
 
+use std::cell::RefCell;
+use std::time::Instant;
+
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
@@ -22,7 +26,7 @@ pub const ATTENTION_ROWS: usize = NQH * 2 * HD + 2 * NKV * HD;
 pub const INDEX_ROWS: usize = (IXH + 1) * IXD;
 pub const NGRAM_ROWS: usize = D + N;
 /// Shares attention splits its tokens into (kernels/attention.rs).
-pub const SHARES: usize = 32;
+pub const SHARES: usize = 33;
 
 /// What a token does to a recurrent head's state (kernels/recurrent.rs).
 const LOG: usize = 2 * HS + 4;
@@ -48,6 +52,8 @@ pub enum Mixer {
         input: [Buffer; 2],
         output: [Buffer; 2],
         index: Buffer,
+        /// the same as f16
+        index_long: Buffer,
         /// query, key, index query, index key
         norms: [Buffer; 4],
         k: Buffer,
@@ -61,6 +67,8 @@ pub struct Layer {
     pub mix: [Mix; 2],
     pub mixer: Mixer,
     pub router: Buffer,
+    /// the same as f16
+    pub router_long: Buffer,
     pub shared_gate_up: [Buffer; 2],
     pub shared_down: [Buffer; 2],
     pub gate_up: ([Buffer; 4], usize),
@@ -69,6 +77,8 @@ pub struct Layer {
 
 pub struct Ngram {
     pub input: Buffer,
+    /// the same as f16
+    pub input_long: Buffer,
     /// key, query, convolution
     pub norms: [Buffer; 3],
     pub conv: Buffer,
@@ -92,6 +102,7 @@ pub struct Kernels {
     pub prepare: Kernel,
     pub attend: Kernel,
     pub score: Kernel,
+    pub score_read: Kernel,
     pub choose: Kernel,
     gather: Kernel,
     pub ngram_gate: Kernel,
@@ -136,6 +147,9 @@ pub struct Work {
 /// Sees each layer's results: name, layer, values for every token of the pass.
 pub type Tap<'a> = &'a mut dyn FnMut(&str, usize, Vec<f32>) -> Result<()>;
 
+/// When the last part ended, and the seconds of each.
+pub type Laps = (Option<Instant>, Vec<(&'static str, f64)>);
+
 pub struct Engine<'a> {
     pub gpu: Gpu,
     pub m: &'a Model,
@@ -150,6 +164,9 @@ pub struct Engine<'a> {
     pub context: usize,
     /// index blocks attention looks at; the model wants KEEP, tests want few
     pub keep: usize,
+    pub pairs: bool,
+    /// what long passes spend their time on, if anyone asks: that takes waiting for the GPU after each part
+    pub laps: Option<RefCell<Laps>>,
     /// tokens of the last pass that stay
     pub kept: usize,
     /// of those, the ones whose updates recurrent states still wait for
@@ -181,6 +198,7 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         prepare: large.kernel("attention_prepare")?,
         attend: large.kernel("attention_attend")?,
         score: large.kernel("choose_score")?,
+        score_read: large.kernel("choose_score_read")?,
         choose: large.kernel("choose_best")?,
         gather: large.kernel("attention_gather")?,
         ngram_gate: small.kernel("ngram_gate")?,
@@ -215,6 +233,18 @@ impl Loader<'_> {
         q.resize(q.len() + zeros * ts[0].ne[0], 0);
         s.resize(s.len() + zeros * ts[0].ne[0] / 16, 0);
         Ok([self.gpu.upload(&q)?, self.gpu.upload(&s)?])
+    }
+    /// Rows of several matrices as f16, for long passes: a tile of kernels/tile.rs after the other, and larger by its gain.
+    fn halves(&self, ts: &[&Tensor]) -> Result<Buffer> {
+        let width = ts[0].ne[0];
+        let mut v = vec![];
+        for t in ts {
+            let mut rows = vec![0f32; width * t.rows()];
+            rows.par_chunks_exact_mut(width).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
+            v.par_extend(rows.par_iter().map(|v| half::f16::from_f32(v * read::TILE_GAIN).to_bits()));
+        }
+        v.resize((v.len() / width).next_multiple_of(read::TILE_ROWS) * width, 0);
+        self.gpu.upload(&v)
     }
     fn bf16(&self, ts: &[&Tensor]) -> Result<Buffer> {
         let mut v = vec![];
@@ -261,6 +291,7 @@ impl Loader<'_> {
                 input: self.q8(&[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?], 0)?,
                 output: self.q8(&[t("attn_output.weight")?], 0)?,
                 index: self.bf16(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
+                index_long: self.halves(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
                 norms: [
                     self.upload(t("attn_q_norm.weight")?)?,
                     self.upload(t("attn_k_norm.weight")?)?,
@@ -304,6 +335,7 @@ impl Loader<'_> {
             mix: [mix("attn")?, mix("ffn")?],
             mixer,
             router: self.bf16(&[t("ffn_gate_inp.weight")?, t("ffn_gate_inp_shexp.weight")?])?,
+            router_long: self.halves(&[t("ffn_gate_inp.weight")?, t("ffn_gate_inp_shexp.weight")?])?,
             shared_gate_up: self.q8(&[t("ffn_gate_shexp.weight")?, t("ffn_up_shexp.weight")?], 0)?,
             shared_down: self.q8(&[t("ffn_down_shexp.weight")?], 0)?,
             gate_up: self.planes(&planes(gate.ty, &both)?)?,
@@ -315,10 +347,10 @@ impl Loader<'_> {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize) -> Result<Self> {
+    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize) -> Result<Self> {
         let context = context.next_multiple_of(POOL);
         let (k, long) = kernels(&gpu)?;
-        let long = (long, read::Work::new(&gpu, context, keep)?);
+        let long = (long, read::Work::new(&gpu, context, keep, most)?);
         let load = Loader { gpu: &gpu, m, context };
         let t = |name: &str| m.gguf.tensor(name);
         let ple = |name: &str| m.layer(PLE_LAYER, &format!("ple_{name}.weight"));
@@ -330,6 +362,7 @@ impl<'a> Engine<'a> {
         eprintln!();
         let ngram = Ngram {
             input: load.bf16(&[ple("key")?, ple("value")?])?,
+            input_long: load.halves(&[ple("key")?, ple("value")?])?,
             norms: [load.upload(ple("norm_key")?)?, load.upload(ple("norm_query")?)?, load.upload(ple("norm_conv")?)?],
             conv: load.floats(ple("conv1d")?)?,
             history: gpu.zeros(RING * D * 4)?,
@@ -378,7 +411,22 @@ impl<'a> Engine<'a> {
             top: floats(5 * LANES)?,
             taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0, logged: 0, long, context, keep })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0, logged: 0, long, context, keep, pairs: true, laps: None })
+    }
+
+    /// Books the time since the last call under a name.
+    pub fn lap(&self, name: &'static str) -> Result<()> {
+        if let Some(laps) = &self.laps {
+            self.gpu.sync()?;
+            let (last, sums) = &mut *laps.borrow_mut();
+            let now = Instant::now();
+            let time = (now - last.replace(now).unwrap_or(now)).as_secs_f64();
+            match sums.iter_mut().find(|s| s.0 == name) {
+                Some(s) => s.1 += time,
+                None => sums.push((name, time)),
+            }
+        }
+        Ok(())
     }
 
     /// Forgets all tokens.
@@ -438,7 +486,7 @@ impl<'a> Engine<'a> {
                 unsafe { k.recurrent.launch(NVH, (1024, 1), passes * 4224 + t * (32 + HS * 4 + 128), &args)? };
                 output(o)
             }
-            Mixer::Attention { input: i, output: o, index, norms, k: keys, v: values, raw, pooled } => {
+            Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
                 input(i, ATTENTION_ROWS)?;
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs's `exact` and of attention.rs
@@ -448,7 +496,7 @@ impl<'a> Engine<'a> {
                         [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
                     self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
-                    self.choose(t, self.tokens.len(), s.iq.ptr, pooled)?;
+                    self.choose(t, self.tokens.len(), s.iq.ptr, pooled, false)?;
                     let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, self.long.1.list.ptr, self.keep as u64, pos];
                     self.k.attend.launch(t * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
@@ -459,20 +507,34 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Lists the index blocks that `t` tokens from `position` on look at, if they have to choose. `iq`: their queries.
-    pub fn choose(&self, t: usize, position: usize, iq: u64, pooled: &Buffer) -> Result<()> {
+    /// Rates all index blocks for `t` tokens from `position` on, if they have to choose. `iq`: their queries.
+    pub fn score(&self, t: usize, position: usize, iq: u64, pooled: &Buffer, long: bool) -> Result<bool> {
         let blocks = (position + t) / POOL;
         if blocks <= self.keep {
-            return Ok(());
+            return Ok(false);
         }
-        let (s, stride) = (&self.long.1, (self.context / POOL) as u64);
-        let parts = blocks.div_ceil(32).min(80);
+        let parts = blocks.div_ceil(32).min(if long { 160 } else { 80 });
+        let args = [iq, pooled.ptr, self.long.1.scores.ptr, (self.context / POOL) as u64, t as u64, blocks as u64, parts as u64];
         // SAFETY: choose.rs's parameters
         unsafe {
-            let args = [iq, pooled.ptr, s.scores.ptr, stride, t as u64, blocks as u64, parts as u64];
-            self.k.score.launch(t.div_ceil(8) * parts, (256, 1), 8 * IXH * IXD * 4 + 32 * (IXD * 4 + 16), &args)?;
-            self.k.choose.launch(t, (256, 1), 1024 + 64 + 16, &[s.scores.ptr, stride, s.list.ptr, self.keep as u64, position as u64])
+            if long {
+                self.k.score_read.launch(t.div_ceil(32) * parts, (256, 1), (32 * IXH + 32) * (IXD + 8) * 2, &args)?;
+            } else {
+                self.k.score.launch(t.div_ceil(8) * parts, (256, 1), 8 * IXH * IXD * 4 + 32 * (IXD * 4 + 16), &args)?;
+            }
         }
+        Ok(true)
+    }
+
+    /// Lists the index blocks that `t` tokens look at, if they have to choose.
+    pub fn choose(&self, t: usize, position: usize, iq: u64, pooled: &Buffer, long: bool) -> Result<()> {
+        if self.score(t, position, iq, pooled, long)? {
+            let s = &self.long.1;
+            let args = [s.scores.ptr, (self.context / POOL) as u64, s.list.ptr, self.keep as u64, position as u64];
+            // SAFETY: choose.rs's parameters
+            unsafe { self.k.choose.launch(t, (256, 1), 1024 + 64 + 16, &args)? };
+        }
+        Ok(())
     }
 
     fn experts(&self, t: usize, l: &Layer) -> Result<()> {

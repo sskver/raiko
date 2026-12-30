@@ -180,7 +180,8 @@ unsafe fn exact<const T: usize>(w: *const u32, x: *const f32, y: *mut f32, rows:
     }
 }
 
-/// The same for any number of tokens, CHUNK a block: rows / 8 blocks of 256 threads for each chunk.
+/// The same for any number of tokens, as long passes did it before tile.rs took f16 weights. CHUNK tokens a block: rows / 8 blocks of 256 threads for each chunk.
+#[cfg(lab)]
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn exact_read(w: *const u32, x: *const f32, y: *mut f32, rows: u32, tokens: u32) {
     const CHUNK: usize = 32;

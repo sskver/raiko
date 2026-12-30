@@ -7,7 +7,6 @@ use crate::engine::{Engine, MAXT, PTX};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::{Model, N};
 use crate::pack::quantize_q8;
-use crate::read::MAXREAD;
 use crate::sample::{Draft, Sampler};
 
 const HIDDEN: usize = 3 * N;
@@ -190,7 +189,7 @@ impl<'a> Drafter<'a> {
         let first = (n + after).saturating_sub(RING).min(n);
         self.len += first;
         for i in (first..n).step_by(MAXT) {
-            self.learn(e.long.1.taps.ptr + (i * N * 4) as u64, MAXT.min(n - i), MAXREAD)?;
+            self.learn(e.long.1.taps.ptr + (i * N * 4) as u64, MAXT.min(n - i), e.long.1.most)?;
         }
         Ok(())
     }

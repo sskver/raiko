@@ -1,17 +1,22 @@
 //! Long passes for prompts: up to MAXREAD tokens go through each layer at once, on the tensor cores.
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
+use crate::both::PAIR_SHARES;
 use crate::dflash::TAPS;
 use crate::engine::*;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
 use crate::model::*;
 
-/// Tokens one long pass can take.
-pub const MAXREAD: usize = 1528;
+/// Tokens the n-gram layer and the raw index keys take at once: they go through rings of 2048 rows.
+const RINGED: usize = 1528;
 /// What a block of kernels/tile.rs takes: tokens, rows, bytes of shared memory.
 const TILE: usize = 192;
-const TILE_ROWS: usize = 128;
+pub const TILE_ROWS: usize = 128;
+pub const TILE_GAIN: f32 = 64.0;
+/// Rows of the router with the shared expert's gate, in whole tiles.
+const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);
 const TILE_SHARED: usize = 2 * (TILE + TILE_ROWS) * 144;
 /// Rows of the hyper-connection's down projection, and of beta and alpha, with the empty ones that fill the tile.
 pub const LOW_ROWS: usize = 384;
@@ -21,7 +26,7 @@ const ATTEND: usize = 64;
 const PICKS: usize = TOPK + 1;
 
 pub struct Kernels {
-    tile: [Kernel; 4],
+    tile: [Kernel; 5],
     start: Kernel,
     streams: Kernel,
     low: Kernel,
@@ -29,9 +34,13 @@ pub struct Kernels {
     gate: Kernel,
     sum: Kernel,
     pick: Kernel,
-    exact: Kernel,
+    recurrent_prepare: Kernel,
     recurrent: Kernel,
     recurrent_out: Kernel,
+    attend: Kernel,
+    attend_pair: Kernel,
+    gather_pair: Kernel,
+    choose_pair: Kernel,
     gather: Kernel,
 }
 
@@ -64,17 +73,20 @@ pub struct Work {
     index: Buffer,
     tasks: Buffer,
     pub taps: Buffer,
+    /// tokens one long pass can take
+    pub most: usize,
     /// for ATTEND tokens: how each index block suits them, and the best ones
     pub scores: Buffer,
     pub list: Buffer,
+    counts: Buffer,
 }
 
 impl Kernels {
     pub fn new(gpu: &Gpu, large: &Module) -> Result<Self> {
         let tiles = gpu.module(PTX, Some(168))?;
         let k = |name: &str| large.kernel(name);
-        Ok(Self {
-            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?],
+        let kernels = Self {
+            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?],
             start: k("read_start")?,
             streams: k("read_streams")?,
             low: k("read_low")?,
@@ -82,20 +94,27 @@ impl Kernels {
             gate: k("read_gate")?,
             sum: k("read_sum")?,
             pick: k("read_pick")?,
-            exact: k("exact_read")?,
+            recurrent_prepare: k("recurrent_prepare")?,
             recurrent: k("recurrent_read")?,
             recurrent_out: k("recurrent_out")?,
+            attend: k("attention_attend_read")?,
+            attend_pair: k("attention_pair")?,
+            gather_pair: k("attention_gather_pair")?,
+            choose_pair: k("choose_pair")?,
             gather: k("attention_gather_read")?,
-        })
+        };
+        kernels.attend.prefer_shared()?;
+        kernels.attend_pair.prefer_shared()?;
+        Ok(kernels)
     }
 }
 
 impl Work {
-    pub fn new(gpu: &Gpu, context: usize, keep: usize) -> Result<Self> {
-        let floats = |n: usize| gpu.zeros(n * MAXREAD * 4);
-        let halves = |n: usize| gpu.zeros(n * MAXREAD * 2);
+    pub fn new(gpu: &Gpu, context: usize, keep: usize, most: usize) -> Result<Self> {
+        let floats = |n: usize| gpu.zeros(n * most * 4);
+        let halves = |n: usize| gpu.zeros(n * most * 2);
         // a task for each expert and TILE tokens
-        let tasks = NEXP + MAXREAD * TOPK / TILE;
+        let tasks = NEXP + most * TOPK / TILE;
         Ok(Self {
             embed: floats(N)?,
             r: floats(D)?,
@@ -116,13 +135,15 @@ impl Work {
             weight: floats(PICKS)?,
             made: floats(PICKS * N)?,
             place: floats(PICKS * 2)?,
-            order: gpu.upload(&(0..(MAXREAD * TOPK) as u32).collect::<Vec<_>>())?,
+            order: gpu.upload(&(0..(most * TOPK) as u32).collect::<Vec<_>>())?,
+            most,
             all: floats(1)?,
             index: floats(TOPK)?,
             tasks: gpu.zeros(tasks * 12)?,
             taps: floats(TAPS.len() * N)?,
             scores: gpu.alloc(ATTEND * context / POOL * 4)?,
             list: gpu.alloc(ATTEND * keep * 4)?,
+            counts: gpu.zeros(ATTEND / 2 * 4)?,
         })
     }
 }
@@ -160,13 +181,13 @@ fn group(ids: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 }
 
 /// How many of `left` tokens the next long pass takes; 0 if it is not worth one.
-pub fn pass(left: usize) -> usize {
+pub fn pass(left: usize, most: usize) -> usize {
     if left < 32 {
         return 0;
     }
     // recurrent_read keeps the last three tokens' inputs in a ring of 16 rows, and they must not land on the three of
     // the pass before, which another block may still be reading
-    let n = left.min(MAXREAD);
+    let n = left.min(most);
     match n % 16 {
         0..3 => n - n % 16 - 3,
         r @ 14.. => n - (r - 13),
@@ -178,7 +199,7 @@ impl Engine<'_> {
     /// x is f16, y f32.
     #[allow(clippy::too_many_arguments)]
     fn tile(&self, w: &[u64; 4], bits: usize, width: usize, rows: usize, tasks: (&Buffer, usize), index: &Buffer, x: u64, y: u64) -> Result<()> {
-        let k = &self.long.0.tile[match bits { 8 => 3, b => b - 4 }];
+        let k = &self.long.0.tile[match bits { 8 => 3, 16 => 4, b => b - 4 }];
         let args = [w[0], w[1], w[2], w[3], width as u64, rows as u64, tasks.0.ptr, index.ptr, x, width as u64, y];
         // SAFETY: tile.rs's parameters
         unsafe { k.launch(tasks.1 * rows / TILE_ROWS, (384, 1), TILE_SHARED, &args) }
@@ -195,11 +216,15 @@ impl Engine<'_> {
         // SAFETY: the parameters of read.rs and tile.rs
         unsafe {
             k.streams.launch(t * HC, (256, 1), 32, &[s.r.ptr, s.last.ptr, s.inject.ptr, norm.ptr, s.n.ptr, write as u64])?;
+            self.lap("mix streams")?;
             self.tile(&[dq.ptr, 0, ds.ptr, 0], 8, D, LOW_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.n.ptr, s.low.ptr)?;
+            self.lap("mix down")?;
             k.low.launch(t, (256, 1), 0, &[&s.low, &s.h, &s.inject].map(|b| b.ptr))?;
             self.tile(&[uq.ptr, 0, us.ptr, 0], 8, LR, D, (&s.all, t.div_ceil(TILE)), &s.order, s.h.ptr, s.rows.ptr)?;
-            k.mixed.launch(t * 8, (256, 1), 0, &[&s.n, &s.rows, &s.x, &s.half_x].map(|b| b.ptr))
+            self.lap("mix up")?;
+            k.mixed.launch(t * 8, (256, 1), 0, &[&s.n, &s.rows, &s.x, &s.half_x].map(|b| b.ptr))?;
         }
+        self.lap("mix gates")
     }
 
     fn read_mixer(&self, t: usize, l: usize) -> Result<()> {
@@ -208,38 +233,77 @@ impl Engine<'_> {
         match &self.layers[l].mixer {
             Mixer::Recurrent { input, output, rest, history, state, log } => {
                 self.dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
+                self.lap("recurrent in")?;
                 let [gq, gs, conv, a, dt, norm] = rest;
                 self.tile(&[gq.ptr, 0, gs.ptr, 0], 8, N, GATE_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.low.ptr)?;
-                let mut args = [&s.rows, &s.low, conv, a, dt, history, state, &s.q, log].map(|b| b.ptr).to_vec();
-                args.extend([self.logged as u64, pos as u64, t as u64]);
+                // `made` is free until the experts
+                let mut prepare = [&s.rows, &s.low, conv, a, dt, history, &s.made].map(|b| b.ptr).to_vec();
+                prepare.extend([pos as u64, t as u64]);
+                let args = [s.made.ptr, state.ptr, s.q.ptr, log.ptr, self.logged as u64, t as u64];
                 // SAFETY: recurrent.rs's parameters
                 unsafe {
-                    k.recurrent.launch(NVH * 2, (512, 1), MAXT * (2 * HS + HS / 2) * 33 / 8, &args)?;
+                    k.recurrent_prepare.launch(4 * t.div_ceil(32), (256, 1), 0, &prepare)?;
+                    self.lap("recurrent prepare")?;
+                    k.recurrent.launch(NVH * 2, (512, 1), 0, &args)?;
+                    self.lap("recurrent state")?;
                     k.recurrent_out.launch(t * NVH / 2, (256, 1), 32, &[&s.q, &s.rows, norm, &s.h].map(|b| b.ptr))?
                 };
+                self.lap("recurrent out")?;
                 self.dense(output, NVH * HS, N, t, &s.h, &s.last)
             }
-            Mixer::Attention { input, output, index, norms, k: keys, v: values, raw, pooled } => {
+            Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled } => {
                 self.dense(input, N, ATTENTION_ROWS, t, &s.half_x, &s.rows)?;
+                self.lap("attention in")?;
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs and attention.rs
                 unsafe {
-                    k.exact.launch(INDEX_ROWS / 8 * t.div_ceil(32), (256, 1), 0, &[index.ptr, s.x.ptr, s.index_rows.ptr, INDEX_ROWS as u64, t as u64])?;
-                    let mut args =
-                        [&s.rows, &s.index_rows, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
-                    args.push(pos as u64);
-                    self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
+                    self.tile(&[index_long.ptr, 0, 0, 0], 16, N, INDEX_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.index_rows.ptr)?;
+                    for first in (0..t).step_by(RINGED) {
+                        let count = RINGED.min(t - first);
+                        let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
+                        let args = [
+                            at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.rope.ptr,
+                            at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64,
+                        ];
+                        self.k.prepare.launch(count * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
+                    }
+                    self.lap("attention prepare")?;
                     for first in (0..t).step_by(ATTEND) {
                         let n = ATTEND.min(t - first);
                         let q = s.q.ptr + (first * NQH * HD * 4) as u64;
-                        self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled)?;
-                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64];
-                        self.k.attend.launch(n * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                         let input = s.rows.ptr + (first * ATTENTION_ROWS * 4) as u64;
                         let y = s.h.ptr + (first * NQH * HD * 2) as u64;
+                        if self.pairs {
+                            let (pos, pairs) = (pos + first, n.div_ceil(2));
+                            let listed = self.score(n, pos, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true)?;
+                            self.lap("att score")?;
+                            if listed {
+                                let stride = (self.context / POOL) as u64;
+                                let args = [s.scores.ptr, stride, s.list.ptr, s.counts.ptr, self.keep as u64, pos as u64, n as u64];
+                                k.choose_pair.launch(pairs, (256, 1), 1024 + 64 + 16, &args)?;
+                                self.lap("att choose")?;
+                            }
+                            let listed = listed as u64;
+                            let args = [
+                                q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, s.counts.ptr, self.keep as u64, pos as u64,
+                                n as u64, listed, 0,
+                            ];
+                            let shared = (16 + 64) * (HD + 8) * 2 + 16 * 72 * 2 + 16 * 4;
+                            k.attend_pair.launch(pairs * NKV * PAIR_SHARES, (256, 1), shared, &args)?;
+                            let args = [s.part.ptr, s.sums.ptr, input, y, s.counts.ptr, pos as u64, listed];
+                            k.gather_pair.launch(n * NQH, (256, 1), PAIR_SHARES * 8, &args)?;
+                            self.lap("att attend")?;
+                            continue;
+                        }
+                        self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true)?;
+                        self.lap("att choose")?;
+                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64];
+                        k.attend.launch(n * NKV * SHARES, (256, 1), 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2, &args)?;
                         k.gather.launch(n * NQH, (256, 1), SHARES * 8, &[s.part.ptr, s.sums.ptr, input, y])?;
+                        self.lap("att attend")?;
                     }
                 }
+                self.lap("attention")?;
                 self.dense(output, NQH * HD, N, t, &s.h, &s.last)
             }
         }
@@ -249,8 +313,10 @@ impl Engine<'_> {
         let (k, s) = &self.long;
         // SAFETY: the parameters of dense.rs and experts.rs
         unsafe {
-            k.exact.launch((NEXP + 1).div_ceil(8) * t.div_ceil(32), (256, 1), 0, &[l.router.ptr, s.x.ptr, s.rows.ptr, NEXP as u64 + 1, t as u64])?;
-            k.pick.launch(t.div_ceil(8), (256, 1), 0, &[s.rows.ptr, s.ids.ptr, s.weight.ptr, t as u64])?;
+            let all = (&s.all, t.div_ceil(TILE));
+            self.tile(&[l.router_long.ptr, 0, 0, 0], 16, N, ROUTER_ROWS, all, &s.order, s.half_x.ptr, s.rows.ptr)?;
+            k.pick.launch(t.div_ceil(8), (256, 1), 0, &[s.rows.ptr, ROUTER_ROWS as u64, s.ids.ptr, s.weight.ptr, t as u64])?;
+            self.lap("route")?;
         }
         let ids: Vec<u32> = s.ids.read_f32(t * TOPK)?.iter().map(|v| v.to_bits()).collect();
         // the shared expert needs no picks, and keeps the GPU busy while the host sorts them
@@ -260,17 +326,21 @@ impl Engine<'_> {
         s.index.write(0, &index)?;
         s.tasks.write(0, &tasks)?;
         s.place.write(0, &place)?;
+        self.lap("group, shared gate/up")?;
         let tasks = (&s.tasks, tasks.len() / 3);
         let ptr = |w: &[Buffer; 4]| [w[0].ptr, w[1].ptr, w[2].ptr, w[3].ptr];
         // SAFETY: the parameters of read.rs
         unsafe {
             k.gate.launch(t * 2, (256, 1), 0, &[s.rows.ptr, shared(&s.h, FF * 2)])?;
             self.tile(&ptr(&l.gate_up.0), l.gate_up.1, N, 2 * FF, tasks, &s.index, s.half_x.ptr, s.made.ptr)?;
+            self.lap("gate/up")?;
             k.gate.launch(t * TOPK * 2, (256, 1), 0, &[s.made.ptr, s.h.ptr])?;
             let [q, d] = &l.shared_down;
             let all = (&s.all, t.div_ceil(TILE));
             self.tile(&[q.ptr, 0, d.ptr, 0], 8, FF, N, all, &s.order, shared(&s.h, FF * 2), shared(&s.made, N * 4))?;
+            self.lap("shared down")?;
             self.tile(&ptr(&l.down.0), l.down.1, FF, N, tasks, &s.order, s.h.ptr, s.made.ptr)?;
+            self.lap("down")?;
             k.sum.launch(t * 8, (256, 1), 0, &[&s.made, &s.place, &s.weight, &s.last].map(|b| b.ptr))
         }
     }
@@ -278,51 +348,67 @@ impl Engine<'_> {
     /// Takes `pass(..)` tokens at once and leaves the logits after the last on the GPU. None of them can be taken back.
     /// `tap` sees what the layers do.
     pub fn read(&mut self, tokens: &[usize], mut tap: Option<Tap>) -> Result<()> {
+        self.lap("")?;
         let t = tokens.len();
-        ensure!(t > 0 && pass(t) == t, "{t} tokens in one long pass");
+        ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         let mut all = self.tokens.clone();
-        let (mut embed, mut words) = (vec![0.0; t * N], Vec::with_capacity(t * N));
-        for (&token, e) in tokens.iter().zip(embed.chunks_exact_mut(N)) {
-            ensure!(token < VOCAB, "token {token} is outside the vocabulary");
-            self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, token, e);
-            all.push(token);
-            words.extend(self.m.ngram(&all)?);
-        }
+        let before = all.len();
+        all.extend(tokens);
+        let (mut embed, mut words) = (vec![0.0; t * N], vec![0u16; t * N]);
+        let table = self.m.gguf.tensor("token_embd.weight")?;
+        let m = self.m;
+        embed.par_chunks_exact_mut(N).zip(words.par_chunks_exact_mut(N)).enumerate().try_for_each(|(i, (e, words))| {
+            let end = before + i + 1;
+            ensure!(all[end - 1] < VOCAB, "token {} is outside the vocabulary", all[end - 1]);
+            m.gguf.row(table, all[end - 1], e);
+            let e = m.ngram(&all[end.saturating_sub(NGRAM)..end])?;
+            words.iter_mut().zip(e).for_each(|(w, e)| *w = half::f16::from_f32(e).to_bits());
+            Ok(())
+        })?;
         let (k, s) = &self.long;
         let mut see = |name: &str, l: usize, b: &Buffer| match &mut tap {
             Some(tap) => tap(name, l, b.read_f32(t * N)?),
             None => Ok(()),
         };
+        self.lap("embed")?;
         s.embed.write(0, &embed)?;
-        s.last.write(0, &words)?;
+        s.last.write(0, &words)?; // f16
         s.all.write(0, &tasks(0, 0, t).collect::<Vec<_>>())?;
         // SAFETY: the parameters of read.rs, dense.rs and ngram.rs
         unsafe {
             k.start.launch(t * 8, (256, 1), 0, &[s.embed.ptr, s.r.ptr])?;
             // the words wait there until layer 1
             let n = &self.ngram;
-            s.embed.copy(0, &s.last, t * N * 4)?;
+            s.embed.copy(0, &s.last, t * N * 2)?;
             for (l, layer) in self.layers.iter().enumerate() {
                 let write = l > 0;
                 if l == PLE_LAYER {
-                    k.exact.launch(NGRAM_ROWS / 8 * t.div_ceil(32), (256, 1), 0, &[n.input.ptr, s.embed.ptr, s.rows.ptr, NGRAM_ROWS as u64, t as u64])?;
                     let [kn, qn, cn] = &n.norms;
-                    let mut args = [&s.r, &s.last, &s.inject, &s.rows, kn, qn, cn, &n.history].map(|b| b.ptr).to_vec();
-                    args.push(self.tokens.len() as u64);
-                    self.k.ngram_gate.launch(t * HC, (1024, 1), 512, &args)?;
-                    self.k.ngram_conv.launch(t * 32, (256, 1), 0, &[s.r.ptr, n.history.ptr, n.conv.ptr, self.tokens.len() as u64])?;
+                    let all = (&s.all, t.div_ceil(TILE));
+                    self.tile(&[n.input_long.ptr, 0, 0, 0], 16, N, NGRAM_ROWS, all, &s.order, s.embed.ptr, s.rows.ptr)?;
+                    self.lap("n-gram")?;
+                    for first in (0..t).step_by(RINGED) {
+                        let (count, pos) = (RINGED.min(t - first), (self.tokens.len() + first) as u64);
+                        let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
+                        let r = at(&s.r, D);
+                        let args = [r, at(&s.last, N), at(&s.inject, HC), at(&s.rows, NGRAM_ROWS), kn.ptr, qn.ptr, cn.ptr, n.history.ptr, pos];
+                        self.k.ngram_gate.launch(count * HC, (1024, 1), 512, &args)?;
+                        self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, n.history.ptr, n.conv.ptr, pos])?;
+                    }
                 }
                 self.read_mix(t, &layer.mix[0], write && l != PLE_LAYER)?;
                 see("mixer_in", l, &s.x)?;
                 if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
-                    s.taps.copy(i * MAXREAD * N * 4, &s.x, t * N * 4)?;
+                    s.taps.copy(i * s.most * N * 4, &s.x, t * N * 4)?;
                 }
                 self.read_mixer(t, l)?;
+                self.lap("mixer out")?;
                 see("mixer_out", l, &s.last)?;
                 self.read_mix(t, &layer.mix[1], true)?;
                 see("ffn_in", l, &s.x)?;
                 self.read_experts(t, layer)?;
+                self.lap("sum")?;
                 see("ffn_out", l, &s.last)?;
             }
             self.read_mix(t, &self.head.0, true)?;
@@ -334,6 +420,7 @@ impl Engine<'_> {
             self.tile(&[q.ptr, 0, d.ptr, 0], 8, N, VOCAB, (&s.tasks, 1), &s.order, x, self.w.out.ptr)?;
         }
         self.gpu.sync()?;
+        self.lap("head")?;
         self.tokens = all;
         self.kept = t;
         self.logged = 0;

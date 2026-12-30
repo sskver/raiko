@@ -187,7 +187,7 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         let (start, mut left) = (std::time::Instant::now(), prompt);
         let mut logits = vec![];
         while !left.is_empty() {
-            let n = if long { crate::read::pass(left.len()) } else { 0 };
+            let n = if long { crate::read::pass(left.len(), engine.long.1.most) } else { 0 };
             let taken = if n > 0 { n } else { left.len().min(MAXT) };
             if n > 0 { engine.read(&left[..n], None)? } else { engine.forward(&left[..taken], 1, None, None)? }
             left = &left[taken..];
@@ -216,7 +216,7 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 /// Where long passes leave the short ones' way: every layer's results, in the order they are made.
 fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     type Seen = Vec<(String, usize, Vec<f32>)>;
-    let n = crate::read::pass(prompt.len());
+    let n = crate::read::pass(prompt.len(), engine.long.1.most);
     engine.reset()?;
     let mut short: Seen = vec![];
     for part in prompt[..n].chunks(MAXT) {
@@ -255,7 +255,7 @@ fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 /// Both ways of reading against the CPU's floats, by the last hidden state of every token. Slow: the CPU takes most of
 /// a second for a token.
 pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize]) -> Result<()> {
-    let prompt = &prompt[..crate::read::pass(prompt.len())];
+    let prompt = &prompt[..crate::read::pass(prompt.len(), engine.long.1.most)];
     let want = RefCell::new(vec![]);
     let mut r = Reference::new(m);
     r.keep = engine.keep;
@@ -293,5 +293,39 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize]) -> Result<()> {
         });
         println!("{name} passes against the CPU, (middle, 90%) error in each quarter of {} tokens: {:.3?}", prompt.len(), quarters.collect::<Vec<_>>());
     }
+    Ok(())
+}
+
+/// The first attention layer with tokens in pairs and alone: the same numbers go in, so the same must come out.
+pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    let mut all: Vec<Vec<f32>> = vec![];
+    for pairs in [false, true] {
+        engine.reset()?;
+        engine.pairs = pairs;
+        let mut seen = vec![];
+        let mut left = prompt;
+        loop {
+            let n = crate::read::pass(left.len(), engine.long.1.most);
+            if n == 0 {
+                break;
+            }
+            let mut tap = |name: &str, l: usize, v: Vec<f32>| {
+                if l == 3 && name == "mixer_out" {
+                    seen.extend(v);
+                }
+                Ok(())
+            };
+            engine.read(&left[..n], Some(&mut tap))?;
+            left = &left[n..];
+        }
+        all.push(seen);
+    }
+    let errors: Vec<f64> = all[0].chunks_exact(N).zip(all[1].chunks_exact(N)).map(|(a, b)| rms(a.iter().zip(b).map(|(a, b)| a - b)) / rms(a.iter().copied())).collect();
+    let worst = errors.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1));
+    let mut sorted = errors.clone();
+    sorted.sort_by(f64::total_cmp);
+    let bad = errors.iter().filter(|e| **e > 1e-2).count();
+    println!("{} tokens in pairs against alone: middle {:.1e}, worst (token, error) {worst:?}", errors.len(), sorted[sorted.len() / 2]);
+    ensure!(bad == 0, "{bad} tokens are wrong");
     Ok(())
 }

@@ -1,0 +1,254 @@
+//! Experiments on the GPU that need no model. LAB.md says what came of them.
+
+use anyhow::Result;
+
+use crate::gpu::Gpu;
+
+const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/lab.ptx"));
+
+pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
+    println!("{}", gpu.name()?);
+    if only.is_none_or(|o| o == "limits") {
+        limits(gpu)?;
+    }
+    if only.is_none_or(|o| o == "tile") {
+        tile(gpu)?;
+    }
+    if only.is_none_or(|o| o == "attention") {
+        attention(gpu, false)?;
+        attention(gpu, true)?;
+    }
+    if only.is_none_or(|o| o == "small") {
+        small(gpu)?;
+    }
+    Ok(())
+}
+
+/// The best of 5 runs after a first one, in ms.
+fn best(gpu: &Gpu, run: impl Fn() -> Result<()>) -> Result<f32> {
+    run()?;
+    let mut time = f32::INFINITY;
+    for _ in 0..5 {
+        time = time.min(gpu.time(&run)?);
+    }
+    Ok(time)
+}
+
+fn limits(gpu: &Gpu) -> Result<()> {
+    let out = gpu.zeros(4096)?;
+    let say = |name: &str, amount: f64, unit: &str, ms: f32| println!("  {name:<58} {:>7.1} {unit}", amount / ms as f64 / 1e9);
+    println!("products (T/s)");
+    let module = &gpu.module(PTX, Some(168))?;
+    for threads in [128, 256, 384] {
+        let (blocks, n) = (80 * 1024 / threads, 4000u64);
+        let warps = (blocks * threads / 32) as f64;
+        for (name, per_warp, what) in [
+            ("lab_tensor", 4.0 * 4096.0, "tensor cores, all in registers"),
+            ("lab_tensor_1", 2.0 * 4096.0, "3 loads from shared memory for 2 products"),
+            ("lab_tensor_2", 4.0 * 4096.0, "4 loads for 4"),
+            ("lab_tensor_4", 8.0 * 4096.0, "6 loads for 8"),
+            ("lab_tensor_6", 12.0 * 4096.0, "8 loads for 12, as tile.rs"),
+            ("lab_int8", 32.0 * 32.0 * 4.0, "int8"),
+            ("lab_float", 32.0 * 32.0, "f32"),
+        ] {
+            let kernel = module.kernel(name)?;
+            // SAFETY: lab.rs's parameters
+            let ms = best(gpu, || unsafe { kernel.launch(blocks, (threads as u32, 1), 32 * 1024, &[out.ptr, n]) })?;
+            say(&format!("{what}, {threads} threads a block"), warps * per_warp * n as f64, "T/s", ms);
+        }
+    }
+    println!("reading (GB/s)");
+    for (name, bytes, what) in [("lab_shared_16", 16.0, "shared memory, 16 bytes a lane"), ("lab_shared_8", 8.0, "shared memory, 8 bytes a lane"), ("lab_shared_4", 4.0, "shared memory, 4 bytes a lane"),
+        ("lab_shared_store_16", 16.0, "storing 16 bytes a lane"), ("lab_shared_store_8", 8.0, "storing 8"), ("lab_shared_store_4", 4.0, "storing 4")] {
+        let kernel = module.kernel(name)?;
+        let (blocks, n) = (320, 4000u64);
+        // SAFETY: lab.rs's parameters
+        let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), 32 * 1024, &[out.ptr, n]) })?;
+        say(what, (blocks * 256) as f64 * 4.0 * bytes * n as f64 * 1e3, "GB/s", ms);
+    }
+    let memory = gpu.alloc(24 << 30)?;
+    for (what, bytes, rounds, apart) in [
+        ("4 MB, from L2", 4u64 << 20, 1000u64, 1u64),
+        ("1 GB in order", 1 << 30, 4, 1),
+        ("1 GB, each 4 KB on another page", 1 << 30, 4, 513),
+        ("24 GB in order", 24 << 30, 1, 1),
+        ("24 GB, each 4 KB on another page", 24 << 30, 1, 513),
+        ("24 GB, each 4 KB 32 MB on", 24 << 30, 1, 8193),
+    ] {
+        for (name, lines) in [("lab_memory_4", 4), ("lab_memory_1", 1)] {
+            let kernel = module.kernel(name)?;
+            for blocks in [160, 320] {
+                // SAFETY: lab.rs's parameters
+                let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), 0, &[memory.ptr, bytes, rounds, apart, out.ptr]) })?;
+                say(&format!("{what}, {lines} lines a load, {blocks} blocks"), (bytes * rounds) as f64 * 1e3, "GB/s", ms);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// kernels/tile.rs and variants of it, on numbers that mean nothing. The shapes are those of the model.
+fn tile(gpu: &Gpu) -> Result<()> {
+    let module = gpu.module(PTX, Some(168))?;
+    let mut x = 1u32;
+    let mut noise = |n: usize| -> Vec<u32> {
+        (0..n).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x }).collect()
+    };
+    let weights = gpu.upload(&noise(256 << 20 >> 2))?;
+    let small = gpu.upload(&vec![0x1400_1400u32; 32 << 20 >> 2])?;
+    let input = gpu.upload(&noise(64 << 20 >> 2).iter().map(|v| v & 0x3fff_3fff).collect::<Vec<_>>())?;
+    let y = gpu.alloc(1 << 30)?;
+    for (what, width, rows, matrices, tokens) in [
+        ("dense 2048 -> 12288, 1536 tokens", 2048usize, 12288usize, 1usize, 1536usize),
+        ("dense 2048 -> 12288, 8184 tokens", 2048, 12288, 1, 8184),
+        ("dense 4096 -> 2048, 1536 tokens", 4096, 2048, 1, 1536),
+        ("dense 256 -> 8192, 1536 tokens", 256, 8192, 1, 1536),
+        ("router 2048 -> 384, 8184 tokens", 2048, 384, 1, 8184),
+        ("n-gram 2048 -> 10240, 8184 tokens", 2048, 10240, 1, 8184),
+        ("experts 2048 -> 1024, 256 tokens each", 2048, 1024, 64, 256),
+        ("experts 2048 -> 1024, 48 tokens each", 2048, 1024, 256, 48),
+        ("experts 512 -> 2048, 256 tokens each", 512, 2048, 64, 256),
+    ] {
+        let total = matrices * tokens;
+        let index: Vec<u32> = (0..total).map(|i| (if matrices > 1 { i * 577 % 8184 } else { i }) as u32).collect();
+        let tasks: Vec<u32> = (0..matrices)
+            .flat_map(|e| (0..tokens).step_by(192).flat_map(move |f| [e as u32, (e * tokens + f) as u32, (tokens - f).min(192) as u32]))
+            .collect();
+        let blocks = tasks.len() / 3 * rows / 128;
+        let (index, tasks) = (gpu.upload(&index)?, gpu.upload(&tasks)?);
+        let names: &[&str] = if matrices > 1 { &["tile_5", "lab_tile_5_store_16", "lab_tile_5_store_8", "lab_tile_5_store_4"] } else { &["tile_8", "lab_tile_8_make_16", "lab_tile_8_make_8", "lab_tile_8_make_4", "lab_tile_8_store_16", "lab_tile_8_store_8", "lab_tile_8_store_4", "tile_16"] };
+        println!("{what}");
+        for name in names {
+            let kernel = module.kernel(name)?;
+            let args = [weights.ptr, weights.ptr, small.ptr, small.ptr, width as u64, rows as u64, tasks.ptr, index.ptr, input.ptr, width as u64, y.ptr];
+            // SAFETY: tile.rs's parameters; the largest y is 8184 x 12288 floats
+            let ms = best(gpu, || unsafe { kernel.launch(blocks, (384, 1), 2 * (192 + 128) * 144, &args) })?;
+            println!("  {name:<24} {:>8.3} ms {:>6.1} T/s", ms, (total * rows * width) as f64 / ms as f64 / 1e9);
+        }
+    }
+    Ok(())
+}
+
+/// Attention of 64 tokens deep in a prompt, with the blocks that the model really picked there (testdata/picks.bin: 5
+/// layers, each the position and 64 x 512 numbers of blocks), and random queries, keys and values.
+fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
+    const T: usize = 64;
+    const KEEP: usize = 512;
+    const SHARED: usize = (16 + 64) * 264 * 2 + 16 * 72 * 2 + 16 * 4;
+    let module = gpu.module(PTX, Some(128))?;
+    let data = include_bytes!("../testdata/picks.bin");
+    let mut x = 1u32;
+    let mut noise = |n: usize| -> Vec<f32> {
+        let mut one = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as f32 / u32::MAX as f32 };
+        (0..n).map(|_| (one() + one() + one() + one() - 2.0) * 1.7).collect()
+    };
+    let context = 54000;
+    let halves = |v: Vec<f32>| v.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect::<Vec<_>>();
+    let (k, v) = (gpu.upload(&halves(noise(context * 512)))?, gpu.upload(&halves(noise(context * 512)))?);
+    let q = gpu.upload(&noise(T * 16 * 256))?;
+    let (part, sums) = (gpu.alloc(T * 16 * 33 * 1024)?, gpu.alloc(T * 16 * 33 * 8)?);
+    let mut total = [0f32; 9];
+    // GPU blocks for a pair, and what is new
+    let names = [
+        ("attention_attend_read", 33), ("lab_solo", 16), ("lab_solo_ahead", 16), ("lab_pair_4", 4), ("lab_pair_8", 8), ("attention_pair", crate::both::PAIR_SHARES),
+        ("lab_pair_16", 16), ("lab_pair_ahead", 16), ("lab_split", 8),
+    ];
+    let mut union = 0.0;
+    for layer in data.chunks_exact(4 + T * KEEP * 2) {
+        let position = u32::from_le_bytes([layer[0], layer[1], layer[2], layer[3]]) as usize;
+        let picks: Vec<u32> = layer[4..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).collect();
+        // what choose_pair would leave
+        let (mut both, mut counts) = (vec![0u32; T * KEEP], vec![]);
+        let (mut alone, mut ones) = (vec![0u32; T * KEEP], vec![]);
+        for t in 0..T {
+            let finished = ((position + t + 1) / 4) as u32;
+            let own = &picks[t * KEEP..][..KEEP];
+            let n = own.iter().filter(|b| **b < finished).count();
+            own.iter().enumerate().take(n).for_each(|(i, b)| alone[t * KEEP + i] = b | 1 << 30);
+            ones.push(n as u32);
+        }
+        for pair in 0..T / 2 {
+            let (a, b) = (&picks[pair * 2 * KEEP..][..KEEP], &picks[(pair * 2 + 1) * KEEP..][..KEEP]);
+            let (first, second) = ((position + pair * 2 + 1) / 4, (position + pair * 2 + 2) / 4);
+            let mut all: Vec<u32> = a.iter().chain(b).copied().filter(|b| (*b as usize) < first).collect();
+            all.sort_unstable();
+            all.dedup();
+            for (i, block) in all.iter().enumerate() {
+                let bit = |l: &[u32], at: u32| (l.binary_search(block).is_ok() as u32) << at;
+                both[pair * 2 * KEEP + i] = block | bit(a, 30) | bit(b, 31);
+            }
+            let open = first == second || b.contains(&(first as u32));
+            union += all.len() as f32 / (T / 2 * KEEP * 5) as f32;
+            counts.push(all.len() as u32 | (open as u32) << 31);
+        }
+        // where the first pair's list is cut into even parts, all pairs' lists are cut
+        let cut = |parts: usize| -> Vec<u32> {
+            let n = (counts[0] & 0x7fff_ffff) as usize;
+            let cuts: Vec<u32> = (1..parts).map(|p| both[n * p / parts] & 0x3fff_ffff).collect();
+            (0..T / 2)
+                .flat_map(|pair| {
+                    let n = (counts[pair] & 0x7fff_ffff) as usize;
+                    let list = &both[pair * 2 * KEEP..][..n];
+                    let mid = cuts.iter().map(|c| list.partition_point(|b| b & 0x3fff_ffff < *c) as u32);
+                    std::iter::once(0).chain(mid).chain([n as u32 + 1]).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let starts = gpu.upload(&cut(8))?;
+        // the same work, with everything in a corner that fits the L2 cache
+        let corner = |l: &[u32]| if cached { l.iter().map(|e| e & 0xc000_00ff).collect() } else { l.to_vec() };
+        let (picks, both, alone) = (corner(&picks), corner(&both), corner(&alone));
+        let (single, both, alone) = (gpu.upload(&picks)?, gpu.upload(&both)?, gpu.upload(&alone)?);
+        let (counts, ones) = (gpu.upload(&counts)?, gpu.upload(&ones)?);
+        for (i, (name, parts)) in names.iter().enumerate() {
+            let kernel = module.kernel(name)?;
+            kernel.prefer_shared()?;
+            let ptr = |b: &crate::gpu::Buffer| b.ptr;
+            let (args, blocks, shared);
+            if i == 0 {
+                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(&single), KEEP as u64, position as u64];
+                (blocks, shared) = (T * 2 * 33, 8 * 1280 + 64 * 264 * 2 + 16 * 72 * 2);
+            } else {
+                let solo = name.contains("solo");
+                let (list, n) = if solo { (&alone, &ones) } else { (&both, &counts) };
+                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(list), ptr(n), KEEP as u64, position as u64, T as u64, 1, ptr(&starts)];
+                (blocks, shared) = (if solo { T } else { T / 2 } * 2 * parts, SHARED);
+            }
+            // SAFETY: attention.rs's parameters
+            total[i] += best(gpu, || unsafe { kernel.launch(blocks, (256, 1), shared, &args) })?;
+        }
+    }
+    println!("attention of 64 tokens at 53K, mean of 5 layers; a pair's blocks: {union:.2} times a token's{}", if cached { ", ALL READS FROM L2" } else { "" });
+    for ((name, _), total) in names.iter().zip(total) {
+        // 10 such layers
+        println!("  {name:<24} {:>7.1} us, {:>5.1} us a token in 10 layers", total * 200.0, total * 200.0 * 10.0 / 64.0);
+    }
+    Ok(())
+}
+
+/// The kernels between the matrices, for 8184 tokens. Beside each: the memory it has to touch, and how fast that goes.
+fn small(gpu: &Gpu) -> Result<()> {
+    const T: usize = 8184;
+    let module = gpu.module(PTX, Some(128))?;
+    let f = |n: usize| gpu.zeros(n * T * 4);
+    let (r, last, inject, norm, half, x, rows, low) = (f(8192)?, f(2048)?, f(4)?, gpu.zeros(8192 * 4)?, f(4096)?, f(2048)?, f(12288)?, f(384)?);
+    let (router, ids, weight, made, place) = (gpu.zeros(257 * 4096)?, f(8)?, f(9)?, f(9 * 2048)?, f(18)?);
+    let t = T as u64;
+    let p = |b: &crate::gpu::Buffer| b.ptr;
+    println!("for {T} tokens");
+    for (name, blocks, shared, args, bytes) in [
+        ("read_streams", T * 4, 32, vec![p(&r), p(&last), p(&inject), p(&norm), p(&half), 1], (2 * 8192 + 2048 + 4096) * 4),
+        ("read_mixed", T * 8, 0, vec![p(&half), p(&rows), p(&x), p(&made)], (4096 + 8192 + 2048 + 1024) * 4),
+        ("read_low", T, 0, vec![p(&low), p(&half), p(&inject)], (260 + 128) * 4),
+        ("exact_read", 33 * T.div_ceil(32), 0, vec![p(&router), p(&x), p(&rows), 257, t], (2048 + 257) * 4),
+        ("read_pick", T.div_ceil(8), 0, vec![p(&rows), 384, p(&ids), p(&weight), t], 257 * 4),
+        ("read_gate", T * 16, 0, vec![p(&made), p(&half)], 8 * (1024 + 256) * 4),
+        ("read_sum", T * 8, 0, vec![p(&made), p(&place), p(&weight), p(&last)], 10 * 2048 * 4),
+    ] {
+        let kernel = module.kernel(name)?;
+        // SAFETY: the parameters of read.rs, dense.rs and experts.rs; what `place` and `ids` name is all 0
+        let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), shared, &args) })?;
+        println!("  {name:<16} {ms:>7.3} ms {:>7.3} us a token {:>7.0} GB/s", ms * 1e3 / T as f32, (bytes * T) as f32 / ms / 1e6);
+    }
+    Ok(())
+}

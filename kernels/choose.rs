@@ -1,6 +1,7 @@
 //! Beyond a few thousand tokens attention looks only at the blocks of POOL tokens that suit the token best: `score`
 //! rates them all, `choose` lists the best ones in their own order.
 
+use crate::tensor::*;
 use crate::volta::*;
 
 const POOL: usize = 4;
@@ -57,6 +58,95 @@ pub unsafe extern "ptx-kernel" fn choose_score(
                 h += 1;
             }
             store_if(live && at + lane < blocks, scores.add((first + warp) * stride + at + lane), sum);
+            barrier();
+            at += parts * AT_ONCE;
+        }
+    }
+}
+
+/// `choose_score` on the tensor cores, for long passes. A GPU block takes 32 tokens, and `parts` of them share the index
+/// blocks. The queries stay in registers: 16 rows, so 4 tokens with their heads, for a warp.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_score_read(
+    iq: *const f32, pooled: *const u16, scores: *mut f32, stride: u32, tokens: u32, blocks: u32, parts: u32,
+) {
+    const TOKENS: usize = 32;
+    const PITCH: usize = S + 8;
+    const STEPS: usize = S / 16;
+    unsafe {
+        core::hint::assert_unchecked(parts > 0);
+        let (t, sm, stride, blocks, parts) = (thread(), shared(), stride as usize, blocks as usize, parts as usize);
+        let (warp, lane) = (t / 32, t % 32);
+        let first = block() / parts * TOKENS;
+        let tokens = tokens as usize - first;
+        let keys = sm + TOKENS * HEADS * PITCH * 2;
+        let (mut i, copies) = (0, times(TOKENS * HEADS * S / 1024));
+        while i < copies {
+            let e = i * 1024 + t * 4;
+            let row = e / S;
+            let x = load4(iq.add((first + if row / HEADS < tokens { row / HEADS } else { 0 }) * HEADS * S + row % HEADS * S + e % S) as *const u32);
+            let to = sm + (row * PITCH + e % S) * 2;
+            put(to, pack(f32::from_bits(x[0]), f32::from_bits(x[1])));
+            put(to + 4, pack(f32::from_bits(x[2]), f32::from_bits(x[3])));
+            i += 1;
+        }
+        barrier();
+        let mut q = [[0u32; 8]; STEPS];
+        let mut d = 0;
+        while d < STEPS {
+            q[d] = load_inputs(sm + warp * 16 * PITCH * 2 + d * 32, PITCH);
+            d += 1;
+        }
+        barrier();
+
+        // now the queries' place is free for the results
+        let own = sm + warp * 1280;
+        let fetch = |at: usize| {
+            let row = |i: usize| {
+                let e = i * 256 + t;
+                let b = at + e / (S / 8);
+                load4(pooled.add(if b < blocks { b } else { 0 } * S + e % (S / 8) * 8) as *const u32)
+            };
+            [row(0), row(1)]
+        };
+        let mut at = block() % parts * AT_ONCE;
+        let mut next = fetch(at);
+        while at < blocks {
+            let mut i = 0;
+            while i < 2 {
+                let e = i * 256 + t;
+                put4(keys + (e / (S / 8) * PITCH + e % (S / 8) * 8) * 2, next[i]);
+                i += 1;
+            }
+            next = fetch(at + parts * AT_ONCE);
+            barrier();
+            let mut piece = 0;
+            while piece < 2 {
+                let mut s = [0f32; 8];
+                let mut d = 0;
+                while d < STEPS {
+                    multiply(q[d], load_weights(keys + piece * 16 * PITCH * 2 + d * 32, PITCH), &mut s);
+                    d += 1;
+                }
+                store_sums(own, s);
+                warp_sync();
+                // a lane has two index blocks for one of the 4 tokens
+                let mut i = 0;
+                while i < 2 {
+                    let (token, b) = (warp * 4 + lane / 8, lane % 8 * 2 + i);
+                    let (mut sum, mut h) = (0.0, 0);
+                    while h < HEADS {
+                        sum += larger(get_f32(own + ((lane / 8 * HEADS + h) * 20 + b) * 4), 0.0);
+                        h += 1;
+                    }
+                    let b = at + piece * 16 + b;
+                    let live = token < tokens && b < blocks;
+                    store_if(live, scores.add(if live { (first + token) * stride + b } else { 0 }), sum);
+                    i += 1;
+                }
+                warp_sync();
+                piece += 1;
+            }
             barrier();
             at += parts * AT_ONCE;
         }
@@ -141,5 +231,122 @@ pub unsafe extern "ptx-kernel" fn choose_best(scores: *const f32, stride: u32, l
             b += 256;
             start += 256;
         }
+    }
+}
+
+/// The last score a token keeps, as bits, and how many with just that score it keeps. Four rounds, a byte each.
+#[inline(always)]
+unsafe fn threshold(scores: *const u32, blocks: usize, keep: usize) -> (u32, f32) {
+    unsafe {
+        if blocks <= keep {
+            // everything is at least as good
+            return (0, 1e9);
+        }
+        let (t, sm) = (thread(), shared());
+        let warp = t / 32;
+        let (sums, found) = (sm + 1024, sm + 1024 + 64);
+        let (mut last, mut left) = (0u32, keep as f32);
+        let mut shift = 32;
+        while shift > 0 {
+            shift -= 8;
+            put(sm + t * 4, 0);
+            barrier();
+            let mut b = t;
+            while b < blocks {
+                let v = load_u32(scores.add(b));
+                let same = if shift == 24 { true } else { v >> (shift + 8) == last };
+                count_if(same, sm + (v >> shift & 255) as usize * 4);
+                b += 256;
+            }
+            barrier();
+            let own = get(sm + t * 4) as f32;
+            let (below, all) = lanes_below(own);
+            put_f32(sums + warp * 4, all);
+            barrier();
+            let (mut above, mut w) = (all - below - own, 0);
+            while w < 8 {
+                above += if w > warp { get_f32(sums + w * 4) } else { 0.0 };
+                w += 1;
+            }
+            let here = above < left && left <= above + own;
+            put_f32_if(here, found, t as f32);
+            put_f32_if(here, found + 4, left - above);
+            barrier();
+            last = last << 8 | get_f32(found) as u32;
+            left = get_f32(found + 4);
+            barrier();
+        }
+        (last, left)
+    }
+}
+
+/// Picks for two neighbouring tokens and lists what either wants, in order: list [pairs][2 keep], a block's number with
+/// bit 30 if the first token picked it and bit 31 if the second did. The block the first token stands in is not in the
+/// list: counts [pairs] has the list's length, and bit 31 if the second token may look at that block. A GPU block of
+/// 256 threads a pair.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_pair(
+    scores: *const f32, stride: u32, list: *mut u32, counts: *mut u32, keep: u32, position: u32, tokens: u32,
+) {
+    unsafe {
+        let (t, sm, keep, pair) = (thread(), shared(), keep as usize, block());
+        let warp = t / 32;
+        let two = pair * 2 + 1 < tokens as usize;
+        let first = (position as usize + pair * 2 + 1) / POOL;
+        let second = (position as usize + pair * 2 + 2) / POOL;
+        let of = |i: usize| scores.add((pair * 2 + i) * stride as usize) as *const u32;
+        let (last_a, left_a) = threshold(of(0), first, keep);
+        // without a second token its rounds are done for the first one, and its picks ignored
+        let (last_b, left_b) = threshold(of(two as usize), if two { second } else { first }, keep);
+
+        let list = list.add(pair * 2 * keep);
+        let sums = sm; // [8][2]
+        let open = sm + 64;
+        put_f32_if(t == 0, open, if two && second == first { 1.0 } else { 0.0 });
+        barrier();
+        let (mut equal_a, mut equal_b, mut total) = (0.0, 0.0, 0.0);
+        let mut start = 0;
+        while start < second {
+            let b = start + t;
+            let (live_a, live_b) = (b < first, two && b < second);
+            let a = load_u32(of(0).add(if live_a { b } else { 0 }));
+            let c = load_u32(of(two as usize).add(if live_b { b } else { 0 }));
+            let (same_a, same_b) = (live_a && a == last_a, live_b && c == last_b);
+            let (below_a, all_a) = lanes_below(if same_a { 1.0 } else { 0.0 });
+            let (below_b, all_b) = lanes_below(if same_b { 1.0 } else { 0.0 });
+            put_f32(sums + warp * 8, all_a);
+            put_f32(sums + warp * 8 + 4, all_b);
+            barrier();
+            let (mut rank_a, mut rank_b, mut w) = (equal_a + below_a, equal_b + below_b, 0);
+            while w < 8 {
+                let (x, y) = (get_f32(sums + w * 8), get_f32(sums + w * 8 + 4));
+                rank_a += if w < warp { x } else { 0.0 };
+                rank_b += if w < warp { y } else { 0.0 };
+                equal_a += x;
+                equal_b += y;
+                w += 1;
+            }
+            let pick_a = live_a && a > last_a || same_a && rank_a < left_a;
+            let pick_b = live_b && c > last_b || same_b && rank_b < left_b;
+            put_f32_if(pick_b && b == first, open, 1.0);
+            let either = b < first && (pick_a || pick_b);
+            let (below, all) = lanes_below(if either { 1.0 } else { 0.0 });
+            barrier();
+            put_f32(sums + warp * 4, all);
+            barrier();
+            let (mut place, mut w) = (total + below, 0);
+            while w < 8 {
+                let x = get_f32(sums + w * 4);
+                place += if w < warp { x } else { 0.0 };
+                total += x;
+                w += 1;
+            }
+            let entry = b as u32 | (pick_a as u32) << 30 | (pick_b as u32) << 31;
+            store_int_if(either, list.add(if either { place as usize } else { 0 }) as *mut i32, entry as i32);
+            barrier();
+            start += 256;
+        }
+        let count = total as u32 | if get_f32(open) > 0.0 { 1 << 31 } else { 0 };
+        store_int_if(t == 0, counts.add(pair) as *mut i32, count as i32);
     }
 }

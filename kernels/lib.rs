@@ -4,14 +4,18 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod attention;
+mod both;
 mod choose;
 mod dense;
 mod draft;
 mod experts;
+#[cfg(lab)]
+mod lab;
 mod mix;
 mod ngram;
 mod read;
 mod recurrent;
+mod tensor;
 mod tile;
 mod top;
 mod volta;

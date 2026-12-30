@@ -6,6 +6,7 @@
 
 use core::arch::asm;
 
+use crate::tensor::*;
 use crate::volta::*;
 
 const TOKENS: usize = 192;
@@ -17,34 +18,43 @@ const THREADS: usize = 256 + MAKERS;
 const PITCH: usize = (K + 8) * 2;
 const INPUTS: usize = TOKENS * PITCH;
 pub const STAGE: usize = INPUTS + ROWS * PITCH;
-/// 16-token pieces for each of the two warps that share 32 rows.
-const PIECES: usize = TOKENS / 32;
 /// Weights are made this much larger: small ones would lose bits as f16.
 const GAIN: f32 = 64.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Matrices {
-    /// Q8: the values; else the planes that experts.rs explains
-    low: *const u32,
-    high: *const u32,
-    scale: *const u16,
-    top: *const u32,
+    /// Q8: the values; 16: f16, made GAIN times larger already; else the planes that experts.rs explains
+    pub low: *const u32,
+    pub high: *const u32,
+    pub scale: *const u16,
+    pub top: *const u32,
 }
 
 /// 32 weights as loaded.
 #[derive(Clone, Copy)]
 struct Raw {
     low: [u32; 8],
+    /// the second half of f16 weights
+    more: [u32; 8],
     high: [u32; 2],
     scale: u32,
     top: u32,
 }
+const NONE: Raw = Raw { low: [0; 8], more: [0; 8], high: [0; 2], scale: 0, top: 0 };
 
 #[inline(always)]
 unsafe fn load<const BITS: usize>(w: Matrices, group: usize) -> Raw {
     unsafe {
-        let mut r = Raw { low: [0; 8], high: [0; 2], scale: load_u16(w.scale.add(group)), top: 0 };
+        let mut r = NONE;
+        if BITS == 16 {
+            let at = w.low.add(group * 16);
+            let v = [load4(at), load4(at.add(4)), load4(at.add(8)), load4(at.add(12))];
+            r.low = [v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[1][3]];
+            r.more = [v[2][0], v[2][1], v[2][2], v[2][3], v[3][0], v[3][1], v[3][2], v[3][3]];
+            return r;
+        }
+        r.scale = load_u16(w.scale.add(group));
         let a = load4(w.low.add(group * if BITS == 8 { 8 } else { 4 }));
         let b = if BITS == 8 { load4(w.low.add(group * 8 + 4)) } else { [0; 4] };
         r.low = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
@@ -84,10 +94,37 @@ fn twice(v: f32) -> u32 {
     h
 }
 
+/// 16 bytes to shared memory, SIZE at once.
+#[inline(always)]
+unsafe fn store<const SIZE: usize>(to: usize, v: [u32; 4]) {
+    unsafe {
+        match SIZE {
+            4 => {
+                put(to, v[0]);
+                put(to + 4, v[1]);
+                put(to + 8, v[2]);
+                put(to + 12, v[3]);
+            }
+            8 => {
+                put2(to, [v[0], v[1]]);
+                put2(to + 8, [v[2], v[3]]);
+            }
+            _ => put4(to, v),
+        }
+    }
+}
+
 /// 32 weights as f16, to shared memory.
 #[inline(always)]
-unsafe fn unpack<const BITS: usize>(r: Raw, to: usize) {
+unsafe fn unpack<const BITS: usize, const STORE: usize>(r: Raw, to: usize) {
     unsafe {
+        if BITS == 16 {
+            put4(to, [r.low[0], r.low[1], r.low[2], r.low[3]]);
+            put4(to + 16, [r.low[4], r.low[5], r.low[6], r.low[7]]);
+            put4(to + 32, [r.more[0], r.more[1], r.more[2], r.more[3]]);
+            put4(to + 48, [r.more[4], r.more[5], r.more[6], r.more[7]]);
+            return;
+        }
         // f16 1024 + 128, 1024 + 32 and 1024
         let bias = match BITS {
             8 => 0x6480_6480,
@@ -117,8 +154,12 @@ unsafe fn unpack<const BITS: usize>(r: Raw, to: usize) {
                 _ => r.low[i % 4] >> (i / 4 * 4) & 0x0f0f_0f0f,
             };
             let (a, b) = (halves(v, false, bias, s[i / 4], m), halves(v, true, bias, s[i / 4], m));
-            put(to + i * 8, a);
-            put(to + i * 8 + 4, b);
+            if STORE == 4 {
+                put(to + i * 8, a);
+                put(to + i * 8 + 4, b);
+            } else {
+                put2(to + i * 8, [a, b]);
+            }
             i += 1;
         }
     }
@@ -134,60 +175,10 @@ fn arrive(id: usize) {
     unsafe { asm!("bar.arrive {}, {};", in(reg32) id as u32, in(reg32) THREADS as u32, options(nostack)) }
 }
 
-/// A warp's share of a 16 x 16 matrix.
-type Piece = [u32; 8];
-type Sums = [f32; 8];
-
-macro_rules! load_piece {
-    ($name:ident, $what:literal) => {
-        #[inline(always)]
-        unsafe fn $name(at: usize) -> Piece {
-            let (a, b, c, d, e, f, g, h);
-            unsafe {
-                asm!(
-                    concat!("wmma.load.", $what, ".m16n16k16.shared.f16 {{{}, {}, {}, {}, {}, {}, {}, {}}}, [{}], {};"),
-                    out(reg32) a, out(reg32) b, out(reg32) c, out(reg32) d, out(reg32) e, out(reg32) f, out(reg32) g, out(reg32) h,
-                    in(reg32) at as u32, in(reg32) (PITCH / 2) as u32, options(nostack)
-                )
-            };
-            [a, b, c, d, e, f, g, h]
-        }
-    };
-}
-load_piece!(load_inputs, "a.sync.aligned.row");
-load_piece!(load_weights, "b.sync.aligned.col");
-
-#[inline(always)]
-fn multiply(a: Piece, b: Piece, s: &mut Sums) {
-    unsafe {
-        asm!(
-            "wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 {{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}}}, \
-             {{{8}, {9}, {10}, {11}, {12}, {13}, {14}, {15}}}, {{{16}, {17}, {18}, {19}, {20}, {21}, {22}, {23}}}, \
-             {{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}}};",
-            inout(reg32) s[0], inout(reg32) s[1], inout(reg32) s[2], inout(reg32) s[3],
-            inout(reg32) s[4], inout(reg32) s[5], inout(reg32) s[6], inout(reg32) s[7],
-            in(reg32) a[0], in(reg32) a[1], in(reg32) a[2], in(reg32) a[3], in(reg32) a[4], in(reg32) a[5], in(reg32) a[6], in(reg32) a[7],
-            in(reg32) b[0], in(reg32) b[1], in(reg32) b[2], in(reg32) b[3], in(reg32) b[4], in(reg32) b[5], in(reg32) b[6], in(reg32) b[7],
-            options(nostack)
-        )
-    }
-}
-/// To shared memory as rows of 20 floats, of which 16 count.
-#[inline(always)]
-unsafe fn store_sums(at: usize, s: Sums) {
-    unsafe {
-        asm!(
-            "wmma.store.d.sync.aligned.row.m16n16k16.shared.f32 [{}], {{{}, {}, {}, {}, {}, {}, {}, {}}}, 20;",
-            in(reg32) at as u32, in(reg32) s[0], in(reg32) s[1], in(reg32) s[2], in(reg32) s[3],
-            in(reg32) s[4], in(reg32) s[5], in(reg32) s[6], in(reg32) s[7], options(nostack)
-        )
-    }
-}
-
 /// tasks: [..][matrix, first, count]: y rows first .. first + count of that matrix. A row of y is made from the row of x
-/// that `index` names. `width` and `rows` of a matrix are multiples of 64 and 128. Grid: rows / 128 for each task.
+/// that `index` names. MAKE and USE: experiments leave out one half of the work. `width` and `rows` of a matrix are multiples of 64 and 128. Grid: rows / 128 for each task.
 #[inline(always)]
-unsafe fn tile<const BITS: usize>(
+pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FULL: bool, const MAKE: bool, const USE: bool, const STORE: usize>(
     w: Matrices, width: usize, rows: usize, tasks: *const u32, index: *const u32, x: *const u32, x_width: usize, y: *mut f32,
 ) {
     unsafe {
@@ -217,7 +208,15 @@ unsafe fn tile<const BITS: usize>(
             }
             let mut stage = 0;
             while stage < stages {
-                let mut raw = [Raw { low: [0; 8], high: [0; 2], scale: 0, top: 0 }; UNITS];
+                if !MAKE {
+                    if stage >= 2 {
+                        sync(3 + stage % 2, THREADS);
+                    }
+                    arrive(1 + stage % 2);
+                    stage += 1;
+                    continue;
+                }
+                let mut raw = [NONE; UNITS];
                 let mut u = 0;
                 while u < UNITS {
                     raw[u] = load::<BITS>(w, group(u).0 + stage * 2);
@@ -237,15 +236,15 @@ unsafe fn tile<const BITS: usize>(
                 }
                 let mut u = 0;
                 while u < UNITS {
-                    unpack::<BITS>(raw[u], at + INPUTS + group(u).1);
+                    unpack::<BITS, STORE>(raw[u], at + INPUTS + group(u).1);
                     u += 1;
                 }
                 let mut j = 0;
                 while j < COPIES {
                     let copy = m + j * MAKERS;
                     let to = at + copy / 4 * PITCH + copy % 4 * 32;
-                    put4(to, v[j][0]);
-                    put4(to + 16, v[j][1]);
+                    store::<STORE>(to, v[j][0]);
+                    store::<STORE>(to + 16, v[j][1]);
                     j += 1;
                 }
                 arrive(1 + stage % 2);
@@ -254,30 +253,33 @@ unsafe fn tile<const BITS: usize>(
             return;
         }
 
-        // 4 warps by 32 rows, twice; of the two each has every second piece of 16 tokens
+        // each of the 8 warps has AP pieces of 16 tokens by BP pieces of 16 rows. Neighbouring pieces of tokens go to
+        // different warps, so that a tile with few tokens still keeps all of them busy
         let (warp, lane) = (t / 32, t % 32);
-        let (half, quarter) = (warp / 4, warp % 4);
+        let across = ROWS / 16 / BP; // warps by rows
+        let down = TOKENS / 16 / AP; // and by tokens
+        let (tokens, part_rows) = (warp / across, warp % across * BP * 16);
         let pieces = count.div_ceil(16);
-        let mine = (pieces + 1 - half) / 2;
-        let mut sums = [[[0f32; 8]; 2]; PIECES];
+        let mine = (pieces + down - 1 - tokens) / down;
+        let mut sums = [[[0f32; 8]; BP]; AP];
+        // a full tile needs no test for each piece
+        let full = FULL && pieces == TOKENS / 16;
         let mut stage = 0;
         while stage < stages {
             sync(1 + stage % 2, THREADS);
             let at = sm + stage % 2 * STAGE;
-            let mut k = 0;
-            while k < K / 16 {
-                let b = |c: usize| load_weights(at + INPUTS + (quarter * 32 + c * 16) * PITCH + k * 32);
-                let b = [b(0), b(1)];
-                let mut i = 0;
-                while i < PIECES {
-                    if hidden(i) < mine {
-                        let a = load_inputs(at + (half + 2 * i) * 16 * PITCH + k * 32);
-                        multiply(a, b[0], &mut sums[i][0]);
-                        multiply(a, b[1], &mut sums[i][1]);
-                    }
-                    i += 1;
+            if full {
+                let mut k = 0;
+                while USE && k < K / 16 {
+                    round::<AP, BP, false>(at + k * 32, tokens, down, part_rows, mine, &mut sums);
+                    k += 1;
                 }
-                k += 1;
+            } else {
+                let mut k = 0;
+                while USE && k < K / 16 {
+                    round::<AP, BP, true>(at + k * 32, tokens, down, part_rows, mine, &mut sums);
+                    k += 1;
+                }
             }
             if stage + 2 < stages {
                 arrive(3 + stage % 2);
@@ -288,18 +290,18 @@ unsafe fn tile<const BITS: usize>(
         sync(5, 256);
         let own = sm + warp * 16 * 20 * 4;
         let mut i = 0;
-        while i < PIECES {
+        while i < AP {
             let mut c = 0;
-            while c < 2 {
+            while c < BP {
                 if hidden(i) < mine {
                     store_sums(own, sums[i][c]);
                     warp_sync();
                     let mut h = 0;
                     while h < 2 {
                         let e = lane + h * 32;
-                        let row = (half + 2 * i) * 16 + e / 4;
+                        let row = (tokens + down * i) * 16 + e / 4;
                         let v = get4_f32(own + e / 4 * 80 + e % 4 * 16);
-                        let to = y.add((first + row) * rows + part * ROWS + quarter * 32 + c * 16 + e % 4 * 4);
+                        let to = y.add((first + row) * rows + part * ROWS + part_rows + c * 16 + e % 4 * 4);
                         let v = v.map(|v| v * (1.0 / GAIN));
                         if row < count {
                             store4(to, v);
@@ -315,20 +317,49 @@ unsafe fn tile<const BITS: usize>(
     }
 }
 
+/// 16 of a stage's values, for all pieces of a warp.
+#[inline(always)]
+unsafe fn round<const AP: usize, const BP: usize, const TEST: bool>(
+    at: usize, tokens: usize, down: usize, rows: usize, mine: usize, sums: &mut [[[f32; 8]; BP]; AP],
+) {
+    unsafe {
+        let mut b = [[0u32; 8]; BP];
+        let mut c = 0;
+        while c < BP {
+            b[c] = load_weights(at + INPUTS + (rows + c * 16) * PITCH, PITCH / 2);
+            c += 1;
+        }
+        let mut i = 0;
+        while i < AP {
+            if !TEST || hidden(i) < mine {
+                let a = load_inputs(at + (tokens + down * i) * 16 * PITCH, PITCH / 2);
+                let mut c = 0;
+                while c < BP {
+                    multiply(a, b[c], &mut sums[i][c]);
+                    c += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 macro_rules! tile {
-    ($($name:ident: $bits:literal;)*) => {$(
+    ($($name:ident: $bits:literal, $a:literal, $b:literal, $full:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             low: *const u32, high: *const u32, scale: *const u16, top: *const u32, width: u32, rows: u32,
             tasks: *const u32, index: *const u32, x: *const u32, x_width: u32, y: *mut f32,
         ) {
-            unsafe { tile::<$bits>(Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y) }
+            unsafe { tile::<$bits, $a, $b, $full, true, true, 16>(Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y) }
         }
     )*};
 }
+// experts seldom fill a tile, and are faster without a second version of the loop
 tile! {
-    tile_4: 4;
-    tile_5: 5;
-    tile_6: 6;
-    tile_8: 8;
+    tile_4: 4, 6, 2, false;
+    tile_5: 5, 6, 2, false;
+    tile_6: 6, 6, 2, false;
+    tile_8: 8, 3, 4, true;
+    tile_16: 16, 3, 4, true;
 }

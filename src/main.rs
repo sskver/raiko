@@ -1,10 +1,13 @@
 mod bench;
+#[path = "../kernels/both.rs"]
+mod both;
 mod check;
 mod dflash;
 mod draft;
 mod engine;
 mod gguf;
 mod gpu;
+mod lab;
 mod model;
 mod pack;
 mod quant;
@@ -35,13 +38,15 @@ raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P
                                       text on the GPU, for one or more prompts (IDS:IDS, IDS: numbers
                                       with commas, or @FILE); DRAFTER: a DFlash 2
                                       model.safetensors; SURE: how likely a draft must be right to be tried
-all of these on the GPU also take [-c CONTEXT], the tokens there is room for, and [-k BLOCKS], how many index
+all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-r TOKENS], how
+many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests)
 raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
 raiko judge MODEL IDS [-g GPU]        compares both with the CPU
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
+raiko lab [-g GPU] [-k limits|tile|attention|small]        experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
@@ -60,11 +65,12 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
             let (mut slow, mut context, mut keep) = (false, 131072, model::KEEP);
+            let (mut most, mut profile) = (8184, false);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
@@ -76,6 +82,8 @@ fn main() -> Result<()> {
                     ["--seed", v] => sampler.seed = v.parse().context("--seed")?,
                     ["--drafts", v @ ("drawn" | "likeliest")] => likeliest = *v == "likeliest",
                     ["-c", v] => context = v.parse().context("-c")?,
+                    ["-r", v] => most = v.parse().context("-r")?,
+                    ["--profile", v] => profile = *v == "yes",
                     ["-k", v] => keep = v.parse().context("-k")?,
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
@@ -89,12 +97,16 @@ fn main() -> Result<()> {
             let ids = &prompts[0];
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, context, keep)?;
+            let mut e = Engine::new(gpu.clone(), &m, context, keep, most)?;
+            e.laps = profile.then(Default::default);
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
             if cmd == "read" {
                 return prompts.iter().try_for_each(|p| check::read(&mut e, p));
+            }
+            if cmd == "pairs" {
+                return check::pairs(&mut e, ids);
             }
             if cmd == "judge" {
                 return check::judge(&mut e, &m, ids);
@@ -117,6 +129,17 @@ fn main() -> Result<()> {
                 return check::drafts(&mut e, gpu, &mut DraftReference::new(file, &m)?, ids, &sizes);
             }
             check::run(&mut e, &m, ids, &sizes)
+        }
+        ["lab", ref rest @ ..] => {
+            let (mut gpu, mut only) = (0, None);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-k", v] => only = Some(*v),
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            lab::run(&Gpu::open(gpu)?, only)
         }
         ["bench", path, ref rest @ ..] => {
             let (mut gpu, mut only, mut other) = (0, None, None);
@@ -165,7 +188,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
     }
     let mut left = prompt;
     while !left.is_empty() {
-        let n = if o.slow { 0 } else { read::pass(left.len()) };
+        let n = if o.slow { 0 } else { read::pass(left.len(), e.long.1.most) };
         if n > 0 {
             e.read(&left[..n], None)?;
             if let Some(d) = drafter {
@@ -180,6 +203,11 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
             }
             left = &left[n..];
         }
+    }
+    if let Some(laps) = &e.laps {
+        let (_, mut sums) = laps.take();
+        sums.sort_by(|a, b| b.1.total_cmp(&a.1));
+        sums.iter().filter(|s| !s.0.is_empty()).for_each(|(name, time)| eprintln!("  {:>7.1} us a token  {name}", time * 1e6 / prompt.len() as f64));
     }
     let first = o.sampler.target(&e.top(1, picks)?[0]);
     let mut out = vec![o.sampler.draw(&first)];
