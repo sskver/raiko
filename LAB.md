@@ -371,6 +371,20 @@ head, then their logits from the int8 rows, the same to the last bit as `dense` 
 states of 9,881 tokens (code, documents, agents, Hungarian): all 20 best of the int8 head were among the 256, every time. The CPU gets 2 KB a
 row, not 80. `logits` and more than 20 tokens still use the whole head.
 
+**The safe version.** The first one trusted the 256. Now there are 512, and the pass asks the whole head too if the k-th best int8 logit is less than 2.5
+above the most that any left out token has in 4 bits. The error of the 4 bits near the top, 11,481 tokens: 0.16 as standard deviation, 1.94 at
+most in 88.9 million logits (code and documents; Hungarian 1.47, 27 to 59K of context 1.35).
+
+| | whole head, of all tokens | without the odd test prompt | k = 1 |
+|---|---|---|---|
+| 256, margin 2.5 | 3.1% | 0.4 to 1.8% | never |
+| 512, margin 2.5 | 1.1% | 0.1 to 0.9% | never |
+
+`raiko heads` compares both on the GPU: 25,001 tokens (the last 1,600 of the 15 agent steps, Hungarian), none with other best 20, logits
+included. There 21% of the passes asked the whole head, for tools and people wrote most of that text; where raiko writes, 3%.
+
+Is it worth it? Taking turns in one go, 8 of the steps, tok/s: with 299.1, 298.4, 296.7, without 293.3, 293.8. So 1.5%.
+
 Both together: `raiko test` with the same errors as before, 10 texts at temperature 0 and at 1 the same as before token for token. `raiko
 work`, 5,749 tokens: a round 15.04 -> 14.76 ms, 284.2 -> **289.6 tok/s**.
 

@@ -1,7 +1,7 @@
 //! The largest logits. A lane looks at 64 values of a row and gives its two largest and the third's size. The host picks
 //! among those pairs, and knows that nothing is missing when its smallest pick is no smaller than every third.
 
-use crate::shape::{LANES, N, SPINE_CANDIDATES as CANDIDATES, VOCAB};
+use crate::shape::{CANDIDATES, LANES, N, VOCAB};
 use crate::volta::*;
 
 /// out: [T][5][LANES], the values and indices of the first and the second, then the third value.

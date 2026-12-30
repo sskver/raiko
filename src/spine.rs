@@ -564,7 +564,7 @@ impl<'a> Spine<'a> {
         // the head, and the tokens that can come at each place
         self.run("coarse_2048_7", 640, 256, ALL * 9 / 8, &[self.head[0].ptr, self.head[1].ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
         self.run("top", ROWS * LANES / 256, 256, 0, &[self.logits.ptr, b("t1")])?;
-        self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens")])?;
+        self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens"), b("t2")])?;
 
         // the last part: a token depends on the one before
         self.run("spine_norm_q", ROWS, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;

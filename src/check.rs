@@ -973,6 +973,34 @@ pub fn walk(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
     Ok(())
 }
 
+/// Does the quick head find the same best tokens as the whole one, for the `last` tokens of each of these texts?
+pub fn heads(e: &mut Engine, texts: &[Vec<usize>], last: usize) -> Result<()> {
+    ensure!(e.quick.is_some(), "this needs -d DRAFTER");
+    const BEST: usize = 20;
+    let (mut tokens, mut wrong) = (0, 0);
+    e.unsure.set(0);
+    let mut passes = 0;
+    for text in texts {
+        e.reset()?;
+        let start = text.len().saturating_sub(last);
+        if start > 0 {
+            crate::cache::read_prompt(e, None, &text[..start], &[], false)?;
+        }
+        for part in text[start..].chunks(MAXT) {
+            e.forward(part, crate::engine::fit(part.len()), None, None)?;
+            let quick = e.top(part.len(), BEST)?;
+            // makes the whole head, from which `top` then takes them
+            e.logits(1)?;
+            let whole = e.top(part.len(), BEST)?;
+            wrong += quick.iter().zip(&whole).filter(|(a, b)| a != b).count();
+            (tokens, passes) = (tokens + part.len(), passes + 1);
+        }
+    }
+    println!("{tokens} tokens: {wrong} with other best {BEST}; {} of {passes} passes asked the whole head", e.unsure.get());
+    ensure!(wrong == 0, "the quick head misses tokens");
+    Ok(())
+}
+
 /// All logits for each token of texts after their prompts, as f16 in FILE.0, FILE.1 and so on: to compare with the original model. The
 /// prompt is read and the rest goes through short passes, as if it were written. Only for about the `last` tokens.
 pub fn write_logits(e: &mut Engine, texts: &[Vec<usize>], last: usize, file: &str) -> Result<()> {
@@ -1118,6 +1146,9 @@ pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>
         let numbers = |line: &str| line.split(',').map(|t| t.trim().parse()).collect::<Result<Vec<usize>, _>>();
         let texts = include_str!("../testdata/chat.txt").lines().map(numbers).collect::<Result<Vec<_>, _>>()?;
         report("all that DSpine 2 is told counts", spoil(e, spine, &texts));
+    }
+    if spine.is_some() {
+        report("the quick head against the whole one", heads(e, &[prompt[..3003].to_vec()], 3003));
     }
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));

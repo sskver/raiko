@@ -73,6 +73,8 @@ pub const SPINE_CORE: usize = 8192;
 pub const SPINE_PICKS: usize = 16;
 /// Tokens its last part chooses from, how many of those a draft can come from, and the numbers it leaves of each draft.
 pub const SPINE_CANDIDATES: usize = 256;
+/// The same for the model's own head, which has to be sure of its best.
+pub const CANDIDATES: usize = 512;
 pub const SPINE_BEST: usize = 20;
 pub const SPINE_OUT: usize = 3 + 2 * SPINE_BEST;
 /// Steps of how sure it is of a draft: tenths up to 0.9, then up to 0.97 and 1.

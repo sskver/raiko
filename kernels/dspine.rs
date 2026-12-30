@@ -581,14 +581,15 @@ pub unsafe extern "ptx-kernel" fn spine_gather(
     }
 }
 
-/// What top.rs found, down to the CANDIDATES likeliest or a few less. top: [ROWS][5][LANES]. No token: u32::MAX.
+/// What top.rs found, down to the MOST likeliest or a few less, MOST a multiple of 256. top: [ROWS][5][LANES]. No token: u32::MAX.
+/// cut: the most that any other token has.
 /// Grid ROWS, block 256, 128 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_sift(top: *const f32, tokens: *mut u32) {
+#[inline(always)]
+unsafe fn sift<const MOST: usize>(top: *const f32, tokens: *mut u32, cut: *mut f32) {
     unsafe {
         const EACH: usize = LANES / 256;
         let (t, sm, row) = (thread(), shared(), block());
-        let (top, tokens) = (top.add(row * 5 * LANES), tokens.add(row * CANDIDATES));
+        let (top, tokens) = (top.add(row * 5 * LANES), tokens.add(row * MOST));
         let mut v = [[0f32; EACH]; 2];
         let (mut most, mut i) = (f32::NEG_INFINITY, 0);
         while i < 2 * EACH {
@@ -608,10 +609,18 @@ pub unsafe extern "ptx-kernel" fn spine_sift(top: *const f32, tokens: *mut u32) 
                 i += 1;
             }
             let count = whole_block(sm, lane_sum(count, 32), |a, b| a + b);
-            let fits = count <= CANDIDATES as f32;
+            let fits = count <= MOST as f32;
             (low, high) = if fits { (low, middle) } else { (middle, high) };
             n += 1;
         }
+        // no other token has more than this: a lane tells of two, and how large its third is
+        let (mut third, mut i) = (f32::NEG_INFINITY, 0);
+        while i < EACH {
+            third = larger(third, load_f32(top.add(4 * LANES + i * 256 + t)));
+            i += 1;
+        }
+        let third = whole_block(sm, lane_max(third), larger);
+        store_if(t == 0, cut.add(row), larger(third, high));
         let (mut own, mut i) = (0.0, 0);
         while i < EACH {
             own += if v[0][i] >= high { 1.0 } else { 0.0 } + if v[1][i] >= high { 1.0 } else { 0.0 };
@@ -631,14 +640,28 @@ pub unsafe extern "ptx-kernel" fn spine_sift(top: *const f32, tokens: *mut u32) 
         let mut at = at as u32 as usize;
         let mut i = 0;
         while i < 2 * EACH {
-            let yes = v[i / EACH][i % EACH] >= high && at < CANDIDATES;
+            let yes = v[i / EACH][i % EACH] >= high && at < MOST;
             let id = load_u32(top.add((i / EACH * 2 + 1) * LANES + i % EACH * 256 + t) as *const u32);
             store_int_if(yes, tokens.add(if yes { at } else { 0 }) as *mut i32, id as i32);
             at += yes as usize;
             i += 1;
         }
-        store_int_if(t >= sum as u32 as usize, tokens.add(t) as *mut i32, -1);
+        i = t;
+        while i < MOST {
+            store_int_if(i >= sum as u32 as usize, tokens.add(i) as *mut i32, -1);
+            i += threads();
+        }
     }
+}
+/// For the drafter's candidates.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_sift(top: *const f32, tokens: *mut u32, cut: *mut f32) {
+    unsafe { sift::<CANDIDATES>(top, tokens, cut) }
+}
+/// For the model's.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn head_sift(top: *const f32, tokens: *mut u32, cut: *mut f32) {
+    unsafe { sift::<{ crate::shape::CANDIDATES }>(top, tokens, cut) }
 }
 /// The norm of the embedding of the token in out[0], as int8. Here and below: nothing to do if that is u32::MAX, for then the
 /// drafts have ended. Grid 1, block 256, 32 bytes.

@@ -22,6 +22,10 @@ pub const ATTEND_SHARED: usize = 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2;
 /// The hyper-connection read's weights: norm, down with its inject rows, up; and the inject rows once more for long
 /// passes, as f16 [D][HC].
 pub struct Mix(pub [Buffer; 6]);
+/// The quick head is for at most so many tokens, and its 4 bits are off by less than MARGIN: by 1.94 at most in 88.9 million logits
+/// near the top (LAB.md).
+const CERTAIN: usize = 20;
+const MARGIN: f32 = 2.5;
 /// Blocks that `mix` has more, for the cores that it leaves free, and the bytes that they fetch.
 const FREE: usize = 16;
 const AHEAD: usize = 4 << 20;
@@ -140,8 +144,8 @@ pub struct Work {
     words: Buffer,
     pub out: Buffer,
     top: Buffer,
-    /// the candidates of the quick head, tokens and logits
-    likely: [Buffer; 2],
+    /// the candidates of the quick head, tokens and logits, and the most that any other token has in 4 bits
+    likely: [Buffer; 3],
     /// where `top` lands: new memory for it each time would take longer than the copy
     landing: RefCell<Store>,
 }
@@ -178,6 +182,8 @@ pub struct Engine<'a> {
     /// does `out` have the logits of all tokens? And the head's inputs for the pass, to make them
     pub whole: Cell<bool>,
     asked: Cell<([u64; 2], usize)>,
+    /// passes whose candidates were not enough
+    pub unsure: Cell<usize>,
     /// for checks: the layer whose recurrent kernels' input and output long passes leave here
     pub spy: Option<(usize, RefCell<Vec<Vec<f32>>>)>,
     /// what long passes spend their time on, if anyone asks: that takes waiting for the GPU after each part
@@ -220,7 +226,7 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
         top: large.kernel("top")?,
-        sift: large.kernel("spine_sift")?,
+        sift: large.kernel("head_sift")?,
         judge: large.kernel("judge")?,
     };
     Ok((short, long))
@@ -499,10 +505,10 @@ impl<'a> Engine<'a> {
             words: floats(NGRAM_ROWS)?,
             out: floats(VOCAB)?,
             top: floats(5 * LANES)?,
-            likely: [floats(SPINE_CANDIDATES)?, floats(SPINE_CANDIDATES)?],
+            likely: [floats(CANDIDATES)?, floats(CANDIDATES)?, floats(1)?],
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), spy: None, laps: None })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -917,13 +923,13 @@ impl<'a> Engine<'a> {
         self.asked.set((x, rows));
         let Some(quick) = &self.quick else { return self.whole_head() };
         self.whole.set(false);
-        let (s, [q, d], [tokens, scores]) = (&self.w, &self.head.1, &self.w.likely);
+        let (s, [q, d], [tokens, scores, cut]) = (&self.w, &self.head.1, &self.w.likely);
         // SAFETY: the parameters of dense.rs's `coarse`, of top.rs and of dspine.rs's `spine_sift`
         unsafe {
             self.k.of(rows).coarse.launch(640, (256, 1), rows * N * 9 / 8, &[quick[0].ptr, quick[1].ptr, x[0], x[1], s.out.ptr, VOCAB as u64])?;
             self.k.top.launch(rows * LANES / 256, (256, 1), 0, &[s.out.ptr, s.top.ptr])?;
-            self.k.sift.launch(rows, (256, 1), 128, &[s.top.ptr, tokens.ptr])?;
-            self.k.judge.launch(rows * SPINE_CANDIDATES / 8, (256, 1), 0, &[q.ptr, d.ptr, x[0], x[1], tokens.ptr, scores.ptr])
+            self.k.sift.launch(rows, (256, 1), 128, &[s.top.ptr, tokens.ptr, cut.ptr])?;
+            self.k.judge.launch(rows * CANDIDATES / 8, (256, 1), 0, &[q.ptr, d.ptr, x[0], x[1], tokens.ptr, scores.ptr])
         }
     }
     fn whole_head(&self) -> Result<()> {
@@ -948,12 +954,17 @@ impl<'a> Engine<'a> {
 
     /// The `k` best tokens of each row, best first.
     pub fn top(&self, rows: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>> {
-        // in 9,881 tokens the 256 candidates always had the 20 best (LAB.md)
-        if !self.whole.get() && k <= 20 {
+        if !self.whole.get() && k <= CERTAIN {
             let mut landing = self.w.landing.borrow_mut();
-            let tokens = landing.start::<f32>(&self.w.likely[0], rows * SPINE_CANDIDATES)?.wait()?.to_vec();
-            let scores = landing.start::<f32>(&self.w.likely[1], rows * SPINE_CANDIDATES)?.wait()?;
-            return Ok(scores.chunks_exact(SPINE_CANDIDATES).zip(tokens.chunks_exact(SPINE_CANDIDATES)).map(|(v, i)| best_of([(v, i)], k)).collect());
+            let tokens = landing.start::<f32>(&self.w.likely[0], rows * CANDIDATES)?.wait()?.to_vec();
+            let cuts = landing.start::<f32>(&self.w.likely[2], rows)?.wait()?.to_vec();
+            let scores = landing.start::<f32>(&self.w.likely[1], rows * CANDIDATES)?.wait()?;
+            let best: Vec<_> = scores.chunks_exact(CANDIDATES).zip(tokens.chunks_exact(CANDIDATES)).map(|(v, i)| best_of([(v, i)], k)).collect();
+            // could a token that is not among them belong to the best?
+            if best.iter().zip(cuts).all(|(best, cut)| best.get(k - 1).is_some_and(|b| b.1 > cut + MARGIN)) {
+                return Ok(best);
+            }
+            self.unsure.set(self.unsure.get() + 1);
         }
         if !self.whole.get() {
             self.whole_head()?;
