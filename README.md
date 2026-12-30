@@ -40,6 +40,8 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 | `--host`, `--port` | where it listens | 127.0.0.1, 8090 |
 | `--key-file` | a file with the API key. needed if others than this machine can reach it | |
 | `--medium` | the effort for requests that ask for `medium`, which the model does not have: `low`, `high` or `xhigh` | high |
+| `--turn` | seconds: with several requests at once, each is written for so long, then the next. 0 writes each to its end | 0 |
+| `--parallel` | how many take turns, others wait | 4 |
 | `--stats yes` | passes, drafts and the cache, for each answer | |
 | `--mock yes` | a pretend model, to try the server without a GPU | |
 
@@ -57,7 +59,8 @@ curl -N http://127.0.0.1:8090/v1/messages -d '{"max_tokens": 200, "stream": true
 
 good to know:
 
-- one answer is written at a time, others wait for it
+- one answer is written at a time, and others wait for it unless `--turn` is set. changing between long conversations takes some 0.2 s, so
+  turns should be a few seconds long
 - images are left out, with a note in the prompt that says so
 - the model thinks at effort `low`, `high` or `xhigh`. `medium` becomes what `--medium` says, `max` becomes `xhigh`
 

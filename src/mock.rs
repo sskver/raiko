@@ -65,9 +65,12 @@ impl Writer for Mock {
         // like the real cache: a conversation is known as a whole, or up to where its last answer began
         let common = |a: &[usize]| a.iter().zip(&ask.prompt).take_while(|(a, b)| a == b).count();
         let known = self.seen.iter().map(|s| common(s)).max().unwrap_or(0).min(ask.prompt.len() - 1);
-        let mut left = (ask.prompt.len() - known) as f64 / self.reads;
+        let time = (ask.prompt.len() - known) as f64 / self.reads;
+        let mut left = time;
         loop {
             if !tell(News::Reads { known }) {
+                let read = known + ((time - left.max(0.0)) * self.reads) as usize;
+                self.seen.push(ask.prompt[..read.min(ask.prompt.len())].to_vec());
                 return Ok(());
             }
             if left <= 0.0 {
@@ -77,14 +80,21 @@ impl Writer for Mock {
             std::thread::sleep(Duration::from_secs_f64(left.min(1.5)));
             left -= 1.5;
         }
-        let last = self.last(&ask.prompt)?;
+        // the prompt may have the first part of the answer already
+        let [start, think, answer] = ["<|im_start|>", "<think>", "</think>"].map(|n| self.t.control(n));
+        let (start, think, answer) = (start?, think?, answer?);
+        let from = ask.prompt.iter().rposition(|t| *t == start).unwrap_or(0);
+        let from = from + ask.prompt[from..].iter().position(|t| *t == think).map_or(0, |i| i + 1);
+        let from = from + (ask.prompt.get(from) == Some(&answer)) as usize;
+        let (prompt, done) = ask.prompt.split_at(from);
+        let last = self.last(prompt)?;
         let wanted = last.rsplit_once("mock:").map(|(_, n)| n.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default());
         let after_tool = last.contains("<|im_start|>tool\n");
         let name = if after_tool { "done" } else { wanted.unwrap_or("hello") };
         let mut text = vec![];
-        if ask.prompt.last() != Some(&self.t.control("</think>")?) {
+        if prompt.last() != Some(&answer) {
             text.extend(self.t.encode(THOUGHTS));
-            text.push(self.t.control("</think>")?);
+            text.push(answer);
         }
         let endless = name == "endless";
         match PLAYS.iter().find(|p| p.0 == name) {
@@ -101,6 +111,10 @@ impl Writer for Mock {
         if !endless {
             text.push(self.t.control("<|im_end|>")?);
         }
+        while endless && text.len() < done.len() {
+            text.extend(&more);
+        }
+        text.drain(..done.len().min(text.len()));
         let mut wrote = vec![];
         // passes keep one to four tokens
         for size in [1, 3, 2, 4].into_iter().cycle() {

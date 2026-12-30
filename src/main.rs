@@ -22,6 +22,7 @@ mod serve;
 mod spine;
 mod tensors;
 mod tokens;
+mod turns;
 mod write;
 #[path = "../kernels/shape.rs"]
 mod shape;
@@ -55,10 +56,13 @@ many a long pass takes, [--profile yes], what those spend their time on, and [-k
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
 raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
-               [--medium low|high|xhigh] [--stats yes] [--mock yes] [--reads N] [--writes N]
+               [--medium low|high|xhigh] [--stats yes]
+               [--turn SECONDS] [--parallel N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
                                       of RAM if not told otherwise. --medium: the effort to
-                                      take for `medium`, high if not told. --stats: passes, drafts
+                                      take for `medium`, high if not told. --turn: with several
+                                      requests at once each is written for so long, then the next, N of them at the most (4);
+                                      0, if not told, writes each to its end. --stats: passes, drafts
                                       and the cache for each answer. --mock: a pretend model that needs no GPU, and reads
                                       and writes N tokens a second
 raiko prompt MODEL REQUEST...         the tokens that requests of Anthropic's API (JSON files) become, a line each
@@ -230,6 +234,7 @@ fn main() -> Result<()> {
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
             let (mut stats, mut medium) = (false, "high");
+            let (mut turn, mut parallel) = (0.0, 4);
             for o in rest.chunks(2) {
                 match o {
                     ["--host", v] => host = v,
@@ -242,18 +247,22 @@ fn main() -> Result<()> {
                     ["-s", v] => sure = Some(v.parse().context("-s")?),
                     ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
                     ["--medium", v] => medium = ["low", "high", "xhigh"].into_iter().find(|e| e == v).context("--medium low, high or xhigh")?,
+                    ["--turn", v] => turn = v.parse::<f64>().context("--turn")?,
+                    ["--parallel", v] => parallel = v.parse::<usize>().context("--parallel")?,
                     ["--stats", v] => stats = *v == "yes",
                     ["--reads", v] => reads = v.parse().context("--reads")?,
                     ["--writes", v] => writes = v.parse().context("--writes")?,
                     _ => bail!("{USAGE}"),
                 }
             }
+            ensure!((0.0..=3600.0).contains(&turn) && parallel > 0, "--turn takes seconds, up to an hour, and --parallel at least 1");
             ensure!(reads > 0.0 && writes > 0.0, "--reads and --writes have to be more than 0");
             ensure!(key.as_ref().is_none_or(|k| !k.is_empty()), "the key file is empty");
             let listener = std::net::TcpListener::bind((host, port)).with_context(|| format!("cannot listen on {host}:{port}"))?;
             let at = listener.local_addr()?;
             ensure!(key.is_some() || at.ip().is_loopback(), "{host} can be reached from other machines: --key-file FILE");
             look::start(stats);
+            let rules = |t: &tokens::Tokens| anyhow::Ok(turns::Rules { turn: std::time::Duration::from_secs_f64(turn), parallel, end: t.control("<|im_end|>")? });
             let options = |g: &gguf::Gguf| {
                 let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
                 let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, medium };
@@ -266,7 +275,7 @@ fn main() -> Result<()> {
                 look::say("engine", &format!("a mock model, no GPU, with room for {context} tokens"));
                 let o = options(&g);
                 look::ready(&format!("listening on http://{at}"));
-                return serve::serve(&mut mock::Mock { t: t.clone(), context, reads, writes, seen: vec![] }, &t, &listener, o);
+                return serve::serve(&mut mock::Mock { t: t.clone(), context, reads, writes, seen: vec![] }, &t, &listener, o, rules(&t)?);
             }
             let m = Model::open(path)?;
             let t = tokens::Tokens::new(&m.gguf)?;
@@ -281,7 +290,7 @@ fn main() -> Result<()> {
             }
             let o = options(&m.gguf);
             look::ready(&format!("listening on http://{at}"));
-            serve::serve(&mut write::Raiko { e, m: &m, spine, cache, sure }, &t, &listener, o)
+            serve::serve(&mut write::Raiko { e, m: &m, spine, cache, sure }, &t, &listener, o, rules(&t)?)
         }
         ["prompt", path, ref files @ ..] => {
             let t = tokens::Tokens::new(&gguf::Gguf::open(path)?)?;

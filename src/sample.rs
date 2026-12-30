@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 /// Tokens and how likely each is. They sum to 1.
 pub type Odds = Vec<(usize, f32)>;
 
+#[derive(Clone)]
 pub struct Sampler {
     /// 0: always the best token
     pub temperature: f32,

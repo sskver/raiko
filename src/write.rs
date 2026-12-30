@@ -13,6 +13,7 @@ use crate::sample::Sampler;
 use crate::shape;
 use crate::spine::{How, Spine};
 
+#[derive(Clone)]
 pub struct Ask {
     pub prompt: Vec<usize>,
     /// tokens to write at most
@@ -30,7 +31,8 @@ pub enum News {
 pub trait Writer {
     /// Tokens there is room for, of prompt and answer together.
     fn context(&self) -> usize;
-    /// Writes until the end of the text, `most` tokens, or `tell` says false: nobody wants the rest.
+    /// Writes until the end of the text, `most` tokens, or `tell` says false: nobody wants the rest, or not now. What was
+    /// read and written until then is remembered.
     fn write(&mut self, ask: Ask, tell: &mut dyn FnMut(News) -> bool) -> Result<()>;
 }
 

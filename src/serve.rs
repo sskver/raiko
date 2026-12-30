@@ -1,5 +1,5 @@
-//! Anthropic's Messages API. One answer is written at a time, on the thread that has the GPU; all else happens on the
-//! threads of the connections.
+//! Anthropic's Messages API. All answers are written on the thread that has the GPU (src/turns.rs says whose turn it is);
+//! all else happens on the threads of the connections.
 
 use std::io::Result as Sent;
 use std::net::TcpListener;
@@ -16,6 +16,7 @@ use crate::http::{self, Call, Reply};
 use crate::look;
 use crate::sample::Sampler;
 use crate::tokens::Tokens;
+use crate::turns::{self, Job, Rules};
 use crate::write::{Ask, News, Writer};
 
 /// How often to look whether the client is still there, and how long it hears nothing at most.
@@ -32,12 +33,6 @@ pub struct Options {
     pub medium: &'static str,
 }
 
-struct Job {
-    ask: Ask,
-    /// when the other end is gone, the answer is not wanted any more
-    news: Sender<Result<News>>,
-}
-
 struct Server<'a> {
     t: &'a Tokens,
     o: Options,
@@ -49,19 +44,13 @@ struct Server<'a> {
 }
 
 /// Answers requests until the program is stopped.
-pub fn serve(writer: &mut dyn Writer, t: &Tokens, listener: &TcpListener, o: Options) -> Result<()> {
+pub fn serve(writer: &mut dyn Writer, t: &Tokens, listener: &TcpListener, o: Options, rules: Rules) -> Result<()> {
     let (jobs, queue) = channel::<Job>();
     let start = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     let s = Server { t, o, context: writer.context(), jobs: jobs.into(), memory: Mutex::default(), count: 0.into(), start };
     std::thread::scope(|threads| {
         threads.spawn(|| http::listen(listener, &|call, reply| s.answer(&call, reply), &|e| error("invalid_request_error", e)));
-        for job in queue {
-            let news = job.news;
-            if let Err(e) = writer.write(job.ask, &mut |n| news.send(Ok(n)).is_ok()) {
-                look::say("engine", &format!("failed: {e:#}"));
-                let _ = news.send(Err(e));
-            }
-        }
+        turns::run(writer, &queue, rules);
     });
     Ok(())
 }
@@ -162,7 +151,7 @@ impl Server<'_> {
         };
         let (news, hears) = channel();
         let most = r.most.unwrap_or(usize::MAX).min(self.context - size);
-        let job = Job { ask: Ask { prompt, most, sampler }, news };
+        let job = Job { ask: Ask { prompt, most, sampler }, news, known: None };
         // the other end is there as long as the program runs, and nobody panics with the lock
         self.jobs.lock().map_err(|_| std::io::ErrorKind::Other)?.send(job).map_err(|_| std::io::ErrorKind::Other)?;
 
