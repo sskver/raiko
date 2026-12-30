@@ -223,8 +223,11 @@ coarse! {
     coarse_2048_6: 2, 4, 2, 6;
     coarse_2048_7: 2, 4, 2, 7;
     coarse_2048_10: 2, 4, 2, 10;
+    coarse_4096_1: 4, 8, 2, 1;
     coarse_4096_7: 4, 8, 1, 7;
     coarse_6144_7: 6, 12, 1, 7;
+    coarse_10240_1: 10, 20, 1, 1;
+    coarse_12288_1: 12, 24, 1, 1;
 }
 
 /// One lane's part of a bf16 row of 2048 . a float input: 8 values in each of the row's 8 chunks.

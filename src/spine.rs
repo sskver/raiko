@@ -144,6 +144,8 @@ pub struct Spine<'a> {
     bridges: Vec<Bridge>,
     /// what the first rows are made with, by its name: matrices as bf16, vectors as f32
     first: HashMap<String, Buffer>,
+    /// those that `plain` multiplies with, if they are large, with their gains in them
+    packed: HashMap<String, Matrix>,
     /// softmax of the layer fusion weights
     share: Buffer,
     core_head: Matrix,
@@ -176,7 +178,7 @@ impl<'a> Spine<'a> {
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
             "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
-            "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_7", "coarse_6144_7",
+            "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
         }
@@ -233,8 +235,15 @@ impl<'a> Spine<'a> {
                 write_scale: one("bridge.write_scales")?,
             })
         };
+        let mut packed = HashMap::new();
+        if coarse {
+            for name in ["aux_fusion.down.weight", "slot_init.down.weight", "context_proj.weight"] {
+                packed.insert(name.to_string(), rough(&floats(name)?)?);
+            }
+            packed.insert("mtp_slot0.eh_proj.weight".into(), rough(&gained("mtp_slot0.eh_proj.weight", "mtp_slot0.gate")?)?);
+        }
         let mut first = HashMap::new();
-        for name in file.names().filter(|n| ["aux_fusion.", "mtp_slot0.", "slot_init.", "context_"].iter().any(|p| n.starts_with(p))) {
+        for name in file.names().filter(|n| ["aux_fusion.", "mtp_slot0.", "slot_init.", "context_"].iter().any(|p| n.starts_with(p)) && !packed.contains_key(*n)) {
             let large = floats(name)?.len() > 6 * N;
             first.insert(name.clone(), if large { gpu.upload(file.raw(name)?)? } else { vector(name)? });
         }
@@ -274,6 +283,7 @@ impl<'a> Spine<'a> {
             m,
             gpu: gpu.clone(),
             k,
+            packed,
             layers: RECURRENT.into_iter().enumerate().map(layer).collect::<Result<_>>()?,
             bridges: (0..2).map(bridge).collect::<Result<_>>()?,
             first,
@@ -348,8 +358,13 @@ impl<'a> Spine<'a> {
         let blocks = (rows / 16).clamp(8, if width > N { 160 } else { 480 });
         self.run(&format!("{kind}_{width}_{t}"), blocks, 256, t * width * 9 / 8, &[w.q.ptr, w.s.ptr, xq, xs, y, rows as u64])
     }
-    /// The same in bf16 for one row of f32, with one of the matrices for the first rows.
+    /// The same for one row of f32, with one of the matrices for the first rows, in bf16 if it is not `packed`.
     fn plain(&self, w: &str, gain: &str, x: u64, y: u64, width: usize) -> Result<()> {
+        if let Some(matrix) = self.packed.get(w) {
+            let t = ["tq", "ts"].map(|n| self.b[n].ptr);
+            self.round(x, 0, 0.0, t, width)?;
+            return self.dense(matrix, 1, t, width, y);
+        }
         let matrix = &self.first[w];
         let rows = matrix.bytes / 2 / width;
         let gain = if gain.is_empty() { 0 } else { self.first[gain].ptr };

@@ -287,11 +287,26 @@ shared memory give some 128 bytes a clock with 8 or 16 bytes a lane; L1 with 4 b
 - **mix: one warp did the inject row for all tokens** while 31 waited; now a warp a token. And the squares of all tokens are added up
   together. 1.77 -> 1.70 ms at 4 tokens, 2.01 -> 1.82 at 5, and nothing at 8 (2.10 -> 2.14). A pass of real work, new, old, new: 11.86,
   11.99, 11.87 ms.
-- **No block starts late.** `raiko stamps` said so at 8 tokens because it took the clock for 1380 MHz, which it is not under load. The
-  clocks are now set by the grid barrier, from which all go on together: all blocks start within 0.4 us.
+- **No block starts late.** `raiko stamps` said so at 8 tokens because the clocks of the cores were set by the card's timer, and that
+  was some us off (why is not known; the clock itself does not move, see below). They are now set by the grid barrier, from which all
+  go on together: all blocks start within 0.4 us.
 
 mix at 8 tokens, us, the middle block: first weight 8.4, inputs rounded 10.5, down done 16.3, met 18.0, low done 20.3, met 21.8, up done
 25.7, end 26.7. For down 5.8 were measured and 3.8 counted (products 1.5, shared memory 1.9, swaps 0.4), before the inject row's change.
+
+### The clock of the card
+
+5.5 minutes of writing, 90,000 tokens, asked every 100 ms: **1380 MHz all the time**, the most there is, and nothing that limits it. 184 W
+of 250. The core goes from 63 to 72 C in 3 minutes and stays there; the memory from 70 to 83 C, and 85 is the most it may have. Reading
+long prompts is what takes 250 W. So cycles / 1380 (`raiko stamps` and counting; all other times are the GPU's events or the CPU's
+clock) are right.
+
+### Counted, not built
+
+- **Tensor cores for 8 tokens in dense_2048.** The products of a launch take 7.5 us as int8 and 4.7 on the tensor cores. Making the
+  weights f16 takes 2.7 us, and passing them through shared memory some 7. Better from about 28 tokens on.
+- **Narrow loads.** All kernels searched for loads of 1, 2 and 4 bytes. In the large ones they are scales next to 16 byte loads, from
+  memory: some 1 us of a dense_2048 launch's 46, while memory is the limit. No other case like spine_look.
 
 ### The kernels of a draft
 
@@ -303,6 +318,9 @@ that.)
 - **spine_draw** looked for the 20 best of 256 one after the other. Now each candidate counts how many are better: 16 -> 12 us. What did
   not work for the experts works here, for there is only one row.
 - A draft 3.04 -> 2.97 ms.
+- **The float matrices in 4 bits.** Five that take one row were still bf16, 0.16 ms. Four of them (103 MB) are 4 bits now, their inputs
+  int8: a draft 2.97 -> 2.90 ms. `raiko walk` on 19 texts, tokens a round before and after: edits 3.584, 3.577; others 3.400, 3.407;
+  Hungarian 2.101, 2.103. With the same times for both, tok/s -0.2%, +0.2%, +0.1%.
 - `raiko work`, all of today's kernels: the same 5,749 tokens, a round 15.49 -> 15.16 ms (drafts 3.33 -> 3.14, pass 12.11 -> 11.94), 276.1 -> **282.1
   tok/s** (runs 281.5 to 283.3).
 - **Score fewer tokens?** The head takes 0.43 ms. Simulated on the walks: a token outside the list cannot be drafted, the model can still
@@ -316,8 +334,8 @@ that.)
 | 100K | 249.8 (3.56) | 239.2 (3.36) | 180.1 (2.09) |
 | 131K | 248.9 (3.56) | 238.3 (3.36) | 179.6 (2.09) |
 
-  Words from a Hungarian dictionary in the list change nothing. Half to one percent for one more thing that can be wrong: not built. Two of
-  the 15 steps come from the logs that the list was made of, which flatters it a little.
+  Words from a Hungarian dictionary in the list change nothing. But two of the 15 steps come from the logs that the list was made of.
+  With a list of 100K from public source code only: 249.3, 238.1, 179.2, so 0.9%, nothing, 1.2%. Not built.
 
 ## Three drafters
 
