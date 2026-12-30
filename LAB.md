@@ -266,6 +266,18 @@ came. The same 21 drafts, no step before the scores off by more than 2e-5; the s
 head and not from a bf16 copy. Not fast yet: every matrix reads twice the bytes it has to, and the last part goes to the CPU for
 each token. The order of the heads is in one place, `spine_head` in kernels/shape.rs.
 
+**Third step**, live: the engine files what the drafter wants to know in rings of 32 rows by the token's position (the head's input, 7
+mixer inputs, 5 index queries), so rows of rejected tokens are written over and the pass a token came with does not matter.
+`raiko live` goes through a text with 1 to 16 tokens a pass of which 1 to 16 are right, from the first token, past 2,048 tokens and
+once from a snapshot, and compares all inputs and the 7 drafts with a run without wrong tokens: 50 places, the same to the last bit.
+It notices blocks that rejected tokens finished, a forgotten log, and the row after the last one kept.
+
+| temperature 1, always 7 drafts, no copies | incoai | DSpine2 | |
+|---|---|---|---|
+| agent prompts, tokens a pass (some 1,200 tokens, other texts) | 3.46 | **4.37** | +26% |
+| chat | 3.30 | 3.37 | +2% |
+| agent prompts, tok/s | 217 | 106 | a draft takes some 26 ms |
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.

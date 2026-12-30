@@ -3,12 +3,12 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
-use crate::dflash::TAPS;
+use crate::dspine::{READS, STATES, TAPS};
 use crate::model::*;
 use crate::read;
 use crate::pack::{Planes, planes, split_q8, to_bf16};
@@ -164,6 +164,8 @@ pub struct Engine<'a> {
     pub pairs: bool,
     /// long passes take the recurrent states through 64 tokens at a time, and not each; only checks want that
     pub chunks: bool,
+    /// what DSpine 2 wants to know of the last tokens, if it is there
+    pub notes: Option<Notes>,
     /// for checks: the layer whose recurrent kernels' input and output long passes leave here
     pub spy: Option<(usize, RefCell<Vec<Vec<f32>>>)>,
     /// what long passes spend their time on, if anyone asks: that takes waiting for the GPU after each part
@@ -223,6 +225,47 @@ pub fn fit(n: usize) -> usize {
 /// The parts of a pass, each with its first token and how many it has, for kernels that take no more than MAXT.
 fn halves(t: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..t).step_by(MAXT).map(move |first| (first, MAXT.min(t - first)))
+}
+
+/// Rings with what the last HISTORY tokens left at some places of the model, a token's in row position % HISTORY. So it does
+/// not matter which pass a token came with, and those taken back are written over.
+pub struct Notes([Buffer; NOTES]);
+/// The places: what the head reads, the mixer inputs of dspine.rs's TAPS and STATES, and the index queries of its READS.
+const NOTES: usize = 1 + TAPS.len() + STATES.len() + READS.len();
+#[derive(Clone, Copy)]
+pub enum Spot {
+    Hidden,
+    Tap(usize),
+    State(usize),
+    Query(usize),
+}
+impl Notes {
+    fn ring(&self, spot: Spot) -> (&Buffer, usize) {
+        let i = match spot {
+            Spot::Hidden => 0,
+            Spot::Tap(i) => 1 + i,
+            Spot::State(i) => 1 + TAPS.len() + i,
+            Spot::Query(i) => 1 + TAPS.len() + STATES.len() + i,
+        };
+        (&self.0[i], self.0[i].bytes / HISTORY)
+    }
+    /// The buffer and the byte where a token's row starts, and the row's bytes.
+    pub fn row(&self, spot: Spot, position: usize) -> (&Buffer, usize, usize) {
+        let (ring, row) = self.ring(spot);
+        (ring, position % HISTORY * row, row)
+    }
+    /// Keeps the last rows of `from`, which has `t` for the tokens from `position` on.
+    fn write(&self, spot: Spot, position: usize, from: &Buffer, t: usize) -> Result<()> {
+        // a pass of WIDE can be taken back, and 3 tokens before it are still wanted
+        let mut k = t - t.min(WIDE);
+        while k < t {
+            let (ring, at, row) = self.row(spot, position + k);
+            let n = (t - k).min(HISTORY - (position + k) % HISTORY);
+            ring.copy_part(at, from, k * row, n * row)?;
+            k += n;
+        }
+        Ok(())
+    }
 }
 
 struct Loader<'a> {
@@ -435,7 +478,7 @@ impl<'a> Engine<'a> {
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
             taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, spy: None, laps: None })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -463,6 +506,9 @@ impl<'a> Engine<'a> {
             }
         }
         self.ngram.history.clear()?;
+        if let Some(notes) = &self.notes {
+            notes.0.iter().try_for_each(Buffer::clear)?;
+        }
         self.tokens.clear();
         self.broken = false;
         self.kept = 0;
@@ -500,9 +546,48 @@ impl<'a> Engine<'a> {
         }
         // and this one 9
         parts.extend(last(&self.ngram.history, RING, D * 4, len, 9));
+        for ring in self.notes.iter().flat_map(|n| &n.0) {
+            parts.extend(last(ring, HISTORY, ring.bytes / HISTORY, len, 3));
+        }
         parts.retain(|p| p.bytes > 0);
         parts
     }
+    /// From now on it keeps notes.
+    pub fn take_notes(&mut self) -> Result<()> {
+        let row = |i: usize| if i < NOTES - READS.len() { N } else { IXH * IXD };
+        let rings = (0..NOTES).map(|i| self.gpu.zeros(HISTORY * row(i) * 4)).collect::<Result<Vec<_>>>()?;
+        self.notes = rings.try_into().ok().map(Notes);
+        Ok(())
+    }
+    /// Notes what a layer reads (`query`: its index queries, once it has made them).
+    pub fn note(&self, l: usize, query: bool, from: &Buffer, position: usize, t: usize) -> Result<()> {
+        let Some(notes) = &self.notes else { return Ok(()) };
+        let find = |list: &[usize]| list.iter().position(|i| *i == l);
+        let places = if query { [find(&READS).map(Spot::Query), None] } else { [find(&TAPS).map(Spot::Tap), find(&STATES).map(Spot::State)] };
+        places.into_iter().flatten().try_for_each(|p| notes.write(p, position, from, t))
+    }
+    pub fn note_hidden(&self, from: &Buffer, position: usize, t: usize) -> Result<()> {
+        self.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, t))
+    }
+    /// How well each whole index block of all tokens so far suits the last of them, in DSpine 2's READS[i].
+    pub fn suits(&self, i: usize) -> Result<Vec<f32>> {
+        let (notes, p) = (self.notes.as_ref().context("nobody takes notes")?, self.tokens.len() - 1);
+        let Mixer::Attention { pooled, .. } = &self.layers[READS[i]].mixer else { bail!("layer {} is no attention", READS[i]) };
+        let (ring, at, _) = notes.row(Spot::Query(i), p);
+        // what tokens that were taken back have completed does not count
+        let blocks = (p + 1) / POOL;
+        self.score_blocks(1, blocks, ring.ptr + at as u64, pooled, false)?;
+        self.gpu.sync()?;
+        self.long.1.scores.read_f32(blocks)
+    }
+    /// Keys and values of an attention layer, or the state and log of a recurrent one.
+    pub fn memory(&self, l: usize) -> [&Buffer; 2] {
+        match &self.layers[l].mixer {
+            Mixer::Attention { k, v, .. } => [k, v],
+            Mixer::Recurrent { state, log, .. } => [state, log],
+        }
+    }
+
     /// Says that the buffers now hold what `tokens` left behind.
     pub fn go_to(&mut self, tokens: &[usize], logged: usize) {
         self.tokens = tokens.to_vec();
@@ -592,6 +677,11 @@ impl<'a> Engine<'a> {
         if blocks <= self.keep {
             return Ok(false);
         }
+        self.score_blocks(t, blocks, iq, pooled, long)?;
+        Ok(true)
+    }
+    /// The same for the first `blocks`, however few.
+    fn score_blocks(&self, t: usize, blocks: usize, iq: u64, pooled: &Buffer, long: bool) -> Result<()> {
         let parts = blocks.div_ceil(32).min(if long { 160 } else { 80 });
         let args = [iq, pooled.ptr, self.long.1.scores.ptr, (self.context / POOL) as u64, t as u64, blocks as u64, parts as u64];
         // SAFETY: choose.rs's parameters
@@ -602,7 +692,7 @@ impl<'a> Engine<'a> {
                 self.k.score.launch(t.div_ceil(8) * parts, (256, 1), 8 * IXH * IXD * 4 + 32 * (IXD * 4 + 16), &args)?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Lists the index blocks that `t` tokens look at, if they have to choose.
@@ -708,10 +798,12 @@ impl<'a> Engine<'a> {
             }
             self.mix(t, &layer.mix[0], fresh)?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
+            self.note(l, false, &self.w.x, self.tokens.len(), t)?;
             if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
                 self.w.taps.copy(i * WIDE * N * 4, &self.w.x, t * N * 4)?;
             }
             self.mixer(t, l)?;
+            self.note(l, true, &self.w.iq, self.tokens.len(), t)?;
             see(&mut tap, "mixer_out", l, &self.w.last, N)?;
             self.mix(t, &layer.mix[1], false)?;
             see(&mut tap, "ffn_in", l, &self.w.x, N)?;
@@ -729,6 +821,7 @@ impl<'a> Engine<'a> {
             fresh = true;
         }
         self.mix(t, &self.head.0, fresh)?;
+        self.note_hidden(&self.w.x, self.tokens.len(), t)?;
         see(&mut tap, "final", self.layers.len(), &self.w.x, N)?;
         let at = |b: &Buffer, n: usize| b.ptr + ((t - rows) * n) as u64;
         // SAFETY: both hold `rows` rows from there on

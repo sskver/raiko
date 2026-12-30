@@ -6,15 +6,20 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 
-use crate::dspine::{LAYERS, RECURRENT, STATES, Seen};
-use crate::engine::{Engine, PTX};
+use crate::dspine::{LAYERS, READS, RECURRENT, STATES, Seen, TAPS};
+use crate::engine::{Engine, PTX, Spot};
 use crate::gpu::{Buffer, Gpu, Kernel};
-use crate::model::{HD, HS, LOG, Model, N, NKH, NKV, NQH, NROT, NVH, SPINE_CORE as CORE, SPINE_ROWS as ROWS};
+use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, POOL, SPINE_CORE as CORE, SPINE_ROWS as ROWS};
 use crate::reference::{inv_rms, sigmoid, top};
+use crate::sample::{Draft, Sampler};
 use crate::tensors::Tensors;
 
 const EPS: f32 = 1e-6;
 const CANDIDATES: usize = 1024;
+/// Of those, how many `pick` gets to see.
+const BEST: usize = 64;
+type Pick<'a> = &'a mut dyn FnMut(&[(usize, f32)]) -> usize;
+type Look<'a> = &'a mut dyn FnMut(&str, &[f32]);
 /// Values in each of the buffers between the steps: no step makes more.
 const ROOM: usize = 10 * (NKH + NVH) * HS;
 
@@ -26,12 +31,29 @@ pub struct Inputs {
     pub hidden: Buffer,
     /// [5][N]
     pub taps: Buffer,
-    /// keys and values, f16 [context][NKV][HD], which of the tokens count, and how many those are
-    pub kv: Vec<[Buffer; 2]>,
+    /// for each of READS where keys and values are, f16 [context][NKV][HD], and which tokens count
+    pub kv: Vec<[u64; 2]>,
     pub lists: Vec<Buffer>,
     pub cells: usize,
-    /// the state, what it has yet to learn (recurrent.rs), of how many tokens, and the last three inputs
-    pub states: Vec<(Buffer, Buffer, usize, Buffer)>,
+    /// for each of STATES where the state is, and what it has yet to learn (recurrent.rs) of `logged` tokens; and the last
+    /// three inputs
+    pub states: Vec<[u64; 2]>,
+    pub logged: usize,
+    pub before: Vec<Buffer>,
+    /// what of all that nobody else keeps
+    _own: Vec<Buffer>,
+}
+
+/// Which tokens a layer of the drafter looks at, of `len`: all, or those of the model's best blocks from the best on until
+/// there are CELLS less NEAR, and the last NEAR.
+pub fn picks(suits: &[f32], len: usize) -> Vec<u32> {
+    const CELLS: usize = 2048;
+    const NEAR: usize = 512;
+    if len <= CELLS {
+        return (0..len as u32).collect();
+    }
+    let far = top(suits, crate::model::KEEP.min(suits.len())).into_iter().flat_map(|b| b * POOL..(b + 1) * POOL).filter(|p| *p < len - NEAR);
+    far.take(CELLS - NEAR).chain(len - NEAR..len).map(|p| p as u32).collect()
 }
 
 pub struct Spine<'a> {
@@ -106,15 +128,58 @@ impl<'a> Spine<'a> {
         let halves = |v: &[f32]| v.iter().map(|v| f16::from_f32(*v).to_bits()).collect::<Vec<_>>();
         let cells = seen.kv[0][0].len() / NKV / HD;
         let all: Vec<u32> = (0..cells as u32).collect();
+        let own = |v: &[[Vec<u16>; 2]]| v.iter().flatten().map(|v| self.gpu.upload(v)).collect::<Result<Vec<_>>>();
+        let kv = own(&seen.kv.iter().map(|[k, v]| [halves(k), halves(v)]).collect::<Vec<_>>())?;
+        let states = seen.states.iter().map(|[s, _]| self.gpu.upload(s)).collect::<Result<Vec<_>>>()?;
         Ok(Inputs {
             anchor: seen.anchor,
             position: seen.position,
             hidden: self.gpu.upload(&seen.hidden)?,
             taps: self.gpu.upload(&seen.taps)?,
-            kv: seen.kv.iter().map(|[k, v]| Ok([self.gpu.upload(&halves(k))?, self.gpu.upload(&halves(v))?])).collect::<Result<_>>()?,
+            kv: kv.chunks_exact(2).map(|b| [b[0].ptr, b[1].ptr]).collect(),
             lists: (0..LAYERS).map(|_| self.gpu.upload(&all)).collect::<Result<_>>()?,
             cells,
-            states: seen.states.iter().map(|[s, b]| Ok((self.gpu.upload(s)?, self.gpu.zeros(NVH * LOG * 4)?, 0, self.gpu.upload(b)?))).collect::<Result<_>>()?,
+            states: states.iter().map(|b| [b.ptr; 2]).collect(),
+            logged: 0,
+            before: seen.states.iter().map(|[_, b]| self.gpu.upload(b)).collect::<Result<_>>()?,
+            _own: kv.into_iter().chain(states).collect(),
+        })
+    }
+    /// What the engine knows after its last token.
+    pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
+        let (notes, len) = (e.notes.as_ref().context("nobody takes notes")?, e.tokens.len());
+        ensure!(len > 0, "nothing to go on from");
+        let taps = self.gpu.alloc(TAPS.len() * N * 4)?;
+        for i in 0..TAPS.len() {
+            let (ring, at, row) = notes.row(Spot::Tap(i), len - 1);
+            taps.copy_part(i * row, ring, at, row)?;
+        }
+        let hidden = self.gpu.alloc(N * 4)?;
+        let (ring, at, row) = notes.row(Spot::Hidden, len - 1);
+        hidden.copy_part(0, ring, at, row)?;
+        let before = |i: usize| -> Result<Buffer> {
+            // zeros before the first token
+            let three = self.gpu.zeros(3 * N * 4)?;
+            for back in 1..=len.min(3) {
+                let (ring, at, row) = notes.row(Spot::State(i), len - back);
+                three.copy_part((3 - back) * row, ring, at, row)?;
+            }
+            Ok(three)
+        };
+        let lists = (0..LAYERS).map(|i| Ok(picks(&if len > 2048 { e.suits(i)? } else { vec![] }, len))).collect::<Result<Vec<_>>>()?;
+        let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
+        Ok(Inputs {
+            anchor,
+            position: len,
+            hidden,
+            taps,
+            kv: of(&READS),
+            cells: lists[0].len(),
+            lists: lists.iter().map(|l| self.gpu.upload(l)).collect::<Result<_>>()?,
+            states: of(&STATES),
+            logged: e.logged,
+            before: (0..STATES.len()).map(before).collect::<Result<_>>()?,
+            _own: vec![],
         })
     }
 
@@ -146,13 +211,18 @@ impl<'a> Spine<'a> {
         self.run("gate", values / 256, 0, &[gate, up, y])
     }
 
-    /// The likeliest tokens after the anchor, as SpineReference::draft. The engine lends its head.
-    pub fn draft(&self, e: &Engine, seen: &Inputs, tap: &mut dyn FnMut(&str, &[f32])) -> Result<Vec<usize>> {
+    /// The tokens after the anchor, as SpineReference::draft. The engine lends its head. `pick` chooses each from the best and
+    /// their scores, `tap` sees the steps.
+    pub fn draft(
+        &self, e: &Engine, seen: &Inputs, pick: Pick, mut tap: Option<Look>,
+    ) -> Result<Vec<usize>> {
         let b = |name: &str| self.b[name].ptr;
         let at = |p: u64, values: usize| p + (values * 4) as u64;
         let mut look = |name: &str, buffer: &str, values: usize| -> Result<()> {
-            self.gpu.sync()?;
-            tap(name, &self.b[buffer].read_f32(values)?);
+            if let Some(tap) = &mut tap {
+                self.gpu.sync()?;
+                tap(name, &self.b[buffer].read_f32(values)?);
+            }
             Ok(())
         };
         const ALL: usize = ROWS * N;
@@ -267,11 +337,31 @@ impl<'a> Spine<'a> {
             self.run("score", CANDIDATES / 8, 0, &[head.ptr, scales.ptr, b("q"), b("y"), b("scores")])?;
             self.gpu.sync()?;
             let scores = self.b["scores"].read_f32(CANDIDATES)?;
-            let best = top(&scores, 16);
-            tap(&format!("scores{s}"), &best.iter().map(|b| scores[*b]).collect::<Vec<_>>());
-            before = tokens[best[0]];
+            let best: Vec<_> = top(&scores, BEST).into_iter().map(|b| (tokens[b], scores[b])).collect();
+            if let Some(tap) = &mut tap {
+                tap(&format!("scores{s}"), &best.iter().take(16).map(|b| b.1).collect::<Vec<_>>());
+            }
+            before = pick(&best);
             drafts.push(before);
         }
+        Ok(drafts)
+    }
+
+    /// Drafts for `verify`: drawn from the odds, or the likeliest.
+    pub fn drafts(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
+        let mut drafts = vec![];
+        let as_one = Sampler { temperature: if sampler.temperature > 0.0 { sampler.temperature } else { 1.0 }, ..*sampler };
+        let mut pick = |best: &[(usize, f32)]| {
+            let mut odds = as_one.target(best);
+            let sure = odds[0].1;
+            if likeliest || sampler.temperature <= 0.0 {
+                odds = vec![(best[0].0, 1.0)];
+            }
+            let token = sampler.draw(&odds);
+            drafts.push(Draft { token, odds, sure });
+            token
+        };
+        self.draft(e, &self.look(e, anchor)?, &mut pick, None)?;
         Ok(drafts)
     }
 
@@ -286,8 +376,8 @@ impl<'a> Spine<'a> {
         let (heads, step) = (NQH as u64, 2 * HD as u64);
         self.run("turn", ROWS * NQH, 32 + HD * 4, &[b("q"), w("q_norm.weight")?, w("q_scale")?, b("rope"), b("turned_q"), heads, step])?;
         self.run("turn", ROWS * NKV, 32 + HD * 4, &[b("k"), w("k_norm.weight")?, 0, b("rope"), b("turned_k"), NKV as u64, HD as u64])?;
-        let [keys, values] = &seen.kv[l];
-        let args = [b("turned_q"), b("q"), b("turned_k"), b("v"), keys.ptr, values.ptr, seen.lists[l].ptr, seen.cells as u64, w("sink_logits")?, b("t1")];
+        let [keys, values] = seen.kv[l];
+        let args = [b("turned_q"), b("q"), b("turned_k"), b("v"), keys, values, seen.lists[l].ptr, seen.cells as u64, w("sink_logits")?, b("t1")];
         self.run("attend", ROWS * NQH, 32 + 8 * HD * 4 + (seen.cells + ROWS) * 4, &args)?;
         self.dense(ROWS, &name("o_proj.weight"), "", b("t1"), b("y"), NQH * HD)
     }
@@ -298,8 +388,8 @@ impl<'a> Spine<'a> {
         let name = |part: &str| format!("layers.{l}.gdn_reader.{part}");
         let w = |part: &str| self.weight(&name(part));
         ensure!(state < STATES.len(), "a state nobody has");
-        let (state, log, kept, before) = &seen.states[state];
-        self.b["ten"].copy(0, before, 3 * N * 4)?;
+        self.b["ten"].copy(0, &seen.before[state], 3 * N * 4)?;
+        let [state, log] = seen.states[state];
         self.b["ten"].copy(3 * N * 4, &self.b["conv"], ROWS * N * 4)?;
         self.dense(10, &name("q_proj.weight"), "", b("ten"), b("q"), N)?;
         self.dense(ROWS, &name("in_proj_z.weight"), "", b("conv"), b("z"), N)?;
@@ -311,7 +401,7 @@ impl<'a> Spine<'a> {
             going = [b("k"), w("conv_kv_weight")?, b("t1"), b("t2"), w("A_log")?, w("dt_bias")?];
         }
         let [kv, conv_kv, beta, alpha, a_log, dt] = going;
-        let args = [b("q"), w("conv_q_weight")?, kv, conv_kv, b("z"), beta, alpha, a_log, dt, w("norm.weight")?, state.ptr, log.ptr, *kept as u64, b("t3")];
+        let args = [b("q"), w("conv_q_weight")?, kv, conv_kv, b("z"), beta, alpha, a_log, dt, w("norm.weight")?, state, log, seen.logged as u64, b("t3")];
         self.run("recurrent", NVH, 32 + (HS * HS + ROWS * 3 * HS + HS) * 4, &args)?;
         self.dense(ROWS, &name("out_proj.weight"), &format!("layers.{l}.clsm_gate.base_scale"), b("t3"), b("t1"), NVH * HS)?;
         self.add(b("t1"), b("y"), ROWS * N, ROWS * N, 1.0)

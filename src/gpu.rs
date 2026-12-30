@@ -335,6 +335,13 @@ impl Buffer {
         // SAFETY: both ranges are inside their buffers
         d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr, bytes) }, "copying GPU memory")
     }
+    /// Copies `bytes` from place `start` of another buffer.
+    pub fn copy_part(&self, at: usize, from: &Buffer, start: usize, bytes: usize) -> Result<()> {
+        ensure!(at + bytes <= self.bytes && start + bytes <= from.bytes, "copy past the end of a GPU buffer");
+        let d = &self.gpu.0.driver;
+        // SAFETY: both ranges are inside their buffers
+        d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr + start as u64, bytes) }, "copying GPU memory")
+    }
     /// Copies `bytes` from further back in the buffer to its start.
     pub fn move_up(&self, from: usize, bytes: usize) -> Result<()> {
         ensure!(bytes <= from && from + bytes <= self.bytes, "moving more than fits before it");

@@ -10,11 +10,13 @@ use rayon::prelude::*;
 use crate::cache::{Cache, read_prompt};
 use crate::dflash::{DraftModel, DraftReference};
 use crate::draft::Drafter;
+use crate::dspine::{READS, STATES};
 use crate::engine::{Engine, fit};
 use crate::gpu::Place;
 use crate::model::*;
 use crate::reference::Reference;
 use crate::sample::{Draft, Sampler};
+use crate::spine::Spine;
 
 const NAMES: [&str; 6] = ["mixer_in", "mixer_out", "ffn_in", "ffn_out", "final", "experts"];
 const FFN_OUT: usize = 3;
@@ -560,6 +562,109 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
     Ok(())
 }
 
+/// Everything DSpine 2 is given, by name, as bits.
+fn inputs(e: &Engine, spine: &Spine, anchor: usize) -> Result<Vec<(String, Vec<u32>)>> {
+    let bits = |v: Vec<f32>| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let seen = spine.look(e, anchor)?;
+    e.gpu.sync()?;
+    let mut all = vec![("hidden".to_string(), bits(seen.hidden.read_f32(N)?)), ("taps".into(), bits(seen.taps.read_f32(5 * N)?))];
+    for (i, l) in READS.iter().enumerate() {
+        let mut list = bits(seen.lists[i].read_f32(seen.cells)?);
+        list.sort_unstable();
+        for (what, b) in ["keys", "values"].iter().zip(e.memory(*l)) {
+            // two f16 in each
+            const ROW: usize = NKV * HD / 2;
+            let rows = b.read_f32(e.tokens.len() * ROW)?;
+            all.push((format!("{what} {l}"), list.iter().flat_map(|p| bits(rows[*p as usize * ROW..][..ROW].to_vec())).collect()));
+        }
+        all.push((format!("cells {l}"), list));
+    }
+    for (i, l) in STATES.iter().enumerate() {
+        all.push((format!("before {l}"), bits(seen.before[i].read_f32(3 * N)?)));
+        let [state, log] = e.memory(*l);
+        let (mut state, log) = (state.read_f32(NVH * HS * HS)?, log.read_f32(WIDE * NVH * LOG)?);
+        for (h, state) in state.chunks_exact_mut(HS * HS).enumerate() {
+            for log in log.chunks_exact(LOG).skip(h).step_by(NVH).take(seen.logged) {
+                for (state, delta) in state.chunks_exact_mut(HS).zip(&log[HS..]) {
+                    state.iter_mut().zip(log).for_each(|(s, key)| *s = key.mul_add(*delta, *s * log[2 * HS]));
+                }
+            }
+        }
+        all.push((format!("state {l}"), bits(state)));
+    }
+    Ok(all)
+}
+
+/// Goes through a text with wrong drafts of all kinds, and leaves and comes back once. After each pass DSpine 2 must be given
+/// what a clean run of only the right tokens gives it, to the last bit, and draft the same.
+pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
+    // tokens in a pass, and how many of them are right
+    const PASSES: [(usize, usize); 12] = [(1, 1), (2, 1), (8, 1), (8, 8), (16, 1), (16, 16), (8, 3), (16, 9), (4, 1), (4, 2), (16, 2), (16, 14)];
+    ensure!(text.len() > 2300, "a text of more than 2300 tokens");
+    let mut worst = 0;
+    // from nothing, past the 2048 tokens after which attention chooses, and the same from a snapshot
+    for (name, start, most, leave) in [("from the first token", 0, 90, false), ("past 2048 tokens", 2030, 90, false), ("after a snapshot", 2101, 50, true)] {
+        let mut all: Vec<Vec<(usize, Vec<_>, Vec<usize>)>> = vec![];
+        for wrong in [true, false] {
+            e.reset()?;
+            while e.tokens.len() < start {
+                let left = start - e.tokens.len();
+                let n = crate::read::pass(left, e.long.1.most);
+                if n > 0 { e.read(&text[e.tokens.len()..][..n], None)? } else { e.forward(&text[e.tokens.len()..][..fit(left)], 1, None, None)? }
+            }
+            let mut seen = vec![];
+            let mut look = |e: &Engine| -> Result<()> {
+                let n = e.tokens.len();
+                let inputs = inputs(e, spine, text[n])?;
+                seen.push((n, inputs, spine.draft(e, &spine.look(e, text[n])?, &mut |best| best[0].0, None)?));
+                Ok(())
+            };
+            if wrong {
+                for (i, (size, right)) in PASSES.iter().cycle().enumerate() {
+                    let n = e.tokens.len();
+                    if n >= start + most {
+                        break;
+                    }
+                    let mut tokens = text[n..n + right].to_vec();
+                    tokens.resize(*size, 1000 + i);
+                    e.forward(&tokens, *size, None, None)?;
+                    e.keep(*right);
+                    if leave && i == 4 {
+                        let mut cache = Cache::new(&e.gpu, Place::Ram, 2 << 30);
+                        cache.save(e, None, false)?;
+                        // somebody else's text in between
+                        e.reset()?;
+                        e.forward(&text[500..516], 1, None, None)?;
+                        let known = cache.resume(e, None, &text[..n + right + 1])?;
+                        ensure!(known == n + right, "came back to {known} tokens, not {}", n + right);
+                    }
+                    look(e)?;
+                }
+            } else {
+                for (n, ..) in &all[0] {
+                    while e.tokens.len() < *n {
+                        let at = e.tokens.len();
+                        e.forward(&text[at..at + fit(n - at)], 1, None, None)?;
+                    }
+                    look(e)?;
+                }
+            }
+            all.push(seen);
+        }
+        let mut other = vec![];
+        for ((n, a, drafts), (_, b, clean)) in all[0].iter().zip(&all[1]) {
+            other.extend(a.iter().zip(b).filter(|(a, b)| a != b).map(|(a, _)| format!("{} at {n}", a.0)));
+            if drafts != clean {
+                other.push(format!("drafts at {n}"));
+            }
+        }
+        println!("{name}: {} places, {} things that differ from a clean run {:?}", all[0].len(), other.len(), &other[..other.len().min(8)]);
+        worst += other.len();
+    }
+    ensure!(worst == 0, "wrong drafts leave something behind");
+    Ok(())
+}
+
 /// What short passes of 1 to WIDE tokens spend their time on, after a prompt. No check, but it belongs to them.
 pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     const TIMES: usize = 20;
@@ -610,7 +715,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
 
 /// Everything above that needs no hour, with one load of the model. `truth`: the CPU's results for the first tokens of
 /// testdata/prompt.txt, from `raiko truth`.
-pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&DraftModel>, known: Option<&str>) -> Result<()> {
+pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&DraftModel>, known: Option<&str>, spine: Option<&Spine>) -> Result<()> {
     let prompt: Vec<usize> = include_str!("../testdata/prompt.txt").split(',').map(|t| t.trim().parse()).collect::<Result<_, _>>()?;
     let short = &prompt[..19];
     let mut failed = vec![];
@@ -635,6 +740,9 @@ pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&Dra
         gpu.reset();
     }
     report("long passes against short ones", read(e, &prompt[..3003]));
+    if let Some(spine) = spine {
+        report("what DSpine 2 is told after wrong drafts", live(e, spine, &prompt));
+    }
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));
     let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];

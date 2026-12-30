@@ -456,10 +456,12 @@ impl Engine<'_> {
                 }
                 self.read_mix(t, &layer.mix[0], write && l != self.m.ngram_layer)?;
                 see("mixer_in", l, &s.x, t)?;
+                self.note(l, false, &s.x, self.tokens.len(), t)?;
                 if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
                     s.taps.copy(i * s.most * N * 4, &s.x, t * N * 4)?;
                 }
                 t = self.read_mixer(t, l, last_only && l + 1 == self.layers.len())?;
+                self.note(l, true, &s.iq, before + tokens.len() - t, t)?;
                 self.lap("mixer out")?;
                 see("mixer_out", l, &s.last, t)?;
                 self.read_mix(t, &layer.mix[1], true)?;
@@ -469,6 +471,7 @@ impl Engine<'_> {
                 see("ffn_out", l, &s.last, t)?;
             }
             self.read_mix(t, &self.head.0, true)?;
+            self.note_hidden(&s.x, before + tokens.len() - t, t)?;
             see("final", self.layers.len(), &s.x, t)?;
             let [q, d] = &self.head.1;
             // the last token's logits
