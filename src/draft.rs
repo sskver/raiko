@@ -3,7 +3,7 @@
 use anyhow::Result;
 
 use crate::dflash::*;
-use crate::engine::{Engine, MAXT, PTX};
+use crate::engine::{Engine, MAXT, PTX, Part};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::{Model, N};
 use crate::pack::quantize_q8;
@@ -207,6 +207,19 @@ impl<'a> Drafter<'a> {
         }
         self.len += n;
         Ok(())
+    }
+
+    /// Real tokens it knows.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// All that the tokens before leave behind.
+    pub fn state(&self) -> [Part<'_>; 2] {
+        [&self.keys, &self.values].map(|b| Part { buffer: b, at: 0, bytes: b.bytes })
+    }
+    /// Says that the buffers now hold what `len` tokens left behind.
+    pub fn go_to(&mut self, len: usize) {
+        self.len = len;
     }
 
     /// Forgets all tokens.

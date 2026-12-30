@@ -19,6 +19,8 @@ pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 pub const MAXT: usize = 8;
 /// Rows of the rings that keep the last tokens' n-gram values and raw index keys.
 const RING: usize = 2048;
+/// The same for the recurrent layers' convolutions (kernels/recurrent.rs).
+const HISTORY: usize = 16;
 
 /// Rows of a matrix made of several, all with the same input.
 pub const RECURRENT_ROWS: usize = NCH + NVH * HS;
@@ -108,6 +110,13 @@ pub struct Kernels {
     pub ngram_gate: Kernel,
     pub ngram_conv: Kernel,
     top: Kernel,
+}
+
+/// A part of a buffer.
+pub struct Part<'a> {
+    pub buffer: &'a Buffer,
+    pub at: usize,
+    pub bytes: usize,
 }
 
 /// What passes from kernel to kernel.
@@ -316,7 +325,7 @@ impl Loader<'_> {
                     self.upload(t("ssm_dt.bias")?)?,
                     self.upload(t("ssm_norm.weight")?)?,
                 ],
-                history: self.gpu.zeros(16 * NCH * 4)?,
+                history: self.gpu.zeros(HISTORY * NCH * 4)?,
                 state: self.gpu.zeros(NVH * HS * HS * 4)?,
                 log: self.gpu.zeros(MAXT * NVH * LOG * 4)?,
             }
@@ -443,6 +452,46 @@ impl<'a> Engine<'a> {
         self.kept = 0;
         self.logged = 0;
         Ok(())
+    }
+
+    /// What grows with every token: the buffer, bytes for a token, and how many tokens share a row.
+    pub fn token_rows(&self) -> Vec<(&Buffer, usize, usize)> {
+        let mut rows = vec![];
+        for l in &self.layers {
+            if let Mixer::Attention { k, v, pooled, .. } = &l.mixer {
+                rows.extend([(k, NKV * HD * 2, 1), (v, NKV * HD * 2, 1), (pooled, IXD * 2 / POOL, POOL)]);
+            }
+        }
+        rows
+    }
+    /// All else that `len` tokens leave behind, `logged` of them not yet in the recurrent states.
+    pub fn state(&self, len: usize, logged: usize) -> Vec<Part<'_>> {
+        // the last `n` rows of a ring; before the first token are zeros, and they count too
+        fn last<'a>(ring: &'a Buffer, slots: usize, row: usize, len: usize, n: usize) -> impl Iterator<Item = Part<'a>> {
+            (1..=n).map(move |i| Part { buffer: ring, at: (len + slots - i) % slots * row, bytes: row })
+        }
+        let mut parts = vec![];
+        for l in &self.layers {
+            match &l.mixer {
+                Mixer::Recurrent { history, state, log, .. } => {
+                    // its convolution looks 3 tokens back
+                    parts.extend(last(history, HISTORY, NCH * 4, len, 3));
+                    parts.push(Part { buffer: state, at: 0, bytes: state.bytes });
+                    parts.push(Part { buffer: log, at: 0, bytes: logged * NVH * LOG * 4 });
+                }
+                Mixer::Attention { raw, .. } => parts.extend(last(raw, RING, IXD * 4, len, POOL - 1)),
+            }
+        }
+        // and this one 9
+        parts.extend(last(&self.ngram.history, RING, D * 4, len, 9));
+        parts.retain(|p| p.bytes > 0);
+        parts
+    }
+    /// Says that the buffers now hold what `tokens` left behind.
+    pub fn go_to(&mut self, tokens: &[usize], logged: usize) {
+        self.tokens = tokens.to_vec();
+        self.kept = logged;
+        self.logged = logged;
     }
 
     /// Of the last pass, only the first `n` tokens stay.

@@ -39,6 +39,11 @@ driver! {
     cuMemsetD8_v2(u64, u8, usize);
     cuMemcpyDtoD_v2(u64, u64, usize);
     cuMemcpyDtoH_v2(*mut c_void, u64, usize);
+    cuMemHostAlloc(*mut *mut c_void, usize, c_uint);
+    cuMemFreeHost(*mut c_void);
+    cuMemcpyHtoDAsync_v2(u64, *const c_void, usize, Handle);
+    cuMemcpyDtoHAsync_v2(*mut c_void, u64, usize, Handle);
+    cuMemcpyDtoDAsync_v2(u64, u64, usize, Handle);
     cuModuleLoadDataEx(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleUnload(Handle);
     cuModuleGetFunction(*mut Handle, Handle, *const c_char);
@@ -88,6 +93,25 @@ pub struct Buffer {
     pub bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    /// pinned, so that the GPU copies it by itself
+    Ram,
+    Vram,
+}
+
+enum Memory {
+    Ram(*mut u8),
+    Vram(Buffer),
+}
+
+/// Memory to keep things in that the GPU does not need now. Freed when dropped, after the copies in flight.
+pub struct Store {
+    gpu: Gpu,
+    memory: Memory,
+    pub bytes: usize,
+}
+
 struct Loaded {
     gpu: Gpu,
     raw: Handle,
@@ -129,6 +153,19 @@ impl Gpu {
         // SAFETY: a plain allocation
         d.check(unsafe { (d.cuMemAlloc_v2)(&mut ptr, bytes) }, "allocating GPU memory")?;
         Ok(Buffer { gpu: self.clone(), ptr, bytes })
+    }
+
+    pub fn store(&self, place: Place, bytes: usize) -> Result<Store> {
+        let memory = match place {
+            Place::Vram => Memory::Vram(self.alloc(bytes)?),
+            Place::Ram => {
+                let (d, mut at) = (&self.0.driver, null_mut());
+                // SAFETY: a plain allocation
+                d.check(unsafe { (d.cuMemHostAlloc)(&mut at, bytes, 0) }, "allocating pinned memory")?;
+                Memory::Ram(at.cast())
+            }
+        };
+        Ok(Store { gpu: self.clone(), memory, bytes })
     }
 
     pub fn zeros(&self, bytes: usize) -> Result<Buffer> {
@@ -223,6 +260,51 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         // SAFETY: allocated in Gpu::alloc
         unsafe { (self.gpu.0.driver.cuMemFree_v2)(self.ptr) };
+    }
+}
+
+/// All copies go in order with the kernels: a pass that follows waits for them.
+impl Store {
+    /// Starts copying from GPU memory. Sees what was launched before; later launches may overwrite the source safely.
+    pub fn save(&self, at: usize, from: &Buffer, from_at: usize, bytes: usize) -> Result<()> {
+        self.fits(at, from, from_at, bytes)?;
+        let (d, from) = (&self.gpu.0.driver, from.ptr + from_at as u64);
+        // SAFETY: both ranges are inside their memory, and ours is not freed before the copy is done
+        let r = unsafe {
+            match &self.memory {
+                Memory::Ram(to) => (d.cuMemcpyDtoHAsync_v2)(to.add(at).cast(), from, bytes, null_mut()),
+                Memory::Vram(to) => (d.cuMemcpyDtoDAsync_v2)(to.ptr + at as u64, from, bytes, null_mut()),
+            }
+        };
+        d.check(r, "saving GPU memory")
+    }
+    /// Starts copying to GPU memory. Whatever is launched later sees it.
+    pub fn load(&self, at: usize, to: &Buffer, to_at: usize, bytes: usize) -> Result<()> {
+        self.fits(at, to, to_at, bytes)?;
+        let (d, to) = (&self.gpu.0.driver, to.ptr + to_at as u64);
+        // SAFETY: as in `save`
+        let r = unsafe {
+            match &self.memory {
+                Memory::Ram(from) => (d.cuMemcpyHtoDAsync_v2)(to, from.add(at).cast(), bytes, null_mut()),
+                Memory::Vram(from) => (d.cuMemcpyDtoDAsync_v2)(to, from.ptr + at as u64, bytes, null_mut()),
+            }
+        };
+        d.check(r, "loading GPU memory")
+    }
+    fn fits(&self, at: usize, buffer: &Buffer, buffer_at: usize, bytes: usize) -> Result<()> {
+        let inside = |at: usize, size: usize| at.checked_add(bytes).is_some_and(|end| end <= size);
+        ensure!(inside(at, self.bytes) && inside(buffer_at, buffer.bytes), "copy past the end of a store or a GPU buffer");
+        Ok(())
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        // nothing sensible is left to do with an error here
+        let _ = self.gpu.sync();
+        if let Memory::Ram(at) = self.memory {
+            // SAFETY: allocated in Gpu::store, and no copy uses it anymore
+            unsafe { (self.gpu.0.driver.cuMemFreeHost)(at.cast()) };
+        }
     }
 }
 

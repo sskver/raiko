@@ -5,9 +5,11 @@ use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
 
+use crate::cache::{Cache, read_prompt};
 use crate::dflash::DraftReference;
 use crate::draft::Drafter;
 use crate::engine::{Engine, MAXT};
+use crate::gpu::Place;
 use crate::model::*;
 use crate::reference::Reference;
 use crate::sample::{Draft, Sampler};
@@ -327,5 +329,77 @@ pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     let bad = errors.iter().filter(|e| **e > 1e-2).count();
     println!("{} tokens in pairs against alone: middle {:.1e}, worst (token, error) {worst:?}", errors.len(), sorted[sorted.len() / 2]);
     ensure!(bad == 0, "{bad} tokens are wrong");
+    Ok(())
+}
+
+/// Reads two prompts and goes on with each, then comes back to both from snapshots, in several ways. What the model
+/// expects then, and what the drafter drafts, must be the same to the last bit.
+pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], place: Place) -> Result<()> {
+    const MORE: usize = 24;
+    ensure!(prompts.len() == 2 && prompts.iter().all(|p| p.len() > 200), "two prompts of more than 200 tokens");
+    let gpu = e.gpu.clone();
+    let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
+    // the second goes on like the first for a while, and parts from it in the middle of a chunk and of an index block
+    let same = (prompts[0].len() * 2 / 3) | 1;
+    let forked: Vec<usize> = prompts[0][..same].iter().chain(&prompts[1][..prompts[1].len().min(3000)]).copied().collect();
+    let all = [&prompts[0], &prompts[1], &forked];
+    let mut run = |e: &mut Engine, cache: &mut Cache, p: &[usize]| -> Result<(usize, f64, Vec<u32>)> {
+        let start = std::time::Instant::now();
+        let known = read_prompt(e, d.as_mut(), Some(cache), p, &[same.min(p.len()), p.len() - 5], false)?;
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let mut seen: Vec<u32> = e.logits(1)?.iter().map(|v| v.to_bits()).collect();
+        let mut token = e.top(1, 1)?[0][0].0;
+        for _ in 0..MORE {
+            // a draft, wrong tokens to take back, and the next pass
+            if let Some(d) = d.as_mut() {
+                seen.extend(d.draft(e, token, &mut sampler, true)?.iter().flat_map(|d| [d.token as u32, d.sure.to_bits()]));
+            }
+            e.forward(&[token, 1000, 2000], 3, None, None)?;
+            let next = e.top(3, 1)?[0][0].0;
+            seen.extend(e.logits(3)?[..VOCAB].iter().map(|v| v.to_bits()));
+            e.keep(1);
+            if let Some(d) = d.as_mut() {
+                d.context(e, 1)?;
+            }
+            token = next;
+        }
+        // the end of an answer
+        cache.save(e, d.as_ref(), false)?;
+        Ok((known, ms, seen))
+    };
+    // the first once more, with its answer and something new: goes on after an answer
+    e.reset()?;
+    let mut cache = Cache::new(&gpu, place, 4 << 30);
+    run(e, &mut cache, all[0])?;
+    let answered = e.tokens.len();
+    let longer: Vec<usize> = e.tokens.iter().chain(&prompts[1][..100]).copied().collect();
+    // the GPU still has all of it, so this does without a snapshot
+    let (known, _, after) = run(e, &mut cache, &longer)?;
+    ensure!(known == answered, "knew {known} of {answered} tokens it had just seen");
+    drop(cache);
+
+    let mut want = vec![];
+    for (i, p) in all.iter().enumerate() {
+        // a new cache knows nothing
+        e.reset()?;
+        let (known, ms, seen) = run(e, &mut Cache::new(&gpu, place, 8 << 30), p)?;
+        ensure!(known == 0, "knew {known} tokens of prompt {i} from nowhere");
+        println!("prompt {i}: {} tokens, {ms:.0} ms", p.len());
+        want.push(seen);
+    }
+    want.push(after);
+    let all = [all[0], all[1], all[2], &longer];
+    // all in one cache with much room, then with little, so that it has to drop things
+    for (limit, order) in [(4 << 30, &[0, 1, 3, 0, 2, 0, 1, 2, 2, 3, 1][..]), (700 << 20, &[0, 1, 0, 2, 0, 1, 2, 2, 1])] {
+        e.reset()?;
+        let mut cache = Cache::new(&gpu, place, limit);
+        for &i in order {
+            let (known, ms, seen) = run(e, &mut cache, all[i])?;
+            let wrong = seen.iter().zip(&want[i]).filter(|(a, b)| a != b).count();
+            println!("room for {} MB: prompt {i}, knew {known} of {}, {ms:.0} ms, {} snapshots, {} MB; {wrong} values differ", limit >> 20, all[i].len(), cache.snapshots(), cache.taken >> 20);
+            ensure!(i != 3 || known >= answered, "it forgot the answer");
+            ensure!(wrong == 0 && cache.taken <= limit, "the cache changes what the model expects, or takes too much");
+        }
+    }
     Ok(())
 }

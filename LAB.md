@@ -1,7 +1,7 @@
 # Lab book
 
 Experiments on the V100 (PCIe, 32 GB, "yelena"), what came out and what we made of it. Run them again with
-`raiko lab -k limits|tile|attention|small`; they need no model and take seconds. T/s: 10^12 products a second. "us a
+`raiko lab -k limits|tile|attention|small|copy`; they need no model and take seconds. T/s: 10^12 products a second. "us a
 token": all layers of a long reading pass, 8184 tokens at once.
 
 ## What the card can do (`-k limits`)
@@ -71,6 +71,59 @@ together want 1.40-1.45 times the blocks of one; 4 want 2.06, 8 want 2.9, 16 wan
 
 All run at 700-800 GB/s, about what memory gives, but one: `exact_read` (f32 products with bf16 weights) at 27 GB/s. It did
 the router, the n-gram matrix and the index: 37 us a token. **On the tensor cores with f16 weights: 4.**
+
+## Moving a conversation (`-k copy`)
+
+Is it worth keeping conversations that are not in use in VRAM, and not in RAM? Every copy is compared with the original.
+
+| | pinned RAM, out / in | VRAM | ordinary RAM, out / in |
+|---|---|---|---|
+| pieces of 1 MB (a chunk's keys in a layer) | 12.7 / 11.4 GB/s | 222 | 3.6 / 5.0 |
+| 2 MB (a recurrent state) | 13.0 / 11.6 | 285 | 4.1 / 6.2 |
+| 256 MB | 13.1 / 11.7 | 409 | 1.7 / 8.5 (out includes making the memory) |
+
+| save / load, ms | RAM | VRAM | reading it again |
+|---|---|---|---|
+| a snapshot, 73 pieces, 90 MB | 7.0 / 7.8 | 0.4 / 0.4 | |
+| 16K tokens | 27 / 31 | 1.9 / 2.0 | 3,600 |
+| 60K | 100 / 111 | 6.9 / 7.1 | 13,900 |
+| 120K | 201 / 224 | 14 / 15 | 30,200 |
+
+- **RAM is enough.** VRAM makes a switch to 60K tokens 0.1 s faster, where the cache itself saves 14 s. For that it takes
+  1.3 GB. The 3 GB that are free hold 142K tokens in all, or that much more context.
+- Snapshots alone in VRAM: about 7 ms less for each save or load, half a writing pass, for 90 MB each (4,300 tokens).
+- Pinning takes 370 ms a GB and freeing 140, in pieces of 20 MB as in slabs of 1 GB: 7.6 and 2.8 ms a chunk of 1024
+  tokens. It does not wait for a busy GPU. Use freed chunks again rather than giving them back. VRAM: 0.1 ms a chunk.
+- Copies go in order with the kernels, and those wait: 1.7 ms a chunk, 0.7% of reading, nothing of writing. On a stream of
+  their own (tried, not kept) 105 MB of copies cost kernels 0.3-0.9 ms instead of 8. Not worth the bookkeeping.
+- The host waits too when it asks for thousands of copies at once (46 of the 111 ms for 60K): the driver's queue is full.
+
+With the real model, `raiko run --cache 8` and `--cache 2.2 --cache-in vram`, two conversations in turn, drafter on:
+
+| ms until the first token | no cache | RAM | VRAM |
+|---|---|---|---|
+| 16K, new | 3,529 | 3,706 | 3,527 |
+| 60K, new | 13,944 | 14,680 | 14,102 |
+| 16K, coming back | 3,529 | 42-49 | 16 |
+| 60K, coming back | 13,944 | 127 | 22 |
+
+- New prompts are 5% slower with RAM. Pinning new memory should be most of that; a server could pin it when it starts.
+- `raiko cache` leaves conversations and comes back in many orders, and wants every logit and draft the same to the last
+  bit. Five parts of a snapshot were left out on purpose, one at a time, and each time it noticed. The fifth (updates that
+  the recurrent states still wait for after an answer) only since it also goes on after an answer.
+
+### What others do (read December 2026)
+
+Nothing of this is built. All numbers are the papers', for other models than Qwen4.
+
+- **Snapshots as int8** ("Run Exact, Rest Compressed", arXiv 2612.07603): the running state stays f32, only saved ones are
+  int8, with a scale for each value channel. As good as f32 on agent traces (Qwen3.5-9B). With a scale for each key channel
+  instead, the same next action fell from 80% to 46%. Ours would go from about 80 MB to 30.
+- **The running state must stay exact** (arXiv 2611.38968): kept as int8, GSM8K falls from 60% to 34.5%.
+- **Keys and values at 4 bits** cost at most 0.03 nats on Qwen3.5 (same paper). TurboQuant and UltraQuant (arXiv
+  2606.20474) turn them with a Hadamard matrix first, and UltraQuant leaves out TurboQuant's second step (QJL).
+- SealKV (arXiv 2612.02036) codes blocks of tokens once they are full: says it loses nothing at 3 bits. More work to build.
+- Tail-Replay (arXiv 2608.30310): no snapshots, read the last 5-10% again. Not exact, and 60K would take a second.
 
 ## Kernel size
 

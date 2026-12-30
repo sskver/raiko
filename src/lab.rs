@@ -1,8 +1,10 @@
 //! Experiments on the GPU that need no model. LAB.md says what came of them.
 
-use anyhow::Result;
+use std::time::Instant;
 
-use crate::gpu::Gpu;
+use anyhow::{Result, ensure};
+
+use crate::gpu::{Buffer, Gpu, Place, Store};
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/lab.ptx"));
 
@@ -20,6 +22,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     }
     if only.is_none_or(|o| o == "small") {
         small(gpu)?;
+    }
+    if only.is_none_or(|o| o == "copy") {
+        copy(gpu)?;
     }
     Ok(())
 }
@@ -203,7 +208,7 @@ fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
         for (i, (name, parts)) in names.iter().enumerate() {
             let kernel = module.kernel(name)?;
             kernel.prefer_shared()?;
-            let ptr = |b: &crate::gpu::Buffer| b.ptr;
+            let ptr = |b: &Buffer| b.ptr;
             let (args, blocks, shared);
             if i == 0 {
                 args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(&single), KEEP as u64, position as u64];
@@ -234,7 +239,7 @@ fn small(gpu: &Gpu) -> Result<()> {
     let (r, last, inject, norm, half, x, rows, low) = (f(8192)?, f(2048)?, f(4)?, gpu.zeros(8192 * 4)?, f(4096)?, f(2048)?, f(12288)?, f(384)?);
     let (router, ids, weight, made, place) = (gpu.zeros(257 * 4096)?, f(8)?, f(9)?, f(9 * 2048)?, f(18)?);
     let t = T as u64;
-    let p = |b: &crate::gpu::Buffer| b.ptr;
+    let p = |b: &Buffer| b.ptr;
     println!("for {T} tokens");
     for (name, blocks, shared, args, bytes) in [
         ("read_streams", T * 4, 32, vec![p(&r), p(&last), p(&inject), p(&norm), p(&half), 1], (2 * 8192 + 2048 + 4096) * 4),
@@ -249,6 +254,123 @@ fn small(gpu: &Gpu) -> Result<()> {
         // SAFETY: the parameters of read.rs, dense.rs and experts.rs; what `place` and `ids` name is all 0
         let ms = best(gpu, || unsafe { kernel.launch(blocks, (256, 1), shared, &args) })?;
         println!("  {name:<16} {ms:>7.3} ms {:>7.3} us a token {:>7.0} GB/s", ms * 1e3 / T as f32, (bytes * T) as f32 / ms / 1e6);
+    }
+    Ok(())
+}
+
+/// Moving what a conversation consists of between the GPU and where it is kept.
+fn copy(gpu: &Gpu) -> Result<()> {
+    const MB: usize = 1 << 20;
+    let mut x = 1u32;
+    let noise: Vec<u32> = (0..256 * MB / 4)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        })
+        .collect();
+    let same = |b: &Buffer| -> Result<bool> {
+        let v = b.read_f32(b.bytes / 4)?;
+        Ok(v.iter().zip(noise.iter().cycle()).all(|(a, b)| a.to_bits() == *b))
+    };
+    let places = [Place::Ram, Place::Vram];
+
+    println!("256 MB in pieces, GB/s out of the GPU's working memory and back");
+    let work = gpu.upload(&noise)?;
+    let speed = |ms: f32| 256.0 * MB as f32 / ms / 1e6;
+    for place in places {
+        let store = gpu.store(place, 256 * MB)?;
+        for piece in [MB, 2 * MB, 16 * MB, 256 * MB] {
+            let all = |f: &dyn Fn(usize) -> Result<()>| (0..256 * MB).step_by(piece).try_for_each(f);
+            let save = best(gpu, || all(&|at| store.save(at, &work, at, piece)))?;
+            work.clear()?;
+            let load = best(gpu, || all(&|at| store.load(at, &work, at, piece)))?;
+            ensure!(same(&work)?, "the copy is wrong");
+            println!("  {:<14} {:>4} MB {:>7.1} {:>7.1}", format!("{place:?}"), piece / MB, speed(save), speed(load));
+        }
+    }
+    for piece in [MB, 2 * MB, 16 * MB, 256 * MB] {
+        let parts: Vec<Buffer> = (0..256 * MB / piece).map(|i| gpu.upload(&noise[i * piece / 4..][..piece / 4])).collect::<Result<_>>()?;
+        let save = best(gpu, || parts.iter().try_for_each(|p| p.read_f32(piece / 4).map(|_| ())))?;
+        let load = best(gpu, || parts.iter().zip(noise.chunks_exact(piece / 4)).try_for_each(|(p, v)| p.write(0, v)))?;
+        println!("  ordinary RAM   {:>4} MB {:>7.1} {:>7.1}   (out: into new memory each time)", piece / MB, speed(save), speed(load));
+    }
+
+    // 30 states and histories, the drafter's keys and values, the n-gram history's last rows, the raw index keys
+    let mut sizes = vec![2 * MB; 30];
+    sizes.extend([MB / 2; 30]);
+    sizes.extend([5 * MB + MB / 4, 5 * MB + MB / 4, 16 * 32768]);
+    sizes.extend([4 * 512; 10]);
+    let total: usize = sizes.iter().sum();
+    println!("a snapshot, {} pieces, {:.1} MB: ms to save, to load", sizes.len(), total as f64 / 1e6);
+    let parts: Vec<Buffer> = sizes.iter().map(|n| gpu.upload(&noise[..n / 4])).collect::<Result<_>>()?;
+    for place in places {
+        let store = gpu.store(place, total)?;
+        let each = |f: &dyn Fn(usize, &Buffer) -> Result<()>| {
+            let mut at = 0;
+            parts.iter().try_for_each(|p| {
+                at += p.bytes;
+                f(at - p.bytes, p)
+            })
+        };
+        let save = best(gpu, || each(&|at, p| store.save(at, p, 0, p.bytes)))?;
+        parts.iter().try_for_each(|p| p.clear())?;
+        let load = best(gpu, || each(&|at, p| store.load(at, p, 0, p.bytes)))?;
+        for p in &parts {
+            ensure!(same(p)?, "the snapshot is wrong");
+        }
+        println!("  {:<14} {save:>7.2} {load:>7.2}", format!("{place:?}"));
+    }
+    drop(parts);
+
+    println!("a conversation in chunks of 1024 tokens: ms to save, to load, and for the host to ask for the loading");
+    const CHUNK: usize = 10 * (2 * MB + MB / 16);
+    // keys, values and index of 10 layers
+    let widths: Vec<usize> = [MB, MB, MB / 16].repeat(10);
+    for tokens in [16384, 60000, 120000] {
+        let chunks = tokens / 1024;
+        let live: Vec<Buffer> = widths.iter().map(|w| gpu.alloc(w * chunks)).collect::<Result<_>>()?;
+        for b in &live {
+            (0..b.bytes).step_by(256 * MB).try_for_each(|at| b.write(at, &noise[..(b.bytes - at).min(256 * MB) / 4]))?;
+        }
+        for place in places {
+            let stores: Vec<Store> = (0..chunks).map(|_| gpu.store(place, CHUNK)).collect::<Result<_>>()?;
+            let each = |save: bool| {
+                stores.iter().enumerate().try_for_each(|(c, store)| {
+                    let mut at = 0;
+                    live.iter().zip(&widths).try_for_each(|(b, w)| {
+                        at += w;
+                        if save { store.save(at - w, b, c * w, *w) } else { store.load(at - w, b, c * w, *w) }
+                    })
+                })
+            };
+            let save = best(gpu, || each(true))?;
+            live.iter().try_for_each(|b| b.clear())?;
+            let load = best(gpu, || each(false))?;
+            let start = Instant::now();
+            each(false)?;
+            let asked = start.elapsed().as_secs_f64() * 1e3;
+            gpu.sync()?;
+            for b in &live {
+                ensure!(same(b)?, "the conversation is wrong");
+            }
+            println!("  {tokens:>6} tokens, {:<5} {save:>7.1} {load:>7.1} {asked:>7.1}", format!("{place:?}"));
+        }
+    }
+
+    println!("making and freeing 2 GB of stores: ms");
+    for place in places {
+        for piece in [CHUNK, 256 * MB, 1024 * MB] {
+            let start = Instant::now();
+            let stores: Vec<Store> = (0..2048 * MB / piece).map(|_| gpu.store(place, piece)).collect::<Result<_>>()?;
+            let made = start.elapsed().as_secs_f64() * 1e3;
+            let n = stores.len();
+            let start = Instant::now();
+            drop(stores);
+            let freed = start.elapsed().as_secs_f64() * 1e3;
+            println!("  {:<5} {n:>3} of {:>4} MB {made:>8.1} {freed:>7.1}", format!("{place:?}"), piece / MB);
+        }
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 mod bench;
 #[path = "../kernels/both.rs"]
 mod both;
+mod cache;
 mod check;
 mod dflash;
 mod draft;
@@ -22,10 +23,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
+use cache::Cache;
 use dflash::{DraftModel, DraftReference};
 use draft::Drafter;
 use engine::Engine;
-use gpu::Gpu;
+use gpu::{Gpu, Place};
 use model::Model;
 use sample::Sampler;
 use reference::Reference;
@@ -40,13 +42,16 @@ raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P
                                       model.safetensors; SURE: how likely a draft must be right to be tried
 all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-r TOKENS], how
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
-blocks attention looks at (512; fewer only for tests)
+blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
+[--cache-in ram|vram], where that is
 raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
 raiko judge MODEL IDS [-g GPU]        compares both with the CPU
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
-raiko lab [-g GPU] [-k limits|tile|attention|small]        experiments that need no model, see LAB.md
+raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
+                                      leaves conversations, comes back, and expects the same to the last bit
+raiko lab [-g GPU] [-k limits|tile|attention|small|copy]        experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
@@ -65,12 +70,12 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
             let (mut slow, mut context, mut keep) = (false, 131072, model::KEEP);
-            let (mut most, mut profile) = (8184, false);
+            let (mut most, mut profile, mut room, mut place) = (8184, false, 0.0, Place::Ram);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
@@ -85,6 +90,8 @@ fn main() -> Result<()> {
                     ["-r", v] => most = v.parse().context("-r")?,
                     ["--profile", v] => profile = *v == "yes",
                     ["-k", v] => keep = v.parse().context("-k")?,
+                    ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
+                    ["--cache-in", v @ ("ram" | "vram")] => place = if *v == "ram" { Place::Ram } else { Place::Vram },
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = v.parse().context("-s")?,
@@ -102,6 +109,10 @@ fn main() -> Result<()> {
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
+            let mut cache = (room > 0.0).then(|| Cache::new(&gpu, place, (room * 1e9) as usize));
+            if cmd == "cache" {
+                return check::cache(&mut e, &mut drafter, &prompts, place);
+            }
             if cmd == "read" {
                 return prompts.iter().try_for_each(|p| check::read(&mut e, p));
             }
@@ -118,7 +129,7 @@ fn main() -> Result<()> {
                 let mut o = Options { n, sampler, sure, likeliest, endless, slow };
                 let (mut tokens, mut time) = (0, 0.0);
                 for prompt in &prompts {
-                    let (n, t) = generate(&mut e, &m, prompt, &mut o, &mut drafter)?;
+                    let (n, t) = generate(&mut e, &m, prompt, &mut o, &mut drafter, &mut cache)?;
                     tokens += n;
                     time += t;
                 }
@@ -165,6 +176,10 @@ fn numbers(s: &str) -> Result<Vec<usize>> {
     s.split(',').map(|t| t.trim().parse().with_context(|| format!("not a number: {t:?}"))).collect()
 }
 
+/// Tokens at the end of a prompt that start the answer. Clients may leave out what the answer began with (its thoughts), so
+/// the next prompt may only be the same up to here.
+const ANSWER: usize = 5;
+
 struct Options {
     n: usize,
     sampler: Sampler,
@@ -178,36 +193,16 @@ struct Options {
     slow: bool,
 }
 
-fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafter: &mut Option<Drafter>) -> Result<(usize, f64)> {
+fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafter: &mut Option<Drafter>, cache: &mut Option<Cache>) -> Result<(usize, f64)> {
     let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
     let picks = o.sampler.top_k.max(1);
-    e.reset()?;
     let start = Instant::now();
-    if let Some(d) = drafter {
-        d.reset();
-    }
-    let mut left = prompt;
-    while !left.is_empty() {
-        let n = if o.slow { 0 } else { read::pass(left.len(), e.long.1.most) };
-        if n > 0 {
-            e.read(&left[..n], None)?;
-            if let Some(d) = drafter {
-                d.context_long(e, n, left.len() - n)?;
-            }
-            left = &left[n..];
-        } else {
-            let n = left.len().min(engine::MAXT);
-            e.forward(&left[..n], 1, None, None)?;
-            if let Some(d) = drafter {
-                d.context(e, n)?;
-            }
-            left = &left[n..];
-        }
-    }
+    let marks = [prompt.len().saturating_sub(ANSWER)];
+    let known = cache::read_prompt(e, drafter.as_mut(), cache.as_mut(), prompt, &marks, o.slow)?;
     if let Some(laps) = &e.laps {
         let (_, mut sums) = laps.take();
         sums.sort_by(|a, b| b.1.total_cmp(&a.1));
-        sums.iter().filter(|s| !s.0.is_empty()).for_each(|(name, time)| eprintln!("  {:>7.1} us a token  {name}", time * 1e6 / prompt.len() as f64));
+        sums.iter().filter(|s| !s.0.is_empty()).for_each(|(name, time)| eprintln!("  {:>7.1} us a token  {name}", time * 1e6 / (prompt.len() - known) as f64));
     }
     let first = o.sampler.target(&e.top(1, picks)?[0]);
     let mut out = vec![o.sampler.draw(&first)];
@@ -233,7 +228,11 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
         let tokens: Vec<usize> = std::iter::once(anchor).chain(drafts.iter().map(|d| d.token)).collect();
         e.forward(&tokens, tokens.len(), None, None)?;
         let rows: Vec<_> = e.top(tokens.len(), picks)?.iter().map(|best| o.sampler.target(best)).collect();
-        let new = o.sampler.verify(&drafts, &rows);
+        let mut new = o.sampler.verify(&drafts, &rows);
+        if let Some(i) = new.iter().position(|t| *t == end).filter(|_| !o.endless) {
+            // what was drafted after the end is not part of the conversation
+            new.truncate(i + 1);
+        }
         e.keep(new.len());
         if let Some(d) = drafter {
             d.context(e, new.len())?;
@@ -243,12 +242,20 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
         out.extend(new);
     }
     let wrote = start.elapsed().as_secs_f64();
+    let mut kept_note = String::new();
+    if let Some(cache) = cache {
+        let start = Instant::now();
+        cache.save(e, drafter.as_ref(), false)?;
+        let (n, size, ms) = (cache.snapshots(), cache.taken as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);
+        kept_note = format!("; knew {known}; cache: {n} snapshots, {size:.2} GB, {ms:.1} ms for the last");
+    }
     let (n, passes) = (out.len() - 1, kept.iter().sum::<usize>());
     if !o.endless {
         out.truncate(out.iter().position(|t| *t == end).map_or(out.len(), |i| i + 1));
     }
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
-    eprintln!("read {} at {:.0} tok/s; wrote {n} at {:.1} tok/s", prompt.len(), prompt.len() as f64 / read, n as f64 / wrote);
+    let new = prompt.len() - known;
+    eprintln!("read {new} at {:.0} tok/s, {:.0} ms; wrote {n} at {:.1} tok/s{kept_note}", new as f64 / read, read * 1e3, n as f64 / wrote);
     eprintln!(
         "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
         wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
