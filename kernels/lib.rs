@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod dense;
+mod experts;
 mod mix;
 mod volta;
 

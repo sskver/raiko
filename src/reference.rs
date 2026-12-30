@@ -12,7 +12,7 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn silu(x: f32) -> f32 {
+pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
@@ -120,7 +120,7 @@ impl<'a> Reference<'a> {
         }
     }
 
-    fn matvec_rows(&self, t: &Tensor, first: usize, rows: usize, x: &[f32]) -> Vec<f32> {
+    pub fn matvec_rows(&self, t: &Tensor, first: usize, rows: usize, x: &[f32]) -> Vec<f32> {
         let row = |w: &mut Vec<f32>, r: usize| {
             self.m.gguf.row(t, first + r, w);
             dot(w, x)

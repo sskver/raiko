@@ -280,3 +280,72 @@ pub unsafe fn grid_barrier(counter: *mut u32) {
     }
     barrier();
 }
+
+#[inline(always)]
+pub unsafe fn load2(p: *const u32) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    unsafe { asm!("ld.global.nc.v2.u32 {{{}, {}}}, [{}];", out(reg32) a, out(reg32) b, in(reg64) p, options(pure, readonly, nostack)) };
+    [a, b]
+}
+#[inline(always)]
+pub unsafe fn load_u32(p: *const u32) -> u32 {
+    let v: u32;
+    unsafe { asm!("ld.global.nc.u32 {}, [{}];", out(reg32) v, in(reg64) p, options(pure, readonly, nostack)) };
+    v
+}
+#[inline(always)]
+pub unsafe fn load_u16(p: *const u16) -> u32 {
+    let v: u32;
+    unsafe { asm!("ld.global.nc.u16 {}, [{}];", out(reg32) v, in(reg64) p, options(pure, readonly, nostack)) };
+    v
+}
+/// The f16 in the low half of v.
+#[inline(always)]
+pub fn half(v: u32) -> f32 {
+    let f: f32;
+    unsafe { asm!("cvt.f32.f16 {}, {};", out(reg32) f, in(reg16) v as u16, options(pure, nomem, nostack)) };
+    f
+}
+#[inline(always)]
+pub unsafe fn put(at: usize, v: u32) {
+    unsafe { asm!("st.shared.u32 [{}], {};", in(reg32) at as u32, in(reg32) v, options(nostack)) };
+}
+#[inline(always)]
+pub unsafe fn get(at: usize) -> u32 {
+    let v: u32;
+    unsafe { asm!("ld.shared.u32 {}, [{}];", out(reg32) v, in(reg32) at as u32, options(readonly, nostack)) };
+    v
+}
+#[inline(always)]
+pub unsafe fn store_int_if(yes: bool, p: *mut i32, v: i32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {}, 0;", "@yes st.global.u32 [{}], {};", "}}",
+            in(reg32) yes as u32, in(reg64) p, in(reg32) v, options(nostack));
+    }
+}
+#[inline(always)]
+pub fn index_from_lane(v: u32, xor: u32) -> u32 {
+    let r: u32;
+    unsafe { asm!("shfl.sync.bfly.b32 {}, {}, {}, 31, -1;", out(reg32) r, in(reg32) v, in(reg32) xor, options(nostack)) };
+    r
+}
+#[inline(always)]
+pub fn value_from_lane(v: f32, xor: u32) -> f32 {
+    from_lane(v, xor)
+}
+/// True in one block only, the last of all the launch's to get here; what the others wrote before is then visible.
+/// `counter` starts at zero and is back at zero after.
+#[inline(always)]
+pub unsafe fn last_block(counter: *mut u32, flag: usize) -> bool {
+    barrier();
+    if hidden(thread()) == 0 {
+        unsafe {
+            let old: u32;
+            asm!("membar.gl;", "atom.global.inc.u32 {}, [{}], {};", "membar.gl;",
+                out(reg32) old, in(reg64) counter, in(reg32) blocks() as u32 - 1, options(nostack));
+            put(flag, (old == blocks() as u32 - 1) as u32);
+        }
+    }
+    barrier();
+    unsafe { get(flag) != 0 }
+}

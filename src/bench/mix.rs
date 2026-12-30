@@ -8,6 +8,7 @@ use anyhow::{Result, ensure};
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Module};
 use crate::model::*;
+use crate::pack::split_q8;
 use crate::reference::{Reference, sigmoid};
 
 const MAXT: usize = 8;
@@ -51,9 +52,7 @@ struct Weights {
 
 fn weights(gpu: &Gpu, m: &Model, l: usize) -> Result<Weights> {
     let planes = |t: &Tensor| -> Result<[Buffer; 2]> {
-        let b = m.gguf.data(t).chunks_exact(34);
-        let q: Vec<u8> = b.clone().flat_map(|b| &b[2..]).copied().collect();
-        let d: Vec<u8> = b.flat_map(|b| &b[..2]).copied().collect();
+        let [q, d] = split_q8(m.gguf.data(t));
         Ok([gpu.upload(&q)?, gpu.upload(&d)?])
     };
     let (down, up) = (m.layer(l, "hc_ffn_down_inject.weight")?, m.layer(l, "hc_ffn_up.weight")?);
@@ -66,7 +65,7 @@ fn weights(gpu: &Gpu, m: &Model, l: usize) -> Result<Weights> {
 }
 
 /// Largest and rms difference, both over the rms of `want`.
-fn error(got: &[f32], want: &[f32]) -> (f32, f32) {
+pub fn error(got: &[f32], want: &[f32]) -> (f32, f32) {
     let rms = |v: &mut dyn Iterator<Item = f32>| (v.map(|v| (v * v) as f64).sum::<f64>() / want.len() as f64).sqrt() as f32;
     let scale = rms(&mut want.iter().copied());
     let diff = || got.iter().zip(want).map(|(a, b)| (a - b).abs());

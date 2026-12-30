@@ -2,6 +2,7 @@ mod bench;
 mod gguf;
 mod gpu;
 mod model;
+mod pack;
 mod quant;
 mod reference;
 
@@ -19,7 +20,7 @@ const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
-                                      times the kernels (dense, mix, or both); -p adds others to compare with";
+                                      times the kernels (dense, mix, experts, or all); -p adds others to compare with";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();

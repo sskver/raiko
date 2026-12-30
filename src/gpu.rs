@@ -211,6 +211,9 @@ impl Module {
         let (c, mut raw) = (CString::new(name)?, null_mut());
         // SAFETY: the kernel cannot outlive the module
         d.check(unsafe { (d.cuModuleGetFunction)(&mut raw, self.raw, c.as_ptr()) }, name)?;
+        // a launch may ask for up to 96 KB of shared memory, twice the default limit
+        const MAX_DYNAMIC_SHARED: c_int = 8;
+        d.check(unsafe { (d.cuFuncSetAttribute)(raw, MAX_DYNAMIC_SHARED, 96 << 10) }, "kernel attribute")?;
         Ok(Kernel { module: self, raw })
     }
 }

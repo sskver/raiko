@@ -25,7 +25,7 @@ fn half(b: &[u8]) -> f32 {
 }
 
 /// The eight 6-bit scales and mins of a Q4_K or Q5_K block, packed in 12 bytes.
-fn scales_k(s: &[u8]) -> ([u8; 8], [u8; 8]) {
+pub fn scales_k(s: &[u8]) -> ([u8; 8], [u8; 8]) {
     let (mut sc, mut mn) = ([0; 8], [0; 8]);
     for j in 0..4 {
         sc[j] = s[j] & 63;

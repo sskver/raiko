@@ -1,5 +1,6 @@
 //! Times the kernels on real matrices of the model, and checks every result.
 
+mod experts;
 mod mix;
 
 use anyhow::{Result, ensure};
@@ -8,6 +9,7 @@ use half::f16;
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
 use crate::model::Model;
+use crate::pack::split_q8;
 use crate::quant::Type;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
@@ -110,6 +112,9 @@ pub fn run(m: &Model, index: i32, only: Option<&str>, other: Option<&str>) -> Re
     if only.is_none_or(|o| o == "mix") {
         mix::run(&gpu, m, &gpu.module(PTX, Some(64))?, other.as_ref())?;
     }
+    if only.is_none_or(|o| o == "experts") {
+        experts::run(&gpu, &experts::prepare(&gpu, m)?, &gpu.module(PTX, Some(128))?)?;
+    }
     Ok(())
 }
 
@@ -123,8 +128,7 @@ fn dense(gpu: &Gpu, m: &Model, t: &Tensor, ours: &Module, other: Option<&Module>
     let (xq, xd, xb) = (gpu.upload(&x.q)?, gpu.upload(&x.d)?, gpu.upload(&x.blocks)?);
 
     {
-        let q: Vec<u8> = data.chunks_exact(34).flat_map(|b| &b[2..]).copied().collect();
-        let d: Vec<u8> = data.chunks_exact(34).flat_map(|b| &b[..2]).copied().collect();
+        let [q, d] = split_q8(data);
         let mats = (0..copies).map(|_| Ok((gpu.upload(&q)?, gpu.upload(&d)?))).collect::<Result<Vec<_>>>()?;
         for (label, module) in [("rust", Some(ours)), ("c++", other)] {
             let Some(module) = module else { continue };
