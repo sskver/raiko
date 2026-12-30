@@ -461,3 +461,8 @@ pub unsafe fn get2(at: usize) -> [u32; 2] {
     unsafe { asm!("ld.shared.v2.u32 {{{}, {}}}, [{}];", out(reg32) a, out(reg32) b, in(reg32) at as u32, options(readonly, nostack)) };
     [a, b]
 }
+/// 8 bytes to global memory in one instruction.
+#[inline(always)]
+pub unsafe fn store2(p: *mut u32, v: [u32; 2]) {
+    unsafe { asm!("st.global.v2.u32 [{}], {{{}, {}}};", in(reg64) p, in(reg32) v[0], in(reg32) v[1], options(nostack)) }
+}

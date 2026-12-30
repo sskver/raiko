@@ -167,6 +167,21 @@ Writing 190.3 -> 200.9 tok/s, reading 60K 4,301 -> 4,380, the text the same. Wha
 - Rows that only fill up tiles: the hyper-connection's down matrix has 260 and computes 384, the router 257 and 384, beta
   and alpha 64 and 128. Down is the one that costs: a third of its 10 us.
 
+## Blocks for 80 cores
+
+- **The hyper-connection's down matrix computes 256 rows, not 384**: its 4 inject rows are now done where the streams are
+  normed, in f32. That alone changed nothing: 10.1 us before and after. A pass of 8184 tokens is 43 tiles, times 2 tiles of
+  rows are 86 GPU blocks, and 80 cores take two rounds for them, as for the 129 before.
+- **Passes of 7677 tokens, 40 tiles, exactly 80 blocks**: down 10.1 -> 5.5 us, reading 60K 4,766 -> 4,888 tok/s, the text the same.
+- **The up matrix leaves f16**: up 9.1 -> 7.7 us, gates 6.8 -> 5.1. With the first point 4,706 -> 4,766. Against the CPU no worse: the
+  likeliest next token is the same for 96 of 101, before 94.
+- The recurrent state, twice nothing: two tokens a step, so that half as much waits for each other (21.7 -> 21.2 us), and
+  the decay collected for 4 tokens, a quarter of the products less (21.4). So it is neither waiting nor products. Unsolved.
+
+NInfer Volta (github.com/azg-dev/ninfer-volta, Apache 2.0) runs this model on this card, and says 5,332 tok/s at 16K and
+5,078 at 60K, with its memory at 1053 MHz, not 877, and weights in NVFP4. Its recurrent state takes 1.45 ms for 4096
+tokens, half of ours: 64 tokens at a time on the tensor cores. Nothing of it was measured here.
+
 ## Drafts copied from the context
 
 What followed the last time the text went the same way (src/copy.rs) is tried if it promises more than the drafter keeps of

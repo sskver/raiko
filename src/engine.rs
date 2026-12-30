@@ -18,8 +18,9 @@ pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 /// Shared memory of a block of `attend`: queries, keys, weights and their scales.
 pub const ATTEND_SHARED: usize = 8 * HD * 4 + 32 * (HD * 4 + 16) + 8 * 33 * 4;
 
-/// The hyper-connection read's weights: norm, down with its inject rows, up.
-pub struct Mix(pub [Buffer; 5]);
+/// The hyper-connection read's weights: norm, down with its inject rows, up; and the inject rows once more for long
+/// passes, as f16 [D][HC].
+pub struct Mix(pub [Buffer; 6]);
 
 pub enum Mixer {
     Recurrent {
@@ -268,10 +269,15 @@ impl Loader<'_> {
         Ok(([up(&p.low)?, up(&p.high)?, up(&p.scale)?, up(&p.top)?], p.bits))
     }
     fn mix(&self, norm: &Tensor, down: &Tensor, up: &Tensor) -> Result<Mix> {
-        // the head's has no inject rows; read.rs wants whole tiles
-        let [dq, ds] = self.q8(&[down], LOW_ROWS - down.rows())?;
+        // the head's has no inject rows
+        let [dq, ds] = self.q8(&[down], LR + HC - down.rows())?;
+        let (mut four, mut row) = (vec![0u16; D * HC], vec![0.0; D]);
+        for r in LR..down.rows() {
+            self.m.gguf.row(down, r, &mut row);
+            row.iter().enumerate().for_each(|(c, v)| four[c * HC + r - LR] = half::f16::from_f32(*v).to_bits());
+        }
         let [uq, us] = self.q8(&[up], 0)?;
-        Ok(Mix([self.upload(norm)?, dq, ds, uq, us]))
+        Ok(Mix([self.upload(norm)?, dq, ds, uq, us, self.gpu.upload(&four)?]))
     }
 
     fn layer(&self, l: usize) -> Result<Layer> {
@@ -492,7 +498,7 @@ impl<'a> Engine<'a> {
 
     fn mix(&self, t: usize, w: &Mix, fresh: bool) -> Result<()> {
         let s = &self.w;
-        let [norm, dq, ds, uq, us] = &w.0;
+        let [norm, dq, ds, uq, us, _] = &w.0;
         let (last, inject) = if fresh { (&s.nothing, &s.nothing) } else { (&s.last, &s.inject) };
         let args = [&s.streams, last, inject, norm, dq, ds, uq, us, &s.x, &s.xq, &s.xs, &s.inject, &s.parts, &s.counter].map(|b| b.ptr);
         // SAFETY: mix.rs's parameters, for at most MAXT tokens

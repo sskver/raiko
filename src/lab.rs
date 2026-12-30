@@ -242,9 +242,9 @@ fn small(gpu: &Gpu) -> Result<()> {
     let p = |b: &Buffer| b.ptr;
     println!("for {T} tokens");
     for (name, blocks, shared, args, bytes) in [
-        ("read_streams", T * 4, 32, vec![p(&r), p(&last), p(&inject), p(&norm), p(&half), 1], (2 * 8192 + 2048 + 4096) * 4),
-        ("read_mixed", T * 8, 0, vec![p(&half), p(&rows), p(&x), p(&made)], (4096 + 8192 + 2048 + 1024) * 4),
-        ("read_low", T, 0, vec![p(&low), p(&half), p(&inject)], (260 + 128) * 4),
+        ("read_streams", T * 4, 32, vec![p(&r), p(&last), p(&inject), p(&norm), p(&half), 1, p(&router), p(&made)], (2 * 8192 + 2048 + 4096) * 4),
+        ("read_mixed", T * 8, 0, vec![p(&half), p(&rows), p(&x), p(&made)], (4096 + 4096 + 2048 + 1024) * 4),
+        ("read_low", T, 0, vec![p(&low), p(&half), p(&inject), p(&made)], (260 + 128) * 4),
         ("exact_read", 33 * T.div_ceil(32), 0, vec![p(&router), p(&x), p(&rows), 257, t], (2048 + 257) * 4),
         ("read_pick", T.div_ceil(8), 0, vec![p(&rows), 384, p(&ids), p(&weight), t], 257 * 4),
         ("read_gate", T * 16, 0, vec![p(&made), p(&half)], 8 * (1024 + 256) * 4),

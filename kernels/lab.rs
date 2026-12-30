@@ -227,7 +227,7 @@ macro_rules! lab_tile {
             low: *const u32, high: *const u32, scale: *const u16, top: *const u32, width: u32, rows: u32,
             tasks: *const u32, index: *const u32, x: *const u32, x_width: u32, y: *mut f32,
         ) {
-            unsafe { tile::<$bits, $a, $b, $full, $make, $use, $store>(Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y) }
+            unsafe { tile::<$bits, $a, $b, $full, $make, $use, $store, false>(Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y) }
         }
     )*};
 }

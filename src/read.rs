@@ -10,10 +10,15 @@ use crate::engine::*;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 
+/// Tokens of a long pass. They fill 40 tiles: with the 2 tiles of rows of the hyper-connection's down matrix that is a
+/// GPU block for each of the 80 cores, and one tile more would take twice as long. 3 less than that, for `pass`.
+pub const MOST: usize = 40 * TILE - 3;
 /// Tokens the n-gram layer and the raw index keys take at once: they go through rings of 2048 rows.
 const RINGED: usize = 1528;
 /// Shared memory of a block of kernels/tile.rs: two stages.
 const TILE_SHARED: usize = 2 * TILE_STAGE;
+/// In place of 8 bits: Q8 weights, and results as f16.
+const Q8_TO_HALF: usize = 80;
 /// Tokens attention takes at once. Each needs memory, but with 64 there are too few blocks of `choose_pair` for the GPU.
 const ATTEND: usize = 256;
 /// The same for tokens that are not in pairs, which is only for checks: those need more memory.
@@ -22,7 +27,7 @@ const ALONE: usize = 64;
 const PARTS: usize = NQH * if ATTEND * PAIR_SHARES > ALONE * SHARES { ATTEND * PAIR_SHARES } else { ALONE * SHARES };
 
 pub struct Kernels {
-    tile: [Kernel; 5],
+    tile: [Kernel; 6],
     start: Kernel,
     streams: Kernel,
     low: Kernel,
@@ -50,6 +55,8 @@ pub struct Work {
     x: Buffer,
     half_x: Buffer,
     low: Buffer,
+    /// what each stream adds to the gates of the write that follows
+    gates: Buffer,
     rows: Buffer,
     index_rows: Buffer,
     last: Buffer,
@@ -86,7 +93,7 @@ impl Kernels {
         let tiles = gpu.module(PTX, Some(168))?;
         let k = |name: &str| large.kernel(name);
         let kernels = Self {
-            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?],
+            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?],
             start: k("read_start")?,
             streams: k("read_streams")?,
             low: k("read_low")?,
@@ -122,7 +129,8 @@ impl Work {
             h: halves(PICKS * FF)?,
             x: floats(N)?,
             half_x: halves(N)?,
-            low: floats(LOW_ROWS)?,
+            low: floats(LR)?,
+            gates: floats(HC * HC)?,
             rows: floats(RECURRENT_ROWS)?,
             index_rows: floats(INDEX_ROWS)?,
             last: floats(N)?,
@@ -199,10 +207,10 @@ pub fn pass(left: usize, most: usize) -> usize {
 }
 
 impl Engine<'_> {
-    /// x is f16, y f32.
+    /// x is f16, y f32 (f16 with Q8_TO_HALF).
     #[allow(clippy::too_many_arguments)]
     fn tile(&self, w: &[u64; 4], bits: usize, width: usize, rows: usize, tasks: (&Buffer, usize), index: &Buffer, x: u64, y: u64) -> Result<()> {
-        let k = &self.long.0.tile[match bits { 8 => 3, 16 => 4, b => b - 4 }];
+        let k = &self.long.0.tile[match bits { 8 => 3, 16 => 4, Q8_TO_HALF => 5, b => b - 4 }];
         let args = [w[0], w[1], w[2], w[3], width as u64, rows as u64, tasks.0.ptr, index.ptr, x, width as u64, y];
         // SAFETY: tile.rs's parameters
         unsafe { k.launch(tasks.1 * rows / TILE_ROWS, (384, 1), TILE_SHARED, &args) }
@@ -215,15 +223,15 @@ impl Engine<'_> {
 
     fn read_mix(&self, t: usize, w: &Mix, write: bool) -> Result<()> {
         let (k, s) = &self.long;
-        let [norm, dq, ds, uq, us] = &w.0;
+        let [norm, dq, ds, uq, us, four] = &w.0;
         // SAFETY: the parameters of read.rs and tile.rs
         unsafe {
-            k.streams.launch(t * HC, (256, 1), 32, &[s.r.ptr, s.last.ptr, s.inject.ptr, norm.ptr, s.n.ptr, write as u64])?;
+            k.streams.launch(t * HC, (256, 1), 32 * (1 + HC), &[s.r.ptr, s.last.ptr, s.inject.ptr, norm.ptr, s.n.ptr, write as u64, four.ptr, s.gates.ptr])?;
             self.lap("mix streams")?;
-            self.tile(&[dq.ptr, 0, ds.ptr, 0], 8, D, LOW_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.n.ptr, s.low.ptr)?;
+            self.tile(&[dq.ptr, 0, ds.ptr, 0], 8, D, LR, (&s.all, t.div_ceil(TILE)), &s.order, s.n.ptr, s.low.ptr)?;
             self.lap("mix down")?;
-            k.low.launch(t, (256, 1), 0, &[&s.low, &s.h, &s.inject].map(|b| b.ptr))?;
-            self.tile(&[uq.ptr, 0, us.ptr, 0], 8, LR, D, (&s.all, t.div_ceil(TILE)), &s.order, s.h.ptr, s.rows.ptr)?;
+            k.low.launch(t, (256, 1), 0, &[&s.low, &s.h, &s.inject, &s.gates].map(|b| b.ptr))?;
+            self.tile(&[uq.ptr, 0, us.ptr, 0], Q8_TO_HALF, LR, D, (&s.all, t.div_ceil(TILE)), &s.order, s.h.ptr, s.rows.ptr)?;
             self.lap("mix up")?;
             k.mixed.launch(t * 8, (256, 1), 0, &[&s.n, &s.rows, &s.x, &s.half_x].map(|b| b.ptr))?;
         }

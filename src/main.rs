@@ -84,7 +84,7 @@ fn main() -> Result<()> {
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
             let mut known = None;
-            let (mut most, mut profile, mut room, mut place) = (8184, false, 0.0, Place::Ram);
+            let (mut most, mut profile, mut room, mut place) = (read::MOST, false, 0.0, Place::Ram);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
@@ -164,7 +164,7 @@ fn main() -> Result<()> {
             }
             let m = Model::open(path)?;
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, 8184)?;
+            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST)?;
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             check::all(&mut e, &m, &mut drafter, file.as_ref(), known)

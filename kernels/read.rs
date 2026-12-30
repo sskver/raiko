@@ -1,7 +1,7 @@
 //! What a long pass does between its matrices, which kernels/tile.rs multiplies. The hyper-connection read is taken
 //! apart here: `streams`, down, `low`, up, `mixed`.
 
-use crate::shape::{D, FF, HC, LOW_ROWS as LOW, LR, N, PICKS};
+use crate::shape::{D, FF, HC, LR, N, PICKS};
 use crate::volta::*;
 
 /// Every stream starts as the token's embedding. Grid tokens * 8, block 256.
@@ -22,12 +22,15 @@ pub unsafe extern "ptx-kernel" fn read_start(e: *const f32, r: *mut f32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn read_streams(
     r: *mut f32, last: *const f32, inject: *const f32, norm: *const f32, x: *mut u16, write: u32,
+    four: *const u32,  // f16 [D][HC]: the inject rows of the down matrix, turned
+    parts: *mut f32,   // [tokens][HC][HC]: what each stream adds to the 4 inject gates
 ) {
     unsafe {
         let (t, sm) = (thread(), shared());
         let (token, stream) = (block() / HC, block() % HC);
         let gain = if write != 0 { 2.0 * sigmoid(load_f32(inject.add(token * HC + stream)) * (1.0 / HC as f32)) } else { 0.0 };
         let mut v = [0f32; 8];
+        let mut gates = [0f32; HC];
         let (mut sum, mut i) = (0.0, 0);
         while i < 8 {
             let c = i * 256 + t;
@@ -38,46 +41,69 @@ pub unsafe extern "ptx-kernel" fn read_streams(
                 store_if(true, at, v[i]);
             }
             sum = fma(v[i], v[i], sum);
+            v[i] *= load_f32(norm.add(stream * N + c));
+            let w = load2(four.add((stream * N + c) * 2));
+            let w = [half(w[0]), half(w[0] >> 16), half(w[1]), half(w[1] >> 16)];
+            let mut j = 0;
+            while j < HC {
+                gates[j] = fma(v[i], w[j], gates[j]);
+                j += 1;
+            }
             i += 1;
         }
-        put_f32(sm + t / 32 * 4, lane_sum(sum, 32));
+        let (warp, lane) = (t / 32, t % 32);
+        put_f32(sm + warp * 4, lane_sum(sum, 32));
+        let mut j = 0;
+        while j < HC {
+            put_f32(sm + (j + 1) * 32 + warp * 4, lane_sum(gates[j], 32));
+            j += 1;
+        }
         barrier();
-        let (mut sum, mut i) = (0.0, 0);
+        // this stream's part of a gate for a lane
+        let j = lane % HC;
+        let (mut sum, mut gate, mut i) = (0.0, 0.0, 0);
         while i < 8 {
             sum += get_f32(sm + i * 4);
+            gate += get_f32(sm + (j + 1) * 32 + i * 4);
             i += 1;
         }
         let k = inverse_sqrt(fma(sum, 1.0 / N as f32, 1e-6));
+        store_if(t < HC, parts.add((token * HC + stream) * HC + j), gate * k);
         let mut i = 0;
         while i < 8 {
             let c = stream * N + i * 256 + t;
-            store_half_if(true, x.add(token * D + c), v[i] * k * load_f32(norm.add(c)));
+            store_half_if(true, x.add(token * D + c), v[i] * k);
             i += 1;
         }
     }
 }
 
-/// low: [tokens][LOW]. Grid tokens, block 256.
+/// low: [tokens][LR]; parts from `read_streams`. Grid tokens, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn read_low(low: *const f32, x: *mut u16, inject: *mut f32) {
+pub unsafe extern "ptx-kernel" fn read_low(low: *const f32, x: *mut u16, inject: *mut f32, parts: *const f32) {
     unsafe {
         let (t, token) = (thread(), block());
-        let low = low.add(token * LOW);
+        let low = low.add(token * LR);
         store_half_if(true, x.add(token * LR + t), silu(load_f32(low.add(t)) * (1.0 / HC as f32)));
         let c = t % HC;
-        store_if(t < HC, inject.add(token * HC + c), load_f32(low.add(LR + c)));
+        let (mut gate, mut s) = (0.0, 0);
+        while s < HC {
+            gate += load_f32(parts.add((token * HC + s) * HC + c));
+            s += 1;
+        }
+        store_if(t < HC, inject.add(token * HC + c), gate);
     }
 }
 
 /// The gated mean of the streams, as f32 and f16. Grid tokens * 8, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn read_mixed(streams: *const u16, gate: *const f32, x: *mut f32, half_x: *mut u16) {
+pub unsafe extern "ptx-kernel" fn read_mixed(streams: *const u16, gate: *const u16, x: *mut f32, half_x: *mut u16) {
     unsafe {
         let (token, c) = (block() / 8, block() % 8 * 256 + thread());
         let (mut sum, mut s) = (0.0, 0);
         while s < HC {
             let at = token * D + s * N + c;
-            sum = fma(load_half(streams.add(at)), sigmoid(load_f32(gate.add(at))), sum);
+            sum = fma(load_half(streams.add(at)), sigmoid(load_half(gate.add(at))), sum);
             s += 1;
         }
         let v = sum * (1.0 / HC as f32);

@@ -171,7 +171,7 @@ fn arrive(id: usize) {
 /// tasks: [..][matrix, first, count]: y rows first .. first + count of that matrix. A row of y is made from the row of x
 /// that `index` names. MAKE and USE: experiments leave out one half of the work. `width` and `rows` of a matrix are multiples of 64 and 128. Grid: rows / 128 for each task.
 #[inline(always)]
-pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FULL: bool, const MAKE: bool, const USE: bool, const STORE: usize>(
+pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FULL: bool, const MAKE: bool, const USE: bool, const STORE: usize, const OUT_16: bool>(
     w: Matrices, width: usize, rows: usize, tasks: *const u32, index: *const u32, x: *const u32, x_width: usize, y: *mut f32,
 ) {
     unsafe {
@@ -294,10 +294,12 @@ pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FU
                         let e = lane + h * 32;
                         let row = (tokens + down * i) * 16 + e / 4;
                         let v = get4_f32(own + e / 4 * 80 + e % 4 * 16);
-                        let to = y.add((first + row) * rows + part * ROWS + part_rows + c * 16 + e % 4 * 4);
+                        let to = (first + row) * rows + part * ROWS + part_rows + c * 16 + e % 4 * 4;
                         let v = v.map(|v| v * (1.0 / GAIN));
-                        if row < count {
-                            store4(to, v);
+                        if row < count && OUT_16 {
+                            store2((y as *mut u16).add(to) as *mut u32, [pack(v[0], v[1]), pack(v[2], v[3])]);
+                        } else if row < count {
+                            store4(y.add(to), v);
                         }
                         h += 1;
                     }
@@ -338,21 +340,23 @@ unsafe fn round<const AP: usize, const BP: usize, const TEST: bool>(
 }
 
 macro_rules! tile {
-    ($($name:ident: $bits:literal, $a:literal, $b:literal, $full:literal;)*) => {$(
+    ($($name:ident: $bits:literal, $a:literal, $b:literal, $full:literal, $out_16:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             low: *const u32, high: *const u32, scale: *const u16, top: *const u32, width: u32, rows: u32,
             tasks: *const u32, index: *const u32, x: *const u32, x_width: u32, y: *mut f32,
         ) {
-            unsafe { tile::<$bits, $a, $b, $full, true, true, 16>(Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y) }
+            unsafe { tile::<$bits, $a, $b, $full, true, true, 16, $out_16>(Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y) }
         }
     )*};
 }
 // experts seldom fill a tile, and are faster without a second version of the loop
 tile! {
-    tile_4: 4, 6, 2, false;
-    tile_5: 5, 6, 2, false;
-    tile_6: 6, 6, 2, false;
-    tile_8: 8, 3, 4, true;
-    tile_16: 16, 3, 4, true;
+    tile_4: 4, 6, 2, false, false;
+    tile_5: 5, 6, 2, false, false;
+    tile_6: 6, 6, 2, false, false;
+    tile_8: 8, 3, 4, true, false;
+    tile_16: 16, 3, 4, true, false;
+    // y as f16
+    tile_8_half: 8, 3, 4, true, true;
 }

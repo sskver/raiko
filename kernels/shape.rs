@@ -93,15 +93,14 @@ pub const TILE_VALUES: usize = 64;
 pub const TILE_PITCH: usize = (TILE_VALUES + 8) * 2;
 pub const TILE_STAGE: usize = (TILE + TILE_ROWS) * TILE_PITCH;
 pub const TILE_GAIN: f32 = 64.0;
-/// Rows of the hyper-connection's down projection with the empty ones that fill the tile.
-pub const LOW_ROWS: usize = (LR + HC).next_multiple_of(TILE_ROWS);
-/// The same for beta and alpha, and for the router.
+/// Rows of beta and alpha, and of the router, with the empty ones that fill the tile.
 pub const GATE_ROWS: usize = (2 * NVH).next_multiple_of(TILE_ROWS);
 pub const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);
 
 // What the kernels take for granted, and would silently get wrong with other sizes.
 const _: () = {
     assert!(N.is_multiple_of(1024) && FF.is_multiple_of(256), "rows are split into chunks of 512 and 32 values");
+    assert!(HC == 4 && LR.is_multiple_of(TILE_ROWS), "kernels/read.rs reads 4 inject weights at once, and tiles do the rest of down");
     assert!(HS == 128 && NVH == 32 && NKH == 16, "kernels/recurrent.rs is laid out for these heads");
     assert!(NQH == 8 * NKV && HD == 256, "8 query heads of two tokens fill the tensor cores' 16 rows");
     assert!(IXH == 4 && IXD == 128, "kernels/choose.rs puts 4 heads into a matrix");

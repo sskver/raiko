@@ -210,7 +210,7 @@ impl Cache {
 /// The shortest way between two snapshots that is worth one.
 const NEAR: usize = 32;
 /// Tokens between two on the way through a long prompt. Each costs about 100 ms, half of it for the drafter's window.
-const FAR: usize = 16000;
+const FAR: usize = 15000;
 
 /// Reads what the GPU does not know yet of a prompt, and leaves the logits after it on the GPU. Says how many tokens it
 /// knew. `marks`: places where other prompts may part from this one, in order; snapshots are taken there, or a few
