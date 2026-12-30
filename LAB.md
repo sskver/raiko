@@ -246,6 +246,16 @@ DSpine2 read raiko's own states, with all that int8 and Q4 do to them.
 | editing files | 150, 3 | 5.74 | **6.93** | +21% | +8 .. +41 |
 | chat | 240, 6 | **3.36** | 3.09 | -8% | -12 .. -4 |
 
+Chat loses because it is chat, not because it is short: agent prompts of 414 to 592 tokens win too (8 texts, one of them loses
+a little), and
+
+| chat | places, texts | incoai | DSpine2 | |
+|---|---|---|---|---|
+| thinking | 240, 6 | 3.36 | 3.09 | -8% |
+| not thinking | 240, 6 | 3.64 | 3.43 | -6% |
+| thinking, after 5K tokens of chat | 200, 5 | 3.43 | 3.03 | -12% |
+| not thinking, after 5K tokens of chat | 200, 5 | 3.45 | 3.41 | -1% |
+
 A pass of 8 with drafting is about 17 ms, so on agent prompts DSpine2 may take 3 ms longer to draft than incoai before nothing is
 left of the gain. Editing gains less than it looks, as copied drafts already do much of that.
 
@@ -343,6 +353,23 @@ off the CPU as before. And the old kernel with one gate changed by a ten million
 |---|---|---|---|
 | old | 164, 139, 180 | 27, 23, 29 | 0.174, 0.176, 0.177 |
 | new | 175, 176, 178 | 36, 28, 31 | 0.180, 0.173, 0.172 |
+
+### Is anything hidden?
+
+Six chat prompts at temperature 1, wall time of a round (12.0 ms, 1,295 rounds):
+
+| | ms |
+|---|---|
+| the model: launching 1.0, then waiting 8.9 | 9.9 |
+| the drafter: launching 0.3, waiting 1.8, picking on the CPU 0.06 | 2.2 |
+| top 20, odds, judging, undo, copies | 0.09 |
+| the drafter learns the kept tokens | 0.04 |
+
+They add up to 2% more than the round, as short prompts are read with the same code. Nothing is missing. The clock was at 1380 MHz
+in 83 of 84 samples, 173 W on average, 206 at most, and no reason for throttling: the 250 W limit is only met when reading.
+
+The drafter's 74 launches, 2.3 ms: the head for 7 rows 0.77 (640 blocks), attention 0.38 (272), the MLPs' down 0.34 (256) and gate
+and up 0.24 (480). 35 launches take under 8 us, 0.2 ms together. The model has few so small.
 
 ## How far off is far off?
 
