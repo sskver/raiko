@@ -41,3 +41,6 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - A test that feeds a copy of the program with the program's own inputs cannot find wrong inputs. Break each on purpose
   (`raiko spoil`): what costs nothing is a bug. Or ask somebody else's code for them.
 - Kernels are loaded under names put together from parts ("exact" + "_" + tokens). A text search does not find who uses them.
+- After a failed build the old binary is still there, and tests of it pass. Look for "Finished" and the file's time.
+- Before writing a faster kernel, try those that raiko has for other sizes: the one for long passes was three times as fast.
+- A limit in a check needs a deliberate small bug to prove that it is tight enough.

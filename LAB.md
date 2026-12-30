@@ -402,6 +402,51 @@ and 27 different experts in a layer. Uploads and the rest are left out: 0.1 ms.
 | all, watched | 381 | 7.86 | 3.77 | 4.09 | 10.85 | 5.21 | 5.63 | 11.83 | 5.79 | 6.04 |
 | the pass as it is | | 7.19 | | | 10.13 | | | 11.16 | | |
 
+### Is it slow because all is cold? (`raiko replay MODEL IDS -t 1,3,4`)
+
+The launches of a real pass with their arguments, done again: as in the pass, each kernel's in a row through all layers (its code is
+warm, the weights are not), and one of them 40 times. us a launch at 3 tokens, before attention was changed:
+
+| | launches | in the pass | in a row | the same | machine code, KB |
+|---|---|---|---|---|---|
+| mix | 81 | 21.0 | 20.0 | 17.4 | 21.1 |
+| dense, 2048 inputs | 40 | 39.2 | 38.1 | 39.9 | 7.0 |
+| recurrent | 30 | 15.6 | 16.4 | 13.3 | 25.2 |
+| dense, 4096 inputs | 40 | 22.7 | 19.5 | 19.4 | 7.0 |
+| route | 40 | 19.2 | 17.2 | 14.8 | 16.8 |
+| experts' gate and up, 4 / 5 bits | 24 / 16 | 40.5 / 47.3 | 38.8 / 45.6 | 40.4 / 44.8 | 9.0 / 10.0 |
+| experts' down, 5 / 6 bits | 16 / 24 | 32.5 / 33.6 | 32.8 / 33.8 | 32.9 / 34.1 | 5.8 / 5.9 |
+| attention: attend | 10 | 79.6 | 83.0 | 82.5 | 29.8 |
+| choosing blocks, two kernels | 20 | 12.8 | 10.8 | 10.8 | 28.3 |
+| all, ms, without the events | | 9.82 | 9.44 | 9.21 | 190 |
+
+1 token: 7.05, 6.81, 6.30 ms (166 KB of code). 4 tokens: 10.73, 10.23, 10.10 (199 KB). So cold code costs 0.2 to 0.5 ms of a pass
+and cold weights 0.1 to 0.5: nearly all is the kernels' own.
+
+### Attention with a clock at each step
+
+A block of the old `attend` at 3 tokens, middle, us: 32 cells fetched 17.0, scores and softmax 3.0, values summed 1.1, the next 32
+cells 14.5, 2.7, 1.0; 41 in all. Three quarters of it is waiting for cells, 2 bytes a thread at a time, twice in a row. And 198
+blocks of 42 KB are more than the 160 that fit: 38 of them started 38 us late (at 4 tokens 104 blocks, at 8 368).
+
+The kernel for long passes fetches all 64 cells of a share at once, 16 bytes a thread, and multiplies on the tensor cores. For the
+same inputs, us a launch:
+
+| tokens | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| `attend` | 43.7 | 55.6 | 88.1 | 93.1 | 144.5 |
+| on the tensor cores | 13.5 | 21.7 | 28.2 | 33.1 | 45.0 |
+
+Now short passes use it too, all of them, so a token's result still does not depend on the pass it came with. ms a pass for 1, 2, 3, 4,
+8, 16 tokens: 7.19, 8.48, 10.13, 11.16, 15.46, 25.51 -> 6.83, 8.12, 9.55, 10.46, 14.47, 23.97. Its error given exact inputs is the old
+one's; against the CPU 170 / 21 of 3,003 tokens are off by more than 0.5 / 1 (175 / 36 before). Worked out from the fixed texts,
+DSpine2 with the table at 0.3, without the saving of ended drafts: agent 287.5 -> 297.7 tok/s, chat 216.4 -> 222.1, edit 369.7 ->
+389.4, 16K 275.7 -> 291.0. Real writing at temperature 0: agents 280 -> 290, chat 235 -> 241, the text the same with and without drafts.
+
+The check of long passes against short ones failed after this, for it looked at two tokens, and some 6% of all are far off by a
+rounding that chooses another expert. Now it takes the middle one of 41: 0.147, with a limit of 0.2. With all positions of long
+passes one too high it is 0.246.
+
 ### Going from one kernel to another costs nothing (`raiko lab -k switch`)
 
 100 launches in a row, two or three kernels in turn against the mean of each alone, with shares of the L1 for shared memory from 1 to

@@ -15,8 +15,8 @@ use crate::pack::{Planes, planes, split_q8, to_bf16};
 
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
-/// Shared memory of a block of `attend`: queries, keys, weights and their scales.
-pub const ATTEND_SHARED: usize = 8 * HD * 4 + 32 * (HD * 4 + 16) + 8 * 33 * 4;
+/// Shared memory of a block of `attention_attend`: queries or scores, a share's keys or values, weights.
+pub const ATTEND_SHARED: usize = 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2;
 
 /// The hyper-connection read's weights: norm, down with its inject rows, up; and the inject rows once more for long
 /// passes, as f16 [D][HC].
@@ -766,6 +766,11 @@ impl<'a> Engine<'a> {
             "down" => experts(&|l| whole(&l.down.0)) + self.layers.iter().map(|l| whole(&l.shared_down)).sum::<usize>(),
             _ => 0,
         }
+    }
+
+    /// For checks: where `route` leaves its plan, the layer's last.
+    pub fn plan(&self) -> &Buffer {
+        &self.w.plan
     }
 
     /// The experts `route` chose, TOPK a token.

@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::cache::{Cache, read_prompt};
 use crate::dspine::{READS, STATES};
 use crate::engine::{Engine, fit};
-use crate::gpu::Place;
+use crate::gpu::{Launch, Place};
 use crate::model::*;
 use crate::reference::Reference;
 use crate::sample::{Draft, Sampler};
@@ -163,10 +163,15 @@ pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 
 /// Reads the prompt in short passes and in long ones, and compares what comes after it, and after one more token.
 pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
-    let mut all: Vec<Vec<f32>> = vec![];
+    /// the prompt's last tokens come one by one: a few of a hundred are far off, for a rounding can choose another expert, so
+    /// the middle one counts. It is 0.12 to 0.15; with all positions of long passes one too high 0.25.
+    const TOKENS: usize = 40;
+    const FAR: f64 = 0.2;
+    let mut all: Vec<Vec<Vec<f32>>> = vec![];
     for (i, long) in [false, true, true].into_iter().enumerate() {
         engine.reset()?;
-        let (start, mut left) = (std::time::Instant::now(), prompt);
+        let (before, after) = prompt.split_at(prompt.len() - TOKENS);
+        let (start, mut left) = (std::time::Instant::now(), before);
         let mut logits = vec![];
         while !left.is_empty() {
             let n = if long { crate::read::pass(left.len(), engine.long.1.most) } else { 0 };
@@ -177,23 +182,23 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
             left = &left[taken..];
         }
         let time = start.elapsed().as_secs_f64();
-        logits.extend(engine.logits(1)?);
-        engine.forward(&[prompt[0]], 1, None, None)?;
-        logits.extend(engine.logits(1)?);
-        println!("{} passes: {} tokens at {:.0} tok/s", if long { "long" } else { "short" }, prompt.len(), prompt.len() as f64 / time);
+        logits.push(engine.logits(1)?);
+        for token in after {
+            engine.forward(&[*token], 1, None, None)?;
+            logits.push(engine.logits(1)?);
+        }
+        println!("{} passes: {} tokens at {:.0} tok/s", if long { "long" } else { "short" }, before.len(), before.len() as f64 / time);
         all.push(logits);
     }
     ensure!(all[1] == all[2], "two long passes over the same prompt differ");
-    for (name, r) in [("after the prompt", 0..VOCAB), ("one token later", VOCAB..2 * VOCAB)] {
-        let (a, b) = (&all[0][r.clone()], &all[1][r]);
-        let e = rms(a.iter().zip(b).map(|(a, b)| a - b)) / rms(a.iter().copied());
-        let best = |v: &[f32]| crate::reference::top(v, 3).into_iter().map(|i| (i, v[i])).collect::<Vec<_>>();
-        println!("{name}: logits off by {e:.1e}; best {:.2?} and {:.2?}", best(a), best(b));
-        // short passes round more; `judge` tells which are closer to the truth
-        if e.is_nan() || e > 0.5 {
-            by_layer(engine, prompt)?;
-            bail!("long passes expect something else than short ones");
-        }
+    let error = |(a, b): (&Vec<f32>, &Vec<f32>)| rms(a.iter().zip(b).map(|(a, b)| a - b)) / rms(a.iter().copied());
+    let mut errors: Vec<f64> = all[0].iter().zip(&all[1]).map(error).collect();
+    errors.sort_by(f64::total_cmp);
+    let (middle, most) = (errors[errors.len() / 2], errors[errors.len() - 1]);
+    println!("logits after the prompt and {TOKENS} more tokens: off by {middle:.3} in the middle, {:.3} at 90%, {most:.3} at most", errors[errors.len() * 9 / 10]);
+    if errors.iter().any(|e| e.is_nan()) || middle > FAR {
+        by_layer(engine, prompt)?;
+        bail!("long passes expect something else than short ones");
     }
     Ok(())
 }
@@ -710,6 +715,82 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     let sum = |i: usize| rows.iter().map(|r| r.2[i]).sum::<f32>();
     println!("  {:<20} {}  {:>4}", "all, watched", (0..sizes.len()).map(|i| format!("{:>7.3}", sum(i))).collect::<String>(), rows.iter().map(|r| r.1 / TIMES).sum::<usize>());
     println!("  {:<20} {}", "a pass, not watched", totals.iter().map(|m| format!("{m:>7.3}")).collect::<String>());
+    Ok(())
+}
+
+/// Does the launches of a pass again: as in the pass, those of each kernel in a row through all layers, and one of them many
+/// times. The first differ by what is cold when another kernel was there before, the last two by the weights.
+pub fn replay(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
+    const TIMES: usize = 15;
+    e.reset()?;
+    let n = crate::read::pass(prompt.len() - WIDE, e.long.1.most);
+    e.read(&prompt[..n], None)?;
+    let gpu = e.gpu.clone();
+    e.forward(&prompt[n..n + t], t, None, None)?;
+    e.keep(0);
+    let mut all = gpu.record(|| e.forward(&prompt[n..n + t], t, None, None))?;
+    // every layer's own plan, for the experts do not come after their `route` any more
+    let plan = e.plan();
+    let mut plans = vec![];
+    for l in &mut all {
+        // SAFETY: all of it is still there
+        unsafe { gpu.again(l)? };
+        if l.name.starts_with("route") {
+            let copy = gpu.alloc(plan.bytes)?;
+            copy.copy(0, plan, plan.bytes)?;
+            plans.push(copy);
+        } else if let (Some(copy), true) = (plans.last(), l.name.starts_with("gate_up") || l.name.starts_with("down")) {
+            l.args.iter_mut().filter(|a| **a == plan.ptr).for_each(|a| *a = copy.ptr);
+        }
+    }
+    // the bits of the experts' matrices are in the names, but it is the same work
+    let kind = |l: &Launch| {
+        let name = l.name.strip_suffix(&format!("_{t}")).unwrap_or(&l.name);
+        if name == "dense_2048" && l.args[5] == VOCAB as u64 { "head".into() } else { name.to_string() }
+    };
+    let mut kinds: Vec<String> = vec![];
+    all.iter().map(kind).for_each(|k| if !kinds.contains(&k) { kinds.push(k) });
+    // the middle time of a launch of each kind, with an event after each; and without, for a row
+    let run = |list: &[&Launch]| -> Result<Vec<f32>> {
+        // SAFETY: as above
+        let mut runs = (0..TIMES).map(|_| gpu.watch(|| list.iter().try_for_each(|l| unsafe { gpu.again(l) }))).collect::<Result<Vec<_>>>()?;
+        Ok((0..list.len()).map(|i| {
+            runs.sort_by(|a, b| a[i].1.total_cmp(&b[i].1));
+            runs[TIMES / 2][i].1 * 1e3
+        }).collect())
+    };
+    let bare = |list: &[&Launch]| -> Result<f32> {
+        let mut each = vec![];
+        for _ in 0..TIMES {
+            // SAFETY: as above
+            each.push(gpu.time(|| list.iter().try_for_each(|l| unsafe { gpu.again(l) }))? * 1e3 / list.len() as f32);
+        }
+        each.sort_by(f32::total_cmp);
+        Ok(each[TIMES / 2])
+    };
+    let whole: Vec<&Launch> = all.iter().collect();
+    let (pass, bare_pass) = (run(&whole)?, bare(&whole)? * all.len() as f32);
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    println!("{t} tokens after {n}: us a launch");
+    println!("  {:<20} {:>4} {:>8} {:>8} {:>8} | {:>7} {:>7} | {:>8} {:>8}", "", "", "in pass", "in a row", "the same", "code", "weights", "row bare", "same bare");
+    let mut sums = [0f32; 5];
+    for k in &kinds {
+        let mine: Vec<usize> = (0..all.len()).filter(|i| kind(&all[*i]) == *k).collect();
+        let row: Vec<&Launch> = mine.iter().map(|i| &all[*i]).collect();
+        // one launch of each layer's, many times, for not all choose the same number of experts
+        let mut same = vec![];
+        let mut same_bare = vec![];
+        for l in row.iter().step_by(row.len().div_ceil(5)) {
+            let many = vec![*l; 40];
+            same.push(mean(&run(&many)?[1..]));
+            same_bare.push(bare(&many)?);
+        }
+        let v = [mean(&mine.iter().map(|i| pass[*i]).collect::<Vec<_>>()), mean(&run(&row)?), mean(&same), bare(&row)?, mean(&same_bare)];
+        println!("  {k:<20} {:>4} {:>8.1} {:>8.1} {:>8.1} | {:>7.1} {:>7.1} | {:>8.1} {:>8.1}", row.len(), v[0], v[1], v[2], v[0] - v[1], v[1] - v[2], v[3], v[4]);
+        sums.iter_mut().zip(v).for_each(|(s, v)| *s += v * row.len() as f32 / 1e3);
+    }
+    println!("  ms, all: in the pass {:.2}, in rows {:.2}, the same {:.2}; bare: pass {:.2}, rows {:.2}, the same {:.2}", sums[0], sums[1], sums[2], bare_pass / 1e3, sums[3], sums[4]);
+    e.broken = true;
     Ok(())
 }
 

@@ -71,7 +71,7 @@ pub unsafe extern "ptx-kernel" fn chunk_solve(
 ) {
     unsafe {
         let (t, sm, tokens) = (thread(), shared(), tokens as usize);
-        let (warp, lane) = (t / 32, t % 32);
+        let warp = t / 32;
         let (chunk, g) = (block() / KEYS, block() % KEYS);
         let first = chunk * CHUNK;
         let k = sm;

@@ -108,7 +108,7 @@ impl Kernels {
             chunk_solve: k("chunk_solve")?,
             chunk_run: k("chunk_run")?,
             recurrent_out: k("recurrent_out")?,
-            attend: k("attention_attend_read")?,
+            attend: k("attention_attend")?,
             attend_pair: k("attention_pair")?,
             gather_pair: k("attention_gather_pair")?,
             choose_pair: k("choose_pair")?,
@@ -341,7 +341,7 @@ impl Engine<'_> {
                         self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true, None)?;
                         self.lap("att choose")?;
                         let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64];
-                        k.attend.launch(n * NKV * SHARES, (256, 1), 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2, &args)?;
+                        k.attend.launch(n * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                         k.gather.launch(n * NQH, (256, 1), SHARES * 8, &[s.part.ptr, s.sums.ptr, input, y])?;
                         self.lap("att attend")?;
                     }

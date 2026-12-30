@@ -5,8 +5,6 @@ use crate::tensor::*;
 use crate::shape::{ATTENTION_ROWS as INPUT, HD as S, IXD as IS, IXH as IQ, NKV as KV, NQH as Q, NROT as ROTATED, PAIR_SHARES, POOL, RING, SHARES};
 use crate::volta::*;
 
-/// Tokens a block of `attend` takes at once.
-const CELLS: usize = 32;
 const HEADS: usize = Q / KV; // query heads for each key/value head
 
 /// Blocks of `prepare` for each token: a head each, then the raw index key, and the pooled one.
@@ -92,114 +90,10 @@ unsafe fn prepare(
     }
 }
 
-/// One share of the cached tokens, for one token and key/value head: the HEADS softmaxes over it, unfinished. A thread
-/// has one of the 256 places of the values; for the scores a warp has a query head and a lane a cached token.
-#[inline(always)]
-unsafe fn attend(
-    q: *const f32,
-    k: *const u16,
-    v: *const u16,
-    part: *mut f32, // [T][KV][SHARES][HEADS][S]
-    sums: *mut f32, // [T][KV][SHARES][HEADS][2]: the largest score, the sum of the exponentials
-    list: *const u32, // [T][keep]: the blocks of POOL tokens it may look at, if there are more than that
-    keep: usize,
-    position: usize,
-) {
-    unsafe {
-        let (t, sm) = (thread(), shared());
-        let (warp, lane) = (t / 32, t % 32);
-        // blocks run in about this order: all tokens look at the same share of the past together, and neighbours want
-        // mostly the same of it, so that it comes from the L2 cache
-        let tokens = blocks() / (KV * SHARES);
-        core::hint::assert_unchecked(tokens > 0);
-        let (share, kv, token) = (block() / tokens / KV, block() / tokens % KV, block() % tokens);
-        let b = (token * KV + kv) * SHARES + share;
-        // the chosen blocks, then the tokens of the unfinished one
-        let finished = (position + token + 1) / POOL;
-        let chosen = finished > keep;
-        let kept = if chosen { keep } else { finished } * POOL;
-        let cells = kept + (position + token + 1) % POOL;
-        let list = list.add(token * keep);
-        let size = cells.div_ceil(SHARES * CELLS) * CELLS;
-        let (start, end) = (share * size, (share + 1) * size);
-        let end = if end < cells { end } else { cells };
-
-        let queries = sm; // [HEADS][S]
-        let keys = queries + HEADS * S * 4; // [CELLS][S], a row 16 bytes longer, so that the lanes read other banks
-        const ROW: usize = S * 4 + 16;
-        let weights = keys + CELLS * ROW; // [HEADS][CELLS]
-        let scales = weights + HEADS * CELLS * 4; // [HEADS]
-        let mut h = 0;
-        while h < HEADS {
-            put_f32(queries + (h * S + t) * 4, load_f32(q.add((token * Q + kv * HEADS + h) * S + t)));
-            h += 1;
-        }
-        // no infinities: a score is never near this
-        const LOWEST: f32 = -1e30;
-        let (mut most, mut total) = (LOWEST, 0.0);
-        let mut sum = [0f32; HEADS];
-        let mut at = start;
-        while at < end {
-            let mut values = [0f32; CELLS];
-            let mut c = 0;
-            while c < CELLS {
-                let cell = if at + c < end { at + c } else { at };
-                let cell = if cell >= kept {
-                    finished * POOL + cell - kept
-                } else if chosen {
-                    load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
-                } else {
-                    cell
-                };
-                put_f32(keys + c * ROW + t * 4, load_half(k.add((cell * KV + kv) * S + t)));
-                values[c] = load_half(v.add((cell * KV + kv) * S + t));
-                c += 1;
-            }
-            barrier();
-            let (mut score, mut d) = (0.0, 0);
-            while d < S / 4 {
-                let (a, b) = (get4_f32(queries + warp * S * 4 + d * 16), get4_f32(keys + lane * ROW + d * 16));
-                score = fma(a[0], b[0], fma(a[1], b[1], fma(a[2], b[2], fma(a[3], b[3], score))));
-                d += 1;
-            }
-            let live = at + lane < end;
-            let score = if live { score * (1.0 / 16.0) } else { LOWEST };
-            let top = larger(most, lane_max(score));
-            let w = if live { exp(score - top) } else { 0.0 };
-            let scale = exp(most - top);
-            total = total * scale + lane_sum(w, 32);
-            most = top;
-            put_f32(weights + (warp * CELLS + lane) * 4, w);
-            put_f32(scales + warp * 4, scale);
-            barrier();
-            let mut h = 0;
-            while h < HEADS {
-                let mut s = sum[h] * get_f32(scales + h * 4);
-                let mut c = 0;
-                while c < CELLS {
-                    s = fma(get_f32(weights + (h * CELLS + c) * 4), values[c], s);
-                    c += 1;
-                }
-                sum[h] = s;
-                h += 1;
-            }
-            barrier();
-            at += CELLS;
-        }
-        let mut h = 0;
-        while h < HEADS {
-            store_if(true, part.add((b * HEADS + h) * S + t), sum[h]);
-            h += 1;
-        }
-        store_if(lane == 0, sums.add((b * HEADS + warp) * 2), most);
-        store_if(lane == 0, sums.add((b * HEADS + warp) * 2 + 1), total);
-    }
-}
-
-/// `attend` on the tensor cores: a share is 64 cells, all worked on at once. Shared memory is what limits `attend`, which
-/// reads every key for each of the 8 heads; here a matrix instruction reads it once.
+/// The softmax over a share of 64 cells, all worked on at once, on the tensor cores: a matrix instruction reads a key once for
+/// all 8 heads. Grid tokens * KV * SHARES, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn attention_attend_read(
+pub unsafe extern "ptx-kernel" fn attention_attend(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
 ) {
     const CELLS: usize = 64;
@@ -654,12 +548,6 @@ pub unsafe extern "ptx-kernel" fn attention_prepare(
     rope: *const f32, q: *mut f32, k: *mut u16, v: *mut u16, iq: *mut f32, raw: *mut f32, pooled: *mut u16, position: u32,
 ) {
     unsafe { prepare(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn attention_attend(
-    q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
-) {
-    unsafe { attend(q, k, v, part, sums, list, keep as usize, position as usize) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {

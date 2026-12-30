@@ -61,6 +61,7 @@ raiko pairs MODEL IDS, raiko chunks MODEL IDS
                                       compare the kernels for many tokens with those for one, and with f64
 raiko passes MODEL IDS [-d DRAFTER]
                                       what the passes that write text spend their time on, or what its drafts do
+raiko replay MODEL IDS [-t SIZES]     the same passes with their kernels in another order: what does it cost that all is cold?
 raiko walk MODEL TEXTS -d DRAFTER
                                       drafts at every token of texts that the model wrote, each the prompt's length and then
                                       all tokens, for walk.py: what a way to use drafts is worth, the same every time
@@ -88,7 +89,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "walk" | "spoil" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "walk" | "spoil" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
@@ -148,6 +149,9 @@ fn main() -> Result<()> {
                     return check::drafting(&mut e, spine, ids);
                 }
                 return check::passes(&mut e, ids);
+            }
+            if cmd == "replay" {
+                return sizes.iter().try_for_each(|t| check::replay(&mut e, ids, *t));
             }
             if cmd == "chunks" {
                 return check::chunks(&mut e, ids);

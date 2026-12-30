@@ -80,6 +80,19 @@ struct Context_ {
     device: c_int,
     /// while somebody watches: the kernels launched, and an event after each
     watched: RefCell<Option<Vec<(String, Handle)>>>,
+    /// while somebody records: the launches
+    recorded: RefCell<Option<Vec<Launch>>>,
+}
+
+/// A launch to do again.
+#[derive(Clone)]
+pub struct Launch {
+    pub name: String,
+    raw: Handle,
+    blocks: usize,
+    block: (u32, u32),
+    shared: usize,
+    pub args: Vec<u64>,
 }
 impl Drop for Context_ {
     fn drop(&mut self) {
@@ -176,7 +189,7 @@ impl Gpu {
             d.check((d.cuDevicePrimaryCtxRetain)(&mut ctx, device), "opening the GPU")?;
             d.check((d.cuCtxSetCurrent)(ctx), "opening the GPU")?;
         }
-        Ok(Self(Rc::new(Context_ { driver: d, device, watched: RefCell::new(None) })))
+        Ok(Self(Rc::new(Context_ { driver: d, device, watched: RefCell::new(None), recorded: RefCell::new(None) })))
     }
 
     pub fn name(&self) -> Result<String> {
@@ -277,6 +290,28 @@ impl Gpu {
             last = e;
         }
         Ok(times)
+    }
+
+    /// Runs `f` and returns its launches.
+    pub fn record(&self, f: impl FnOnce() -> Result<()>) -> Result<Vec<Launch>> {
+        *self.0.recorded.borrow_mut() = Some(vec![]);
+        let done = f();
+        let launches = self.0.recorded.borrow_mut().take().unwrap_or_default();
+        done.map(|_| launches)
+    }
+    /// Does a launch again.
+    ///
+    /// # Safety
+    /// Its kernel and all buffers must still be there.
+    pub unsafe fn again(&self, l: &Launch) -> Result<()> {
+        let mut p: Vec<*mut c_void> = l.args.iter().map(|a| (a as *const u64).cast_mut().cast()).collect();
+        let d = &self.0.driver;
+        // SAFETY: the caller's promise, and `launch` has checked the parameters
+        let r = unsafe {
+            (d.cuLaunchKernel)(l.raw, l.blocks as c_uint, 1, 1, l.block.0, l.block.1, 1, l.shared as c_uint, null_mut(), p.as_mut_ptr(), null_mut())
+        };
+        d.check(r, "launching a kernel")?;
+        self.mark(|| l.name.clone())
     }
 
     fn event(&self) -> Result<Event<'_>> {
@@ -516,6 +551,9 @@ impl Kernel {
                 Param::Other => true,
             };
             ensure!(fine, "parameter {i} of {} is a {p:?}, and {a:#x} is not", self.name);
+        }
+        if let Some(launches) = &mut *self.module.gpu.0.recorded.borrow_mut() {
+            launches.push(Launch { name: self.name.clone(), raw: self.raw, blocks, block, shared, args: args.to_vec() });
         }
         let mut p: Vec<*mut c_void> = args.iter().map(|a| (a as *const u64).cast_mut().cast()).collect();
         // SAFETY: the caller's promise
