@@ -68,20 +68,20 @@ impl DraftModel {
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
         Ok(self.raw(name)?.par_chunks_exact(2).map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
     }
-    fn code(&self, book: &str, token: usize) -> Result<Vec<f32>> {
-        let all = self.raw(&format!("candidate_selector.{book}_codebook"))?;
-        Ok(all[token * RANK * 2..][..RANK * 2].chunks_exact(2).map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
-    }
 
     /// Goes through the candidates of each place from left to right and draws what fits after the last one drawn.
     /// `hidden` is each place's projection. With `best` it always takes the likeliest.
     pub fn select(&self, hidden: &[f32], candidates: &[Vec<(usize, f32)>], anchor: usize, sampler: &mut Sampler, best: bool) -> Result<Vec<Draft>> {
         let (mut before, mut drafts) = (anchor, vec![]);
+        let (last, next) = (self.raw("candidate_selector.predecessor_codebook")?, self.raw("candidate_selector.successor_codebook")?);
+        let code = |book: &[u8], token: usize| {
+            let row = &book[token * RANK * 2..][..RANK * 2];
+            std::array::from_fn::<f32, RANK, _>(|i| bf16::from_le_bytes([row[i * 2], row[i * 2 + 1]]).to_f32())
+        };
         for (hidden, candidates) in hidden.chunks_exact(RANK).zip(candidates) {
-            let mut p = self.code("predecessor", before)?;
+            let mut p = code(last, before);
             p.iter_mut().zip(hidden).for_each(|(p, h)| *p *= h);
-            let score = |&(t, v): &(usize, f32)| Ok((t, v + dot(&self.code("successor", t)?, &p)));
-            let scores = candidates.iter().map(score).collect::<Result<Vec<_>>>()?;
+            let scores: Vec<_> = candidates.iter().map(|&(t, v)| (t, v + dot(&code(next, t), &p))).collect();
             let at = Sampler { temperature: if sampler.temperature > 0.0 { sampler.temperature } else { 1.0 }, ..*sampler };
             let mut odds = at.odds(&scores);
             let likeliest = odds.iter().copied().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });

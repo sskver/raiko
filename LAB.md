@@ -125,6 +125,36 @@ Nothing of this is built. All numbers are the papers', for other models than Qwe
 - SealKV (arXiv 2612.02036) codes blocks of tokens once they are full: says it loses nothing at 3 bits. More work to build.
 - Tail-Replay (arXiv 2608.30310): no snapshots, read the last 5-10% again. Not exact, and 60K would take a second.
 
+## Waiting for the processor
+
+Time stamps on both sides at every step. ms, and how long of it the GPU had nothing to do:
+
+| | before | now |
+|---|---|---|
+| writing, a pass of 13-18 ms | 1.2 idle | 0.45 |
+| of that: finding the best tokens in what `top` leaves | 0.55 | 0.08 |
+| n-gram rows, from a large table | 0.13-0.26 | 0, made while layer 0 runs |
+| copying logits back into new memory | 0.25 | 0.1, into pinned memory that stays |
+| drafter's code books | 0.12 | 0.07 |
+| copying the conversation's tokens, at 120K | 0.08 | 0 |
+| reading, 8184 tokens, about 2000 ms | 70 idle at most | 30 |
+
+Writing 190.3 -> 200.9 tok/s, reading 60K 4,301 -> 4,380, the text the same. What is left of a pass is the GPU's own work:
+11-16 ms the model, 2 the drafter. Launching takes 0.7 ms a pass, all of it while the GPU is busy.
+
+## Three cheap ones, and one that was nothing
+
+60K tokens, the text the same to the last token each time. The ideas came from skver's other Claude and this list.
+
+- **Attention takes 256 tokens at once, not 64**: 4,329 -> 4,553 tok/s. With 64 there were 32 GPU blocks to choose index
+  blocks with, for 80 cores. Choosing went from 12.5 to 4.9 us, attention from 38 to 35, for 40 MB. (128: 4,477.)
+- **The last layer only finishes the last token** (4,477 -> 4,631): the others leave their keys and values there, and
+  nobody reads their results. All together 4,706-4,738.
+- **Leaving out values that cannot matter: nothing to leave out.** Weights are f16, so a chunk of 64 cells whose weights
+  are all below 2^-25 of the largest could skip its values, exactly. Of 1,163,804 chunks past 40K tokens none could, not
+  even with a limit of 0.4%. In every chunk one of the 16 rows cares. (With an impossible limit the counter said 100%.)
+- The card runs at its limit of 250 W while it reads, so clocks move. Less work may also mean higher clocks.
+
 ## Kernel size
 
 A scheduler keeps 12 KB of code. Loops over things in memory should stay loops (`times`): route_8 went from 120 KB to 25,
@@ -134,17 +164,21 @@ gate_up_4_8 from 54 to 7. Writing got 2% faster, no more.
 
 Reading, with the drafter, tok/s. All three prompts have a fact hidden in them, and it is found.
 
-| tokens | Strata | raiko, single tokens, before the lab | raiko now | |
-|---|---|---|---|---|
-| 16K | 3,112 | 3,626 | **4,568** | +47% over Strata |
-| 60K | 3,286 | 3,525 | **4,314** | +31% |
-| 120K | 3,155 | 3,400 | **3,980** | +26% |
+| tokens | Strata | raiko, before the lab | first night | now | |
+|---|---|---|---|---|---|
+| 16K | 3,112 | 3,626 | 4,568 | **4,926** | +58% over Strata |
+| 60K | 3,286 | 3,525 | 4,314 | **4,738** | +44% |
+| 120K | 3,155 | 3,400 | 3,980 | **4,532** | +44% |
+
+Writing: 201 tok/s at temperature 0 (190 before "Waiting for the processor").
 
 Checks of this version: pairs against single tokens over 16,085 tokens, middle 9.5e-5, worst 3.3e-4. Taking tokens back is
 exact to the last bit. Against the CPU (173 tokens, 8 blocks kept) the same as before the lab. Writing: 190 tok/s.
 
-Where 60K tokens go now, us a token: attention 38, experts' gate/up 32, recurrent in 26, recurrent state 22, experts' down
-17, choosing blocks 12.5, mixer out 11, streams 11, mix down 10, mix up 9, gates 7, the rest 37.
+Where 60K tokens go now, us a token, 212 in all: attention 31.6, experts' gate/up 30.6, recurrent in 26.2, recurrent state
+21.8, experts' down 19.2, mixer out 10.9, mix down 10.1, streams 10.0, mix up 9.1, gates 6.8, attention in 6.5, sorting
+picks and the shared expert 6.2, sum 4.5, choosing blocks 4.3, recurrent prepare 3.4, scoring blocks 3.1, n-gram 2.7,
+recurrent out 1.7, route 1.6, attention prepare 1.3, embedding 0.4, head 0.3.
 
 A bug to remember: with 12 blocks a pair in the kernel but 16 in read.rs, tokens 0-31 of every 64 were wrong, 7,632 of
 16,085. **The hidden facts were still found, and the check against the CPU was fine** (its prompt is too short to choose
@@ -153,7 +187,6 @@ sides, and `raiko pairs` fails if any token is off by more than 1%.
 
 ## Ideas not tried
 
-1. Choosing blocks (12.5 us): the two tokens of a pair are chosen one after the other, each reading its scores 5 times.
-2. Attention with fewer barriers, or two chunks in flight in shared memory.
-3. Experts with few tokens (12 T/s, against 21 with many): several experts in a GPU block, or longer passes.
-4. The recurrent state (22 us) on tensor cores.
+1. Attention with fewer barriers, or two chunks in flight in shared memory.
+2. Experts with few tokens (12 T/s, against 21 with many): several experts in a GPU block, or longer passes.
+3. The recurrent state (22 us) on tensor cores.

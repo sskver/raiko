@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 use crate::gguf::Tensor;
-use crate::gpu::{Buffer, Gpu, Kernel, Module};
+use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::dflash::TAPS;
 use crate::model::*;
 use crate::read;
@@ -130,6 +130,8 @@ pub struct Work {
     words: Buffer,
     pub out: Buffer,
     top: Buffer,
+    /// where `top` lands: new memory for it each time would take longer than the copy
+    landing: RefCell<Store>,
     /// inputs of the layers the drafter looks at: [TAPS][MAXT][N]
     taps: Buffer,
 }
@@ -401,6 +403,7 @@ impl<'a> Engine<'a> {
             words: floats(NGRAM_ROWS)?,
             out: floats(VOCAB)?,
             top: floats(5 * LANES)?,
+            landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * MAXT * 4)?),
             taps: floats(TAPS.len() * N)?,
         };
         Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, laps: None })
@@ -620,19 +623,17 @@ impl<'a> Engine<'a> {
         ensure!((1..=MAXT).contains(&t) && (1..=t).contains(&rows), "{t} tokens in one pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         let (mut streams, mut words) = (vec![], vec![]);
-        let mut all = self.tokens.clone();
+        // all that an n-gram needs
+        let mut all = self.tokens[self.tokens.len().saturating_sub(NGRAM)..].to_vec();
         let mut row = vec![0.0; N];
         for &token in tokens {
             ensure!(token < VOCAB, "token {token} is outside the vocabulary");
             self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, token, &mut row);
             (0..HC).for_each(|_| streams.extend_from_slice(&row));
-            all.push(token);
-            words.extend(self.m.ngram(&all)?);
         }
         ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
         self.broken = true;
         self.w.streams.write(0, &streams)?;
-        self.w.words.write(0, &words)?;
 
         // is there nothing left to add to the streams?
         let mut fresh = true;
@@ -650,6 +651,12 @@ impl<'a> Engine<'a> {
                 fresh = true;
             }
             if l == self.m.ngram_layer {
+                // they are far apart in a large table, and the GPU is busy with the layers before
+                for &token in tokens {
+                    all.push(token);
+                    words.extend(self.m.ngram(&all)?);
+                }
+                self.w.words.write(0, &words)?;
                 if fresh {
                     self.w.last.clear()?;
                     self.w.inject.clear()?;
@@ -686,7 +693,7 @@ impl<'a> Engine<'a> {
         unsafe { self.head(at(&self.w.xq, N), at(&self.w.xs, N / 8), rows)? };
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
-        self.tokens = all;
+        self.tokens.extend(tokens);
         self.broken = false;
         self.kept = t;
         self.logged = t;
@@ -716,17 +723,13 @@ impl<'a> Engine<'a> {
     pub fn top(&self, rows: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>> {
         // SAFETY: top.rs's parameters
         unsafe { self.k.top.launch(rows * LANES / 256, (256, 1), 0, &[self.w.out.ptr, self.w.top.ptr])? };
-        let all = self.w.top.read_f32(rows * 5 * LANES)?;
+        let mut landing = self.w.landing.borrow_mut();
+        let all = landing.start::<f32>(&self.w.top, rows * 5 * LANES)?.wait()?;
         all.chunks_exact(5 * LANES).enumerate().map(|(row, v)| {
-            let pairs = |at: usize| v[at * LANES..][..LANES].iter().zip(&v[(at + 1) * LANES..][..LANES]);
-            let mut best: Vec<(usize, f32)> = pairs(0).chain(pairs(2)).map(|(v, i)| (i.to_bits() as usize, *v)).collect();
-            let by = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-            best.select_nth_unstable_by(k, by);
-            best.truncate(k);
-            best.sort_unstable_by(by);
-            let third = v[4 * LANES..].iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            if best[k - 1].1 < third {
-                // a lane had three of them
+            let best = best_of([0, 2].map(|at| v[at * LANES..][..2 * LANES].split_at(LANES)), k);
+            let third = largest(&v[4 * LANES..]);
+            if best.len() < k || best[k - 1].1 < third {
+                // a lane had three of them (or some are NaN)
                 let all = self.w.out.read_f32((row + 1) * VOCAB)?;
                 let all = &all[row * VOCAB..];
                 return Ok(crate::reference::top(all, k).into_iter().map(|i| (i, all[i])).collect());
@@ -739,5 +742,64 @@ impl<'a> Engine<'a> {
     pub fn taps(&self, n: usize) -> Result<Vec<f32>> {
         let all = self.w.taps.read_f32(TAPS.len() * MAXT * N)?;
         Ok((0..n).flat_map(|k| (0..TAPS.len()).flat_map(move |i| (i * MAXT + k) * N..(i * MAXT + k + 1) * N)).map(|i| all[i]).collect())
+    }
+}
+
+/// The largest value. NaN counts for nothing.
+fn largest(v: &[f32]) -> f32 {
+    // eight at a time: the compiler makes that one instruction, but not a plain `fold`
+    let mut m = [f32::NEG_INFINITY; 8];
+    let (chunks, rest) = v.as_chunks::<8>();
+    for c in chunks {
+        for (m, c) in m.iter_mut().zip(c) {
+            *m = if *c > *m { *c } else { *m };
+        }
+    }
+    m.iter().chain(rest).fold(f32::NEG_INFINITY, |a, b| if *b > a { *b } else { a })
+}
+
+/// The `k` best of values and their tokens, best first; of equals, the first token.
+fn best_of(lists: [(&[f32], &[f32]); 2], k: usize) -> Vec<(usize, f32)> {
+    const PART: usize = 128;
+    let mut tops: Vec<f32> = lists.iter().flat_map(|(v, _)| v.chunks(PART).map(largest)).collect();
+    let parts = tops.clone();
+    // k parts have a value at least this large, so the k best are too, and all others can be passed over
+    let least = if (1..=tops.len()).contains(&k) { *tops.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a)).1 } else { f32::NEG_INFINITY };
+    let mut best = vec![];
+    let all = lists.iter().flat_map(|(v, i)| v.chunks(PART).zip(i.chunks(PART)));
+    for ((values, tokens), _) in all.zip(&parts).filter(|(_, top)| **top >= least) {
+        best.extend(values.iter().zip(tokens).filter(|(v, _)| **v >= least).map(|(v, i)| (i.to_bits() as usize, *v)));
+    }
+    best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    best.truncate(k);
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_best() {
+        let mut x = 1u32;
+        let mut noise = |n: usize, kinds: u32| -> Vec<f32> {
+            let mut one = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x % kinds) as f32 - 2500.0 };
+            (0..n).map(|_| one()).collect()
+        };
+        for (k, kinds) in [1, 16, 20, 64, 100].into_iter().flat_map(|k| [3, 5000, 1 << 24].map(|kinds| (k, kinds))) {
+            for spread in [false, true] {
+                let (mut a, b) = (noise(LANES, kinds), noise(LANES, kinds));
+                if spread {
+                    // the best of k parts are the k best: nothing else is left over
+                    a.chunks_mut(128).take(k).enumerate().for_each(|(i, a)| a[i % 128] = 1e9 + i as f32 * 1e3);
+                }
+                let tokens = |first: u32| (0..LANES as u32).map(|i| f32::from_bits(first + i)).collect::<Vec<_>>();
+                let (ta, tb) = (tokens(0), tokens(LANES as u32));
+                let mut want: Vec<(usize, f32)> = a.iter().chain(&b).copied().enumerate().collect();
+                want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                assert_eq!(best_of([(&a, &ta), (&b, &tb)], k), want[..k]);
+                assert_eq!(largest(&a), a.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            }
+        }
     }
 }

@@ -1,19 +1,25 @@
 //! Long passes for prompts: up to MAXREAD tokens go through each layer at once, on the tensor cores.
 
+use std::cell::RefCell;
+
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 use crate::dflash::TAPS;
 use crate::engine::*;
-use crate::gpu::{Buffer, Gpu, Kernel, Module};
+use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 
 /// Tokens the n-gram layer and the raw index keys take at once: they go through rings of 2048 rows.
 const RINGED: usize = 1528;
 /// Shared memory of a block of kernels/tile.rs: two stages.
 const TILE_SHARED: usize = 2 * TILE_STAGE;
-/// Tokens attention takes at once: its shares need a lot of memory.
-const ATTEND: usize = 64;
+/// Tokens attention takes at once. Each needs memory, but with 64 there are too few blocks of `choose_pair` for the GPU.
+const ATTEND: usize = 256;
+/// The same for tokens that are not in pairs, which is only for checks: those need more memory.
+const ALONE: usize = 64;
+/// Results that the GPU blocks of one group leave, one for a head and share.
+const PARTS: usize = NQH * if ATTEND * PAIR_SHARES > ALONE * SHARES { ATTEND * PAIR_SHARES } else { ALONE * SHARES };
 
 pub struct Kernels {
     tile: [Kernel; 5],
@@ -63,6 +69,10 @@ pub struct Work {
     index: Buffer,
     tasks: Buffer,
     pub taps: Buffer,
+    /// embeddings and n-gram values on their way to the GPU, and picks on their way back
+    embeds: RefCell<Store>,
+    words: RefCell<Store>,
+    picked: RefCell<Store>,
     /// tokens one long pass can take
     pub most: usize,
     /// for ATTEND tokens: how each index block suits them, and the best ones
@@ -119,8 +129,8 @@ impl Work {
             inject: floats(HC)?,
             q: floats(NQH * HD)?,
             iq: floats(IXH * IXD)?,
-            part: gpu.alloc(ATTEND * NQH * SHARES * HD * 4)?,
-            sums: gpu.alloc(ATTEND * NQH * SHARES * 2 * 4)?,
+            part: gpu.alloc(PARTS * HD * 4)?,
+            sums: gpu.alloc(PARTS * 2 * 4)?,
             ids: floats(TOPK)?,
             weight: floats(PICKS)?,
             made: floats(PICKS * N)?,
@@ -131,6 +141,9 @@ impl Work {
             index: floats(TOPK)?,
             tasks: gpu.zeros(tasks * 12)?,
             taps: floats(TAPS.len() * N)?,
+            embeds: RefCell::new(gpu.store(Place::Ram, most * N * 4)?),
+            words: RefCell::new(gpu.store(Place::Ram, most * N * 2)?),
+            picked: RefCell::new(gpu.store(Place::Ram, most * TOPK * 4)?),
             scores: gpu.alloc(ATTEND * context / POOL * 4)?,
             list: gpu.alloc(ATTEND * keep * 4)?,
             counts: gpu.zeros(ATTEND / 2 * 4)?,
@@ -217,9 +230,11 @@ impl Engine<'_> {
         self.lap("mix gates")
     }
 
-    fn read_mixer(&self, t: usize, l: usize) -> Result<()> {
+    /// `end`: nobody wants more than the last token's result. Then attention drops the others once it has their keys and
+    /// values, and the results of the last one or two are all there is. Returns how many there are.
+    fn read_mixer(&self, mut t: usize, l: usize, end: bool) -> Result<usize> {
         let (k, s) = &self.long;
-        let pos = self.tokens.len();
+        let mut pos = self.tokens.len();
         match &self.layers[l].mixer {
             Mixer::Recurrent { input, output, rest, history, state, log } => {
                 self.dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
@@ -239,7 +254,7 @@ impl Engine<'_> {
                     k.recurrent_out.launch(t * NVH / 2, (256, 1), 32, &[&s.q, &s.rows, norm, &s.h].map(|b| b.ptr))?
                 };
                 self.lap("recurrent out")?;
-                self.dense(output, NVH * HS, N, t, &s.h, &s.last)
+                self.dense(output, NVH * HS, N, t, &s.h, &s.last)?;
             }
             Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled } => {
                 self.dense(input, N, ATTENTION_ROWS, t, &s.half_x, &s.rows)?;
@@ -257,9 +272,19 @@ impl Engine<'_> {
                         ];
                         self.k.prepare.launch(count * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
                     }
+                    if end {
+                        // two if they are a pair, so that the last one's result is what it would be among all
+                        let left = 2 - t % 2;
+                        for (b, row) in [(&s.r, D), (&s.inject, HC), (&s.q, NQH * HD), (&s.rows, ATTENTION_ROWS), (&s.iq, IXH * IXD)] {
+                            b.move_up((t - left) * row * 4, left * row * 4)?;
+                        }
+                        (pos, t) = (pos + t - left, left);
+                        s.all.write(0, &tasks(0, 0, t).collect::<Vec<_>>())?;
+                    }
                     self.lap("attention prepare")?;
-                    for first in (0..t).step_by(ATTEND) {
-                        let n = ATTEND.min(t - first);
+                    let group = if self.pairs { ATTEND } else { ALONE };
+                    for first in (0..t).step_by(group) {
+                        let n = group.min(t - first);
                         let q = s.q.ptr + (first * NQH * HD * 4) as u64;
                         let input = s.rows.ptr + (first * ATTENTION_ROWS * 4) as u64;
                         let y = s.h.ptr + (first * NQH * HD * 2) as u64;
@@ -294,9 +319,10 @@ impl Engine<'_> {
                     }
                 }
                 self.lap("attention")?;
-                self.dense(output, NQH * HD, N, t, &s.h, &s.last)
+                self.dense(output, NQH * HD, N, t, &s.h, &s.last)?;
             }
         }
+        Ok(t)
     }
 
     fn read_experts(&self, t: usize, l: &Layer) -> Result<()> {
@@ -308,27 +334,30 @@ impl Engine<'_> {
             k.pick.launch(t.div_ceil(8), (256, 1), 0, &[s.rows.ptr, ROUTER_ROWS as u64, s.ids.ptr, s.weight.ptr, t as u64])?;
             self.lap("route")?;
         }
-        let ids: Vec<u32> = s.ids.read_f32(t * TOPK)?.iter().map(|v| v.to_bits()).collect();
-        // the shared expert needs no picks, and keeps the GPU busy while the host sorts them
+        let mut picked = s.picked.borrow_mut();
+        let ids = picked.start::<u32>(&s.ids, t * TOPK)?;
+        // the shared expert needs no picks, and keeps the GPU busy while the host gets and sorts them
         let shared = |b: &Buffer, width: usize| b.ptr + (t * TOPK * width) as u64;
         self.dense(&l.shared_gate_up, N, 2 * FF, t, &s.half_x, &s.rows)?;
-        let (index, tasks, place) = group(&ids);
+        let [q, d] = &l.shared_down;
+        // SAFETY: the parameters of read.rs
+        unsafe {
+            k.gate.launch(t * 2, (256, 1), 0, &[s.rows.ptr, shared(&s.h, FF * 2)])?;
+            let all = (&s.all, t.div_ceil(TILE));
+            self.tile(&[q.ptr, 0, d.ptr, 0], 8, FF, N, all, &s.order, shared(&s.h, FF * 2), shared(&s.made, N * 4))?;
+        }
+        let (index, tasks, place) = group(ids.wait()?);
         s.index.write(0, &index)?;
         s.tasks.write(0, &tasks)?;
         s.place.write(0, &place)?;
-        self.lap("group, shared gate/up")?;
+        self.lap("group, shared expert")?;
         let tasks = (&s.tasks, tasks.len() / 3);
         let ptr = |w: &[Buffer; 4]| [w[0].ptr, w[1].ptr, w[2].ptr, w[3].ptr];
         // SAFETY: the parameters of read.rs
         unsafe {
-            k.gate.launch(t * 2, (256, 1), 0, &[s.rows.ptr, shared(&s.h, FF * 2)])?;
             self.tile(&ptr(&l.gate_up.0), l.gate_up.1, N, 2 * FF, tasks, &s.index, s.half_x.ptr, s.made.ptr)?;
             self.lap("gate/up")?;
             k.gate.launch(t * TOPK * 2, (256, 1), 0, &[s.made.ptr, s.h.ptr])?;
-            let [q, d] = &l.shared_down;
-            let all = (&s.all, t.div_ceil(TILE));
-            self.tile(&[q.ptr, 0, d.ptr, 0], 8, FF, N, all, &s.order, shared(&s.h, FF * 2), shared(&s.made, N * 4))?;
-            self.lap("shared down")?;
             self.tile(&ptr(&l.down.0), l.down.1, FF, N, tasks, &s.order, s.h.ptr, s.made.ptr)?;
             self.lap("down")?;
             k.sum.launch(t * 8, (256, 1), 0, &[&s.made, &s.place, &s.weight, &s.last].map(|b| b.ptr))
@@ -339,43 +368,48 @@ impl Engine<'_> {
     /// `tap` sees what the layers do.
     pub fn read(&mut self, tokens: &[usize], mut tap: Option<Tap>) -> Result<()> {
         self.lap("")?;
-        let t = tokens.len();
+        let mut t = tokens.len();
         ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         let mut all = self.tokens.clone();
         let before = all.len();
         all.extend(tokens);
-        let (mut embed, mut words) = (vec![0.0; t * N], vec![0u16; t * N]);
+        ensure!(tokens.iter().all(|&t| t < VOCAB), "a token is outside the vocabulary");
+        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
         let table = self.m.gguf.tensor("token_embd.weight")?;
         let m = self.m;
-        embed.par_chunks_exact_mut(N).zip(words.par_chunks_exact_mut(N)).enumerate().try_for_each(|(i, (e, words))| {
-            let end = before + i + 1;
-            ensure!(all[end - 1] < VOCAB, "token {} is outside the vocabulary", all[end - 1]);
-            m.gguf.row(table, all[end - 1], e);
-            let e = m.ngram(&all[end.saturating_sub(NGRAM)..end])?;
-            words.iter_mut().zip(e).for_each(|(w, e)| *w = half::f16::from_f32(e).to_bits());
-            Ok(())
-        })?;
-        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        let (mut embeds, mut words) = (self.long.1.embeds.borrow_mut(), self.long.1.words.borrow_mut());
+        let (embeds, words) = (embeds.fill::<f32>(t * N)?, words.fill::<u16>(t * N)?);
+        embeds.values.par_chunks_exact_mut(N).zip(tokens).for_each(|(e, &t)| m.gguf.row(table, t, e));
+        let mut words = Some(words);
         self.broken = true;
         let (k, s) = &self.long;
-        let mut see = |name: &str, l: usize, b: &Buffer| match &mut tap {
+        // who looks at the layers wants to see every token
+        let last_only = tap.is_none();
+        let mut see = |name: &str, l: usize, b: &Buffer, t: usize| match &mut tap {
             Some(tap) => tap(name, l, b.read_f32(t * N)?),
             None => Ok(()),
         };
         self.lap("embed")?;
-        s.embed.write(0, &embed)?;
-        s.last.write(0, &words)?; // f16
+        embeds.load(&s.embed)?;
         s.all.write(0, &tasks(0, 0, t).collect::<Vec<_>>())?;
         // SAFETY: the parameters of read.rs, dense.rs and ngram.rs
         unsafe {
             k.start.launch(t * 8, (256, 1), 0, &[s.embed.ptr, s.r.ptr])?;
-            // the words wait there until layer 1
             let n = &self.ngram;
-            s.embed.copy(0, &s.last, t * N * 2)?;
             for (l, layer) in self.layers.iter().enumerate() {
                 let write = l > 0;
                 if l == self.m.ngram_layer {
+                    // made here because the GPU is still busy with the layer before; as f16
+                    if let Some(words) = words.take() {
+                        words.values.par_chunks_exact_mut(N).enumerate().try_for_each(|(i, words)| {
+                            let end = before + i + 1;
+                            let e = m.ngram(&all[end.saturating_sub(NGRAM)..end])?;
+                            words.iter_mut().zip(e).for_each(|(w, e)| *w = half::f16::from_f32(e).to_bits());
+                            anyhow::Ok(())
+                        })?;
+                        words.load(&s.embed)?;
+                    }
                     let [kn, qn, cn] = &n.norms;
                     let all = (&s.all, t.div_ceil(TILE));
                     self.tile(&[n.input_long.ptr, 0, 0, 0], 16, N, NGRAM_ROWS, all, &s.order, s.embed.ptr, s.rows.ptr)?;
@@ -390,21 +424,21 @@ impl Engine<'_> {
                     }
                 }
                 self.read_mix(t, &layer.mix[0], write && l != self.m.ngram_layer)?;
-                see("mixer_in", l, &s.x)?;
+                see("mixer_in", l, &s.x, t)?;
                 if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
                     s.taps.copy(i * s.most * N * 4, &s.x, t * N * 4)?;
                 }
-                self.read_mixer(t, l)?;
+                t = self.read_mixer(t, l, last_only && l + 1 == self.layers.len())?;
                 self.lap("mixer out")?;
-                see("mixer_out", l, &s.last)?;
+                see("mixer_out", l, &s.last, t)?;
                 self.read_mix(t, &layer.mix[1], true)?;
-                see("ffn_in", l, &s.x)?;
+                see("ffn_in", l, &s.x, t)?;
                 self.read_experts(t, layer)?;
                 self.lap("sum")?;
-                see("ffn_out", l, &s.last)?;
+                see("ffn_out", l, &s.last, t)?;
             }
             self.read_mix(t, &self.head.0, true)?;
-            see("final", self.layers.len(), &s.x)?;
+            see("final", self.layers.len(), &s.x, t)?;
             let [q, d] = &self.head.1;
             // the last token's logits
             s.tasks.write(0, &[0u32, 0, 1])?;
@@ -413,9 +447,9 @@ impl Engine<'_> {
         }
         self.gpu.sync()?;
         self.lap("head")?;
+        self.kept = tokens.len();
         self.tokens = all;
         self.broken = false;
-        self.kept = t;
         self.logged = 0;
         Ok(())
     }

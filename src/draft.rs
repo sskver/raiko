@@ -64,6 +64,8 @@ struct Work {
 pub struct Drafter<'a> {
     file: &'a DraftModel,
     m: &'a Model,
+    /// the embeddings of the tokens to come: all the same
+    mask: Vec<f32>,
     k: Kernels,
     w: Work,
     layers: Vec<Layer>,
@@ -150,10 +152,13 @@ impl<'a> Drafter<'a> {
             sums: floats(BLOCK * HEADS * SHARES * 2)?,
             hidden: floats(BLOCK * RANK)?,
         };
+        let mut mask = vec![0.0; N];
+        m.gguf.row(m.gguf.tensor("token_embd.weight")?, MASK, &mut mask);
         let cache = || gpu.zeros(LAYERS * (RING + BLOCK) * KV_HEADS * HD * 2);
         Ok(Self {
             file,
             m,
+            mask: mask.repeat(BLOCK - 1),
             k,
             w,
             layers: (0..LAYERS).map(layer).collect::<Result<_>>()?,
@@ -229,9 +234,8 @@ impl<'a> Drafter<'a> {
         let (k, w) = (&self.k, &self.w);
         let embed = self.m.gguf.tensor("token_embd.weight")?;
         let mut h = vec![0.0; BLOCK * N];
-        for (i, h) in h.chunks_exact_mut(N).enumerate() {
-            self.m.gguf.row(embed, if i == 0 { anchor } else { MASK }, h);
-        }
+        self.m.gguf.row(embed, anchor, &mut h[..N]);
+        h[N..].copy_from_slice(&self.mask);
         w.h.write(0, &h)?;
         w.rope.write(0, &rope(self.len, BLOCK))?;
         let shares = self.len.min(RING).div_ceil(KEYS) + 1;

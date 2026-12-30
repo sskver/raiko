@@ -1,6 +1,7 @@
 //! The part of the CUDA driver raiko needs, loaded at run time.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -113,6 +114,31 @@ pub struct Store {
     pub bytes: usize,
 }
 
+/// What any bits in memory are one of.
+///
+/// # Safety
+/// No invalid values, and at most a page's alignment.
+pub unsafe trait Number: Copy {}
+// SAFETY: plain numbers
+unsafe impl Number for f32 {}
+// SAFETY: the same
+unsafe impl Number for u32 {}
+// SAFETY: the same
+unsafe impl Number for u16 {}
+
+/// A store on loan to the processor.
+pub struct Filling<'a, T> {
+    store: &'a Store,
+    pub values: &'a mut [T],
+}
+/// Values on their way into a store.
+pub struct Landing<'a, T> {
+    at: *mut u8,
+    n: usize,
+    done: Event<'a>,
+    _values: PhantomData<&'a mut [T]>,
+}
+
 struct Loaded {
     gpu: Gpu,
     raw: Handle,
@@ -209,25 +235,38 @@ impl Gpu {
         d.check(unsafe { (d.cuCtxSynchronize)() }, "running the kernels")
     }
 
+    fn event(&self) -> Result<Event<'_>> {
+        let (d, mut e) = (&self.0.driver, null_mut());
+        // SAFETY: destroyed by Event's drop
+        d.check(unsafe { (d.cuEventCreate)(&mut e, 0) }, "event")?;
+        Ok(Event(self, e))
+    }
+
     /// Milliseconds the GPU takes from the first to the last thing `f` launches.
     pub fn time(&self, f: impl FnOnce() -> Result<()>) -> Result<f32> {
-        let d = &self.0.driver;
-        let event = || {
-            let mut e = null_mut();
-            // SAFETY: destroyed by Event's drop
-            d.check(unsafe { (d.cuEventCreate)(&mut e, 0) }, "event").map(|_| Event(self, e))
-        };
-        let (a, b) = (event()?, event()?);
-        let mut ms = 0.0;
-        // SAFETY: both events live to the end of this function
-        unsafe {
-            d.check((d.cuEventRecord)(a.1, null_mut()), "event")?;
-            f()?;
-            d.check((d.cuEventRecord)(b.1, null_mut()), "event")?;
-            d.check((d.cuEventSynchronize)(b.1), "running the kernels")?;
-            d.check((d.cuEventElapsedTime)(&mut ms, a.1, b.1), "event")?;
-        }
+        let (a, b) = (self.event()?, self.event()?);
+        a.record()?;
+        f()?;
+        b.record()?;
+        b.wait()?;
+        let (d, mut ms) = (&self.0.driver, 0.0);
+        // SAFETY: both are recorded and done
+        d.check(unsafe { (d.cuEventElapsedTime)(&mut ms, a.1, b.1) }, "event")?;
         Ok(ms)
+    }
+}
+
+impl Event<'_> {
+    /// Happens once everything launched before is done.
+    fn record(&self) -> Result<()> {
+        let d = &self.0.0.driver;
+        // SAFETY: made in Gpu::event
+        d.check(unsafe { (d.cuEventRecord)(self.1, null_mut()) }, "event")
+    }
+    fn wait(&self) -> Result<()> {
+        let d = &self.0.0.driver;
+        // SAFETY: as above
+        d.check(unsafe { (d.cuEventSynchronize)(self.1) }, "running the kernels")
     }
 }
 
@@ -269,6 +308,13 @@ impl Buffer {
         let d = &self.gpu.0.driver;
         // SAFETY: both ranges are inside their buffers
         d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr + at as u64, from.ptr, bytes) }, "copying GPU memory")
+    }
+    /// Copies `bytes` from further back in the buffer to its start.
+    pub fn move_up(&self, from: usize, bytes: usize) -> Result<()> {
+        ensure!(bytes <= from && from + bytes <= self.bytes, "moving more than fits before it");
+        let d = &self.gpu.0.driver;
+        // SAFETY: both ranges are inside, and apart
+        d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr, self.ptr + from as u64, bytes) }, "copying GPU memory")
     }
     pub fn clear(&self) -> Result<()> {
         let d = &self.gpu.0.driver;
@@ -319,10 +365,47 @@ impl Store {
         };
         d.check(r, "loading GPU memory")
     }
+    /// Starts copying the first `n` values of a buffer here, for `Landing::wait` to show.
+    pub fn start<T: Number>(&mut self, from: &Buffer, n: usize) -> Result<Landing<'_, T>> {
+        self.save(0, from, 0, n * size_of::<T>())?;
+        let done = self.gpu.event()?;
+        done.record()?;
+        Ok(Landing { at: self.ram()?, n, done, _values: PhantomData })
+    }
+    /// Room for `n` values that go to the GPU later. Waits until it has what was here before.
+    pub fn fill<T: Number>(&mut self, n: usize) -> Result<Filling<'_, T>> {
+        ensure!(n * size_of::<T>() <= self.bytes, "more than there is in a store");
+        self.gpu.sync()?;
+        // SAFETY: enough memory for them, from the start of a page on; any bits are a number; no copy is in flight, and
+        // the store is borrowed until `load` takes the slice back
+        let values = unsafe { std::slice::from_raw_parts_mut(self.ram()?.cast(), n) };
+        Ok(Filling { store: self, values })
+    }
+    fn ram(&self) -> Result<*mut u8> {
+        match self.memory {
+            Memory::Ram(at) => Ok(at),
+            Memory::Vram(_) => bail!("the processor cannot see a store in VRAM"),
+        }
+    }
     fn fits(&self, at: usize, buffer: &Buffer, buffer_at: usize, bytes: usize) -> Result<()> {
         let inside = |at: usize, size: usize| at.checked_add(bytes).is_some_and(|end| end <= size);
         ensure!(inside(at, self.bytes) && inside(buffer_at, buffer.bytes), "copy past the end of a store or a GPU buffer");
         Ok(())
+    }
+}
+impl<T: Number> Filling<'_, T> {
+    /// Starts copying them to the start of a buffer.
+    pub fn load(self, to: &Buffer) -> Result<()> {
+        self.store.load(0, to, 0, size_of_val(self.values))
+    }
+}
+impl<'a, T: Number> Landing<'a, T> {
+    /// Waits for the copy, and for nothing that was launched after it.
+    pub fn wait(self) -> Result<&'a [T]> {
+        self.done.wait()?;
+        // SAFETY: `save` checked the size and has filled all of it, from the start of a page on; the store stays borrowed
+        // for as long as the slice lives
+        Ok(unsafe { std::slice::from_raw_parts(self.at.cast(), self.n) })
     }
 }
 impl Drop for Store {

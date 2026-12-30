@@ -185,14 +185,16 @@ pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 /// Reads the prompt in short passes and in long ones, and compares what comes after it, and after one more token.
 pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     let mut all: Vec<Vec<f32>> = vec![];
-    for long in [false, true, true] {
+    for (i, long) in [false, true, true].into_iter().enumerate() {
         engine.reset()?;
         let (start, mut left) = (std::time::Instant::now(), prompt);
         let mut logits = vec![];
         while !left.is_empty() {
             let n = if long { crate::read::pass(left.len(), engine.long.1.most) } else { 0 };
             let taken = if n > 0 { n } else { left.len().min(MAXT) };
-            if n > 0 { engine.read(&left[..n], None)? } else { engine.forward(&left[..taken], 1, None, None)? }
+            // with somebody to look at it, the last layer does all tokens, and not only the last
+            let mut look = |_: &str, _: usize, _: Vec<f32>| Ok(());
+            if n > 0 { engine.read(&left[..n], if i == 2 { Some(&mut look) } else { None })? } else { engine.forward(&left[..taken], 1, None, None)? }
             left = &left[taken..];
         }
         let time = start.elapsed().as_secs_f64();
@@ -258,10 +260,11 @@ fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 }
 
 /// The CPU's last hidden state for every token.
-pub fn truth(m: &Model, prompt: &[usize], keep: usize, mut see: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+pub fn truth(m: &Model, prompt: &[usize], keep: usize, noise: f32, mut see: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
     let last = RefCell::new(vec![]);
     let mut r = Reference::new(m);
     r.keep = keep;
+    r.noise = noise;
     r.tap = Some(Box::new(|name, _, v| {
         if name == "final" {
             *last.borrow_mut() = v.to_vec();
@@ -274,11 +277,11 @@ pub fn truth(m: &Model, prompt: &[usize], keep: usize, mut see: impl FnMut(&[f32
     Ok(())
 }
 /// The same into a file: how many blocks attention kept, then for each token its number and f32 [N].
-pub fn write_truth(m: &Model, prompt: &[usize], keep: usize, path: &str) -> Result<()> {
+pub fn write_truth(m: &Model, prompt: &[usize], keep: usize, noise: f32, path: &str) -> Result<()> {
     let mut f = std::fs::File::create(path)?;
     f.write_all(&(keep as u32).to_le_bytes())?;
     let mut tokens = prompt.iter();
-    truth(m, prompt, keep, |v| {
+    truth(m, prompt, keep, noise, |v| {
         let token = tokens.next().map_or(0, |t| *t as u32);
         let bytes: Vec<u8> = token.to_le_bytes().into_iter().chain(v.iter().flat_map(|v| v.to_le_bytes())).collect();
         Ok(f.write_all(&bytes)?)
@@ -300,7 +303,7 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize], known: Option<&st
         Some(path) => read_truth(path, prompt, engine.keep)?,
         None => {
             let mut want = vec![];
-            truth(m, prompt, engine.keep, |v| {
+            truth(m, prompt, engine.keep, 0.0, |v| {
                 want.push(v.to_vec());
                 Ok(())
             })?;

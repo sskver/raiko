@@ -51,8 +51,9 @@ raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
 raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
 raiko judge MODEL IDS [--truth FILE] [-g GPU]
                                       compares both with the CPU, or with what it wrote to FILE before
-raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS]
-                                      the CPU's results for `judge`, about a second for each token
+raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS] [--noise PART]
+                                      the CPU's results for `judge`, about 3 tokens a second; with --noise 0.001 every
+                                      layer is wrong by a thousandth, to see what that grows into
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
@@ -166,16 +167,17 @@ fn main() -> Result<()> {
             check::all(&mut e, &m, &mut drafter, file.as_ref(), known)
         }
         ["truth", path, ids, file, ref rest @ ..] => {
-            let (mut n, mut keep) = (usize::MAX, model::KEEP);
+            let (mut n, mut keep, mut noise) = (usize::MAX, model::KEEP, 0.0);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
                     ["-k", v] => keep = v.parse().context("-k")?,
+                    ["--noise", v] => noise = v.parse().context("--noise")?,
                     _ => bail!("{USAGE}"),
                 }
             }
             let ids = numbers(ids)?;
-            check::write_truth(&Model::open(path)?, &ids[..n.min(ids.len())], keep, file)
+            check::write_truth(&Model::open(path)?, &ids[..n.min(ids.len())], keep, noise, file)
         }
         ["lab", ref rest @ ..] => {
             let (mut gpu, mut only) = (0, None);

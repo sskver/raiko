@@ -69,6 +69,9 @@ pub struct Reference<'a> {
     pub tap: Option<Tap<'a>>,
     /// index blocks attention looks at; the model wants KEEP
     pub keep: usize,
+    /// every layer's results are made wrong by about this part of them, to see what small errors grow into
+    pub noise: f32,
+    random: u32,
 }
 
 impl<'a> Reference<'a> {
@@ -77,7 +80,7 @@ impl<'a> Reference<'a> {
             Kind::Attention => State::default(),
             Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP }
+        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, noise: 0.0, random: 1 }
     }
 
     /// The logits after one more token.
@@ -96,11 +99,20 @@ impl<'a> Reference<'a> {
                 let t = |name: &str| self.m.layer(l, &format!("hc_{half}_{name}.weight"));
                 let (x, inject) = self.mix(&self.streams, t("norm")?, t("down_inject")?, t("up")?);
                 self.see(input, l, &x);
-                let y = match half {
+                let mut y = match half {
                     "ffn" => self.experts(l, &x)?,
                     _ if self.m.layers[l] == Kind::Attention => self.attention(l, &x)?,
                     _ => self.recurrent(l, &x)?,
                 };
+                if self.noise > 0.0 {
+                    for y in &mut y {
+                        self.random ^= self.random << 13;
+                        self.random ^= self.random >> 17;
+                        self.random ^= self.random << 5;
+                        // evenly spread, with a deviation of 1
+                        *y *= 1.0 + self.noise * (self.random as f32 / u32::MAX as f32 - 0.5) * 12f32.sqrt();
+                    }
+                }
                 self.see(output, l, &y);
                 for (s, inject) in self.streams.chunks_exact_mut(N).zip(inject) {
                     let k = 2.0 * sigmoid(inject / HC as f32);
