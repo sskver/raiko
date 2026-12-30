@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -123,66 +124,115 @@ struct Missing {
 /// without fetching. None if a pass wants more than there are slots. `guesses`: old blocks for each pass, or none at all;
 /// they change nothing, and are only looked up.
 fn follow(passes: &[Vec<u32>], guesses: &[Vec<u32>], start: usize, size: usize, slots: usize, rule: Rule) -> Option<Vec<Missing>> {
-    const NOBODY: u32 = u32::MAX;
-    let blocks = (start + passes.len() * size) / POOL + 2;
     let old = start / POOL;
-    // when each block was used last, and the slot it is in
-    let (mut used, mut place) = (vec![0usize; blocks], vec![usize::MAX; blocks]);
-    let mut slot = vec![NOBODY; slots];
-    let mut marked = vec![false; slots];
-    let mut free: Vec<usize> = (0..slots).collect();
-    let (mut order, mut hand) = (VecDeque::new(), 0);
-    let mut out = vec![];
-    for (now, wanted) in std::iter::once(None).chain(passes.iter().map(Some)).enumerate() {
-        let now = now + 1;
-        // before the first pass: what reading left. Then what this pass finishes
-        let made = match wanted {
-            None => old.saturating_sub(slots)..old,
-            Some(_) => (start + (now - 2) * size) / POOL..(start + (now - 1) * size) / POOL,
+    let mut slots = Slots::new((start + passes.len() * size) / POOL + 2, old, slots, rule)?;
+    passes.iter().enumerate().map(|(i, wanted)| {
+        let guess = guesses.get(i).map_or(&[][..], |g| g);
+        let guessed = guess.iter().copied().filter(|b| (*b as usize) < old && !slots.has(*b)).collect();
+        // what this pass finishes
+        let made = (start + i * size) / POOL..(start + (i + 1) * size) / POOL;
+        Some(Missing { fetched: slots.bring(made, wanted)?, guessed })
+    }).collect()
+}
+
+/// The slots of a layer.
+struct Slots {
+    rule: Rule,
+    now: usize,
+    /// for each block when it was used last, and the slot it is in
+    used: Vec<usize>,
+    place: Vec<usize>,
+    /// the block in each slot, and if it was used since the hand came by
+    slot: Vec<u32>,
+    marked: Vec<bool>,
+    free: Vec<usize>,
+    order: VecDeque<(u32, usize)>,
+    hand: usize,
+}
+
+impl Slots {
+    const NOBODY: u32 = u32::MAX;
+
+    /// With the newest of `old` blocks, as after reading.
+    fn new(blocks: usize, old: usize, slots: usize, rule: Rule) -> Option<Self> {
+        let mut all = Self {
+            rule, now: 0, used: vec![0; blocks], place: vec![usize::MAX; blocks], slot: vec![Self::NOBODY; slots], marked: vec![false; slots],
+            free: (0..slots).collect(), order: VecDeque::new(), hand: 0,
         };
-        let wanted = wanted.map_or(&[][..], |w| w);
-        if wanted.len() + made.len() > slots {
+        all.bring(old.saturating_sub(slots)..old, &[])?;
+        Some(all)
+    }
+    fn has(&self, block: u32) -> bool {
+        self.place[block as usize] != usize::MAX
+    }
+    /// A pass makes some blocks and wants others: which it has to fetch. None if that is more than there are slots.
+    fn bring(&mut self, made: Range<usize>, wanted: &[u32]) -> Option<Vec<u32>> {
+        self.now += 1;
+        let now = self.now;
+        if wanted.len() + made.len() > self.slot.len() {
             return None;
         }
-        wanted.iter().for_each(|b| used[*b as usize] = now);
-        let guess = now.checked_sub(2).and_then(|i| guesses.get(i)).map_or(&[][..], |g| g);
-        let guessed = guess.iter().copied().filter(|b| (*b as usize) < old && place[*b as usize] == usize::MAX).collect();
+        wanted.iter().for_each(|b| self.used[*b as usize] = now);
         let mut fetched = vec![];
         for (block, fetch) in made.map(|b| (b as u32, false)).chain(wanted.iter().map(|b| (*b, true))) {
             let b = block as usize;
-            used[b] = now;
-            if place[b] == usize::MAX {
+            self.used[b] = now;
+            if !self.has(block) {
                 if fetch {
                     fetched.push(block);
                 }
-                let at = match (free.pop(), rule) {
+                let at = match (self.free.pop(), self.rule) {
                     (Some(at), _) => at,
                     (None, Rule::Oldest) => loop {
-                        let (b, when): (u32, usize) = order.pop_front()?;
-                        if place[b as usize] != usize::MAX && used[b as usize] == when {
-                            break place[b as usize];
+                        let (b, when) = self.order.pop_front()?;
+                        if self.has(b) && self.used[b as usize] == when {
+                            break self.place[b as usize];
                         }
                     },
                     (None, Rule::Clock) => loop {
-                        let at = hand;
-                        hand = (hand + 1) % slots;
-                        if used[slot[at] as usize] != now && !std::mem::take(&mut marked[at]) {
+                        let at = self.hand;
+                        self.hand = (self.hand + 1) % self.slot.len();
+                        if self.used[self.slot[at] as usize] != now && !std::mem::take(&mut self.marked[at]) {
                             break at;
                         }
                     },
                 };
-                if slot[at] != NOBODY {
-                    place[slot[at] as usize] = usize::MAX;
+                if self.slot[at] != Self::NOBODY {
+                    self.place[self.slot[at] as usize] = usize::MAX;
                 }
-                (slot[at], place[b]) = (block, at);
+                (self.slot[at], self.place[b]) = (block, at);
             }
-            marked[place[b]] = true;
-            order.push_back((block, now));
+            self.marked[self.place[b]] = true;
+            self.order.push_back((block, now));
         }
-        out.push(Missing { fetched, guessed });
+        Some(fetched)
     }
-    out.remove(0);
-    Some(out)
+}
+
+/// Which group of a long pass comes next. All of them are known before the first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Order {
+    First,
+    Last,
+    /// the one that has the fewest blocks to fetch
+    Nearest,
+}
+
+/// How many old blocks a layer fetches for a long pass, group by group. The new ones are in the ring. None if a group wants
+/// more than there are slots.
+fn read_groups(groups: &[Vec<u32>], old: usize, slots: usize, order: Order) -> Option<usize> {
+    let mut slots = Slots::new(old, old, slots, Rule::Clock)?;
+    let mut left: Vec<&[u32]> = groups.iter().map(|g| &g[..g.partition_point(|b| (*b as usize) < old)]).collect();
+    let mut sum = 0;
+    while !left.is_empty() {
+        let next = match order {
+            Order::First => 0,
+            Order::Last => left.len() - 1,
+            Order::Nearest => (0..left.len()).min_by_key(|&i| left[i].iter().filter(|b| !slots.has(**b)).count())?,
+        };
+        sum += slots.bring(0..0, left.remove(next))?.len();
+    }
+    Some(sum)
 }
 
 /// The blocks right before and after those of `list`, without themselves. All in order.
@@ -262,6 +312,28 @@ pub fn report(records: &[Record]) {
             }
         }
         println!("  all of them    {old:>8} blocks 100.0% {:>8.1} ms, copied as a whole", whole(old as f64));
+        let n = n.min(read::MOST);
+        let first: Vec<Vec<u32>> = r.picks.iter().map(|p| p[..n * r.keep].to_vec()).collect();
+        let first = Record { start: r.start, keep: r.keep, picks: first };
+        let wanted = |l: usize| first.passes(l, n)[0].partition_point(|b| (*b as usize) < old);
+        println!("reading {n} tokens in groups that fetch what the slots do not have: different old blocks wanted {:.0} a layer. Fetched for each of them, in order, backwards, and always the group that lacks the fewest; and ms for all {LAYERS} layers in order", mean(&|l| wanted(l) as f64));
+        for share in [19, 27, 44, 60, 80] {
+            let slots = old * share / 100;
+            for size in [32, 64, 96, 256] {
+                let of = |order: Order| {
+                    let all: Option<Vec<usize>> = (0..r.picks.len()).into_par_iter().map(|l| read_groups(&first.passes(l, size), old, slots, order)).collect();
+                    all.map(|v| v.iter().sum::<usize>() as f64 / v.len() as f64)
+                };
+                let line = [Order::First, Order::Last, Order::Nearest].map(of);
+                let text = if let [Some(a), Some(b), Some(c)] = line {
+                    let of = mean(&|l| wanted(l) as f64);
+                    format!("{:>5.2} {:>5.2} {:>5.2} {:>7.0} ms", a / of, b / of, c / of, LAYERS as f64 * (LAUNCH * n.div_ceil(size) as f64 + a * FETCH))
+                } else {
+                    "a group wants more than that".to_string()
+                };
+                println!("  {slots:>6} slots {share:>3}%, groups of {size:>3}: {text}");
+            }
+        }
     }
 }
 
@@ -276,6 +348,19 @@ mod tests {
         // 0 takes the place of 6 or 7, whichever the hand finds; the oldest is 6
         assert_eq!(play(&passes, 32, 1, 4, Rule::Oldest).unwrap(), [0, 1, 1, 0, 1]);
         assert_eq!(play(&[vec![1, 2, 3, 4, 5]], 32, 1, 4, Rule::Oldest), None);
+    }
+
+    #[test]
+    fn groups_come_in_any_order() {
+        // 4 to 7 of 8 old blocks are there, and 9 is a new one
+        let groups: Vec<Vec<u32>> = [&[0, 1, 2][..], &[4, 5, 9], &[0, 1, 3]].map(<[u32]>::to_vec).to_vec();
+        // in order the second group's blocks may be gone, or some of the first's for the third
+        assert_eq!(read_groups(&groups, 8, 8, Order::First), Some(0));
+        assert_eq!(read_groups(&groups, 8, 2, Order::First), None);
+        // the second one has all it wants, then 3 blocks, then 1
+        assert_eq!(read_groups(&groups, 8, 4, Order::Nearest), Some(4));
+        assert!(read_groups(&groups, 8, 4, Order::First) >= Some(4));
+        assert!(read_groups(&groups, 8, 4, Order::Last) >= Some(4));
     }
 
     #[test]
