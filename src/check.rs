@@ -531,9 +531,9 @@ pub fn cache(e: &mut Engine, spine: Option<&Spine>, prompts: &[Vec<usize>], plac
         for &i in order {
             let (known, ms, seen) = run(e, &mut cache, all[i])?;
             let wrong = seen.iter().zip(&want[i]).filter(|(a, b)| a != b).count();
-            println!("room for {} MB: prompt {i}, knew {known} of {}, {ms:.0} ms, {} snapshots, {} MB; {wrong} values differ", limit >> 20, all[i].len(), cache.snapshots(), cache.taken >> 20);
+            println!("room for {} MB: prompt {i}, knew {known} of {}, {ms:.0} ms, {} snapshots, {} MB; {wrong} values differ", limit >> 20, all[i].len(), cache.snapshots(), cache.taken() >> 20);
             ensure!(i != 3 || known >= answered, "it forgot the answer");
-            ensure!(wrong == 0 && cache.taken <= limit, "the cache changes what the model expects, or takes too much");
+            ensure!(wrong == 0 && cache.taken() <= limit, "the cache changes what the model expects, or takes too much");
         }
     }
     Ok(())

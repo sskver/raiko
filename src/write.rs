@@ -209,7 +209,7 @@ pub fn generate(
     if let Some(cache) = cache {
         let start = Instant::now();
         cache.save(e, false)?;
-        let (n, size, ms) = (cache.snapshots(), cache.taken as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);
+        let (n, size, ms) = (cache.snapshots(), cache.taken() as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);
         kept_note = format!("; knew {known}; cache: {n} snapshots, {size:.2} GB, {ms:.1} ms for the last");
     }
     let (n, passes) = (out.len() - 1, kept.iter().sum::<usize>());
