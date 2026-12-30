@@ -14,6 +14,7 @@ mod look;
 mod mock;
 mod model;
 mod pack;
+mod picks;
 mod quant;
 mod read;
 mod reference;
@@ -101,6 +102,9 @@ raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, 
 raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects that to cost drafts
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
+raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
+                                      which index blocks attention looks at after each of STARTS, token by token, and what
+                                      a cache for keys and values from RAM would have to fetch
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
 raiko lab [-g GPU] [-k limits|tile|attention|small|switch|load|copy|ram|slots|ties]
                                       experiments that need no model, see LAB.md
@@ -122,12 +126,12 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache" | "picks"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
-            let mut known = None;
+            let (mut known, mut out) = (None, None);
             let (mut most, mut profile, mut room, mut place) = (read::MOST, false, 0.0, Place::Ram);
             for o in rest.chunks(2) {
                 match o {
@@ -142,6 +146,7 @@ fn main() -> Result<()> {
                     ["-c", v] => context = v.parse().context("-c")?,
                     ["-r", v] => most = v.parse().context("-r")?,
                     ["--truth", v] => known = Some(*v),
+                    ["--out", v] => out = Some(*v),
                     ["--profile", v] => profile = *v == "yes",
                     ["-k", v] => keep = v.parse().context("-k")?,
                     ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
@@ -166,6 +171,14 @@ fn main() -> Result<()> {
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, place, (room * 1e9) as usize));
             if cmd == "cache" {
                 return check::cache(&mut e, spine.as_ref(), &prompts, place);
+            }
+            if cmd == "picks" {
+                let records = picks::record(&mut e, ids, &sizes, n)?;
+                if let Some(path) = out {
+                    picks::save(&records, path)?;
+                }
+                picks::report(&records);
+                return Ok(());
             }
             if cmd == "read" {
                 return prompts.iter().try_for_each(|p| check::read(&mut e, p));
@@ -302,6 +315,10 @@ fn main() -> Result<()> {
             let o = options(&m.gguf);
             look::ready(&format!("listening on http://{at}"));
             serve::serve(&mut write::Raiko { e, m: &m, spine, cache, sure }, &t, &listener, o, rules(&t)?)
+        }
+        ["picks", file] => {
+            picks::report(&picks::load(file)?);
+            Ok(())
         }
         ["prompt", path, ref files @ ..] => {
             let t = tokens::Tokens::new(&gguf::Gguf::open(path)?)?;
