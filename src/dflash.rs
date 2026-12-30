@@ -11,6 +11,7 @@ use rayon::prelude::*;
 
 use crate::model::{Model, N, VOCAB};
 use crate::reference::{dot, inv_rms, silu, top};
+use crate::sample::{Draft, Sampler};
 
 /// Layers whose mixer input it is given, one after each of the config's target_layer_ids.
 pub const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
@@ -77,20 +78,25 @@ impl DraftModel {
         Ok(all[token * RANK * 2..][..RANK * 2].chunks_exact(2).map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
     }
 
-    /// Goes through the candidates of each place from left to right and picks what fits best after the last pick.
-    /// `hidden` is each place's projection; gives the tokens and how sure it is of each.
-    pub fn select(&self, hidden: &[f32], candidates: &[Vec<(usize, f32)>], anchor: usize) -> Result<Vec<(usize, f32)>> {
-        let (mut before, mut picks) = (anchor, vec![]);
+    /// Goes through the candidates of each place from left to right and draws what fits after the last one drawn.
+    /// `hidden` is each place's projection. With `best` it always takes the likeliest.
+    pub fn select(&self, hidden: &[f32], candidates: &[Vec<(usize, f32)>], anchor: usize, sampler: &mut Sampler, best: bool) -> Result<Vec<Draft>> {
+        let (mut before, mut drafts) = (anchor, vec![]);
         for (hidden, candidates) in hidden.chunks_exact(RANK).zip(candidates) {
             let mut p = self.code("predecessor", before)?;
             p.iter_mut().zip(hidden).for_each(|(p, h)| *p *= h);
-            let scores = candidates.iter().map(|&(t, v)| Ok(v + dot(&self.code("successor", t)?, &p))).collect::<Result<Vec<_>>>()?;
-            let best = top(&scores, 1)[0];
-            let sum: f32 = scores.iter().map(|s| (s - scores[best]).exp()).sum();
-            before = candidates[best].0;
-            picks.push((before, 1.0 / sum));
+            let score = |&(t, v): &(usize, f32)| Ok((t, v + dot(&self.code("successor", t)?, &p)));
+            let scores = candidates.iter().map(score).collect::<Result<Vec<_>>>()?;
+            let at = Sampler { temperature: if sampler.temperature > 0.0 { sampler.temperature } else { 1.0 }, ..*sampler };
+            let mut odds = at.odds(&scores);
+            let likeliest = odds.iter().copied().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            if best || sampler.temperature <= 0.0 {
+                odds = vec![(likeliest.0, 1.0)];
+            }
+            before = sampler.draw(&odds);
+            drafts.push(Draft { token: before, odds, sure: likeliest.1 });
         }
-        Ok(picks)
+        Ok(drafts)
     }
 }
 
@@ -196,8 +202,8 @@ impl<'a> DraftReference<'a> {
         matmul(w("o_proj"), &o, HEADS * HD)
     }
 
-    /// The seven tokens it expects after `anchor`, the last real one, and how sure it is.
-    pub fn draft(&self, anchor: usize) -> Result<Vec<(usize, f32)>> {
+    /// The seven tokens it expects after `anchor`, the last real one.
+    pub fn draft(&self, anchor: usize) -> Result<Vec<Draft>> {
         let embed = self.m.gguf.tensor("token_embd.weight")?;
         let mut h = vec![0.0; BLOCK * N];
         for (i, h) in h.chunks_exact_mut(N).enumerate() {
@@ -229,6 +235,6 @@ impl<'a> DraftReference<'a> {
             let logits = head.matvec_rows(output, 0, VOCAB, x);
             top(&logits, PICKS).into_iter().map(|i| (i, logits[i])).collect()
         };
-        self.file.select(&hidden, &x.chunks_exact(N).map(pick).collect::<Vec<_>>(), anchor)
+        self.file.select(&hidden, &x.chunks_exact(N).map(pick).collect::<Vec<_>>(), anchor, &mut Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 }, true)
     }
 }

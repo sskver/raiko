@@ -9,6 +9,7 @@ mod model;
 mod pack;
 mod quant;
 mod reference;
+mod sample;
 
 use std::cell::Cell;
 use std::fs::File;
@@ -22,14 +23,16 @@ use draft::Drafter;
 use engine::Engine;
 use gpu::Gpu;
 use model::Model;
+use sample::Sampler;
 use reference::Reference;
 
 const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
-raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU]
-                                      greedy text on the GPU; DRAFTER: a DFlash 2 model.safetensors;
-                                      SURE: how likely a draft must be right to be tried
+raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P] [--top-k K] [--seed S]
+               [--drafts drawn|likeliest] [--endless yes]
+                                      text on the GPU, for one or more prompts (IDS:IDS); DRAFTER: a DFlash 2
+                                      model.safetensors; SURE: how likely a draft must be right to be tried
 raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
@@ -52,18 +55,28 @@ fn main() -> Result<()> {
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
         [cmd @ ("run" | "check" | "undo"), path, ids, ref rest @ ..] => {
-            let (mut n, mut gpu, mut sizes, mut drafter, mut sure) = (64, 0, vec![1, 3, 8], None, 0.35);
+            let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
+            let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
+            let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
+                    ["--temp", v] => sampler.temperature = v.parse().context("--temp")?,
+                    ["--top-p", v] => sampler.top_p = v.parse().context("--top-p")?,
+                    ["--top-k", v] => sampler.top_k = v.parse().context("--top-k")?,
+                    ["--seed", v] => sampler.seed = v.parse().context("--seed")?,
+                    ["--drafts", v @ ("drawn" | "likeliest")] => likeliest = *v == "likeliest",
+                    ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = v.parse().context("-s")?,
                     ["-t", v] => sizes = numbers(v)?,
                     _ => bail!("{USAGE}"),
                 }
             }
-            let (m, ids) = (Model::open(path)?, numbers(ids)?);
+            let m = Model::open(path)?;
+            let prompts = ids.split(':').map(numbers).collect::<Result<Vec<_>>>()?;
+            let ids = &prompts[0];
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m)?;
@@ -71,15 +84,23 @@ fn main() -> Result<()> {
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
             if cmd == "undo" {
-                return check::undo(&mut e, &ids);
+                return check::undo(&mut e, ids);
             }
             if cmd == "run" {
-                return generate(&mut e, &ids, n, sure, drafter);
+                let mut o = Options { n, sampler, sure, likeliest, endless };
+                let (mut tokens, mut time) = (0, 0.0);
+                for prompt in &prompts {
+                    let (n, t) = generate(&mut e, &m, prompt, &mut o, &mut drafter)?;
+                    tokens += n;
+                    time += t;
+                }
+                eprintln!("all: wrote {tokens} at {:.1} tok/s", tokens as f64 / time);
+                return Ok(());
             }
             if let (Some(gpu), Some(file)) = (&mut drafter, &file) {
-                return check::drafts(&mut e, gpu, &mut DraftReference::new(file, &m)?, &ids, &sizes);
+                return check::drafts(&mut e, gpu, &mut DraftReference::new(file, &m)?, ids, &sizes);
             }
-            check::run(&mut e, &m, &ids, &sizes)
+            check::run(&mut e, &m, ids, &sizes)
         }
         ["bench", path, ref rest @ ..] => {
             let (mut gpu, mut only, mut other) = (0, None, None);
@@ -101,53 +122,76 @@ fn numbers(s: &str) -> Result<Vec<usize>> {
     s.split(',').map(|t| t.trim().parse().with_context(|| format!("not a number: {t:?}"))).collect()
 }
 
-/// Greedy text, with drafts if there is a drafter.
-fn generate(e: &mut Engine, prompt: &[usize], n: usize, sure: f32, mut drafter: Option<Drafter>) -> Result<()> {
+struct Options {
+    n: usize,
+    sampler: Sampler,
+    /// how likely all drafts up to one must be right for it to be tried
+    sure: f32,
+    /// draft the likeliest tokens instead of drawing them
+    likeliest: bool,
+    /// go on after the end of the text
+    endless: bool,
+}
+
+fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafter: &mut Option<Drafter>) -> Result<(usize, f64)> {
+    let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
+    let picks = o.sampler.top_k.max(1);
+    e.reset()?;
     let start = Instant::now();
+    if let Some(d) = drafter {
+        d.reset();
+    }
     for t in prompt.chunks(engine::MAXT) {
         e.forward(t, 1, None, None)?;
-        if let Some(d) = &mut drafter {
+        if let Some(d) = drafter {
             d.context(e, t.len())?;
         }
     }
+    let first = o.sampler.target(&e.top(1, picks)?[0]);
+    let mut out = vec![o.sampler.draw(&first)];
     let read = start.elapsed().as_secs_f64();
-    let mut out = vec![e.top(1, 1)?[0][0].0];
-    let (mut passes, mut kept, mut spent) = (0, vec![0; engine::MAXT], 0.0);
-    let (mut drafting, mut drafted) = (0.0, 0);
-    while out.len() < n {
-        let start = Instant::now();
-        let mut tokens = vec![out[out.len() - 1]];
-        if let Some(d) = &drafter {
-            // as long as all of them are likely enough to be right
+
+    let start = Instant::now();
+    let (mut kept, mut drafting, mut drafted) = (vec![0; engine::MAXT], 0.0, 0);
+    while out.len() < o.n && (o.endless || !out.contains(&end)) {
+        let pass = Instant::now();
+        let anchor = out[out.len() - 1];
+        let mut drafts = vec![];
+        if let Some(d) = drafter {
+            drafts = d.draft(e, anchor, &mut o.sampler, o.likeliest)?;
+            // this must not look at what was drawn, or the drafts would change the odds
             let mut chance = 1.0;
-            let likely = |d: &&(usize, f32)| {
-                chance *= d.1;
-                chance >= sure
+            let likely = |d: &&sample::Draft| {
+                chance *= d.sure;
+                chance >= o.sure
             };
-            tokens.extend(d.draft(e, tokens[0])?.iter().take_while(likely).map(|d| d.0));
-            drafting += start.elapsed().as_secs_f64();
+            drafts.truncate(drafts.iter().take_while(likely).count());
+            drafting += pass.elapsed().as_secs_f64();
         }
+        let tokens: Vec<usize> = std::iter::once(anchor).chain(drafts.iter().map(|d| d.token)).collect();
         e.forward(&tokens, tokens.len(), None, None)?;
-        let best = e.top(tokens.len(), 1)?;
-        let right = tokens[1..].iter().zip(&best).take_while(|(t, b)| **t == b[0].0).count();
-        e.keep(right + 1);
-        out.extend(best[..=right].iter().map(|b| b[0].0));
-        if let Some(d) = &mut drafter {
-            d.context(e, right + 1)?;
+        let rows: Vec<_> = e.top(tokens.len(), picks)?.iter().map(|best| o.sampler.target(best)).collect();
+        let new = o.sampler.verify(&drafts, &rows);
+        e.keep(new.len());
+        if let Some(d) = drafter {
+            d.context(e, new.len())?;
         }
-        spent += start.elapsed().as_secs_f64();
-        drafted += tokens.len() - 1;
-        passes += 1;
-        kept[right] += 1;
+        drafted += drafts.len();
+        kept[new.len() - 1] += 1;
+        out.extend(new);
+    }
+    let wrote = start.elapsed().as_secs_f64();
+    let (n, passes) = (out.len() - 1, kept.iter().sum::<usize>());
+    if !o.endless {
+        out.truncate(out.iter().position(|t| *t == end).map_or(out.len(), |i| i + 1));
     }
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
-    eprintln!("read {} tokens at {:.0} tok/s", prompt.len(), prompt.len() as f64 / read);
+    eprintln!("read {} at {:.0} tok/s; wrote {n} at {:.1} tok/s", prompt.len(), prompt.len() as f64 / read, n as f64 / wrote);
     eprintln!(
-        "wrote {} in {passes} passes, {:.2} a pass, {:.1} ms each: {:.1} tok/s",
-        out.len() - 1, (out.len() - 1) as f64 / passes as f64, spent * 1e3 / passes as f64, (out.len() - 1) as f64 / spent
+        "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
+        wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
     );
-    eprintln!("{drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}", drafting * 1e3 / passes as f64);
-    Ok(())
+    Ok((n, wrote))
 }
 
 fn argmax(v: &[f32]) -> usize {

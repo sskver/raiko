@@ -10,6 +10,7 @@ use crate::draft::Drafter;
 use crate::engine::{Engine, MAXT};
 use crate::model::*;
 use crate::reference::Reference;
+use crate::sample::{Draft, Sampler};
 
 const NAMES: [&str; 6] = ["mixer_in", "mixer_out", "ffn_in", "ffn_out", "final", "experts"];
 const FFN_OUT: usize = 3;
@@ -127,7 +128,9 @@ pub fn drafts(engine: &mut Engine, gpu: &mut Drafter, cpu: &mut DraftReference, 
         let next = engine.top(1, 1)?[0][0].0;
         gpu.context(engine, t)?;
         cpu.context(&engine.taps(t)?);
-        let (a, b) = (gpu.draft(engine, next)?, cpu.draft(next)?);
+        let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 };
+        let pairs = |d: Vec<Draft>| d.iter().map(|d| (d.token, d.sure)).collect::<Vec<_>>();
+        let (a, b) = (pairs(gpu.draft(engine, next, &mut sampler, true)?), pairs(cpu.draft(next)?));
         all += b.len();
         for (a, b) in a.iter().zip(&b).take_while(|(a, b)| a.0 == b.0) {
             same += 1;

@@ -7,6 +7,7 @@ use crate::engine::{Engine, MAXT, PTX};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::{Model, N};
 use crate::pack::quantize_q8;
+use crate::sample::{Draft, Sampler};
 
 const HIDDEN: usize = 3 * N;
 const DYNAMIC: usize = 4 * GROUPS;
@@ -195,8 +196,13 @@ impl<'a> Drafter<'a> {
         Ok(())
     }
 
-    /// The seven tokens it expects after `anchor`, the last real one, and how sure it is.
-    pub fn draft(&self, e: &Engine, anchor: usize) -> Result<Vec<(usize, f32)>> {
+    /// Forgets all tokens.
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    /// Seven tokens for after `anchor`, the last real one.
+    pub fn draft(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
         let (k, w) = (&self.k, &self.w);
         let embed = self.m.gguf.tensor("token_embd.weight")?;
         let mut h = vec![0.0; BLOCK * N];
@@ -243,6 +249,6 @@ impl<'a> Drafter<'a> {
             e.head(xq, xs, t)?;
         }
         let best = e.top(BLOCK - 1, PICKS)?;
-        self.file.select(&w.hidden.read_f32((BLOCK - 1) * RANK)?, &best, anchor)
+        self.file.select(&w.hidden.read_f32((BLOCK - 1) * RANK)?, &best, anchor, sampler, likeliest)
     }
 }
