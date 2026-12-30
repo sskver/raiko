@@ -23,6 +23,8 @@ pub struct Job {
     pub known: Option<usize>,
     /// how many thoughts were written, for as long as they go on
     pub thoughts: Option<usize>,
+    /// how many the request allows, if it says so
+    pub budget: Option<usize>,
 }
 
 pub struct Rules {
@@ -67,7 +69,7 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
         // when reading began and what was known then, and when the first token was there, and the last
         let (mut reads, mut writes, mut last) = (None, None, start);
         let (mut wrote, mut moved, mut paused, mut closed) = (Vec::<usize>::new(), false, false, false);
-        let limit = rules.thoughts(job.whole);
+        let limit = rules.thoughts(job.whole).min(job.budget.unwrap_or(usize::MAX));
         let result = writer.write(job.ask.clone(), &mut |news| {
             fresh.extend(queue.try_iter());
             let (news, may_wait) = match news {
@@ -192,11 +194,14 @@ mod tests {
     }
     /// The same if thoughts, that go on until ANSWER, may take `thoughts` tokens.
     fn thinking(prompts: &[(Vec<usize>, usize)], turn: u64, parallel: usize, thoughts: usize) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+        allowed(prompts, turn, parallel, thoughts, None)
+    }
+    fn allowed(prompts: &[(Vec<usize>, usize)], turn: u64, parallel: usize, thoughts: usize, budget: Option<usize>) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
         let (jobs, queue) = channel();
         let hear: Vec<_> = prompts.iter().map(|(prompt, most)| {
             let (news, hears) = channel();
             let sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 };
-            jobs.send(Job { ask: Ask { prompt: prompt.clone(), most: *most, sampler }, news, whole: *most, known: None, thoughts: Some(0) }).unwrap();
+            jobs.send(Job { ask: Ask { prompt: prompt.clone(), most: *most, sampler }, news, whole: *most, known: None, thoughts: Some(0), budget }).unwrap();
             hears
         }).collect();
         drop(jobs);
@@ -252,6 +257,10 @@ mod tests {
         }
         // over with the token that reaches the limit, and never came to an answer: nothing to add
         assert_eq!(thinking(&[(vec![500, 4], 999)], 0, 1, 4).0[0], down(4, 0));
+        // the lower limit counts, the request's or ours, and the request's also if we have none
+        for (ours, budget, cut) in [(20, 10, 10), (10, 20, 10), (0, 10, 10)] {
+            assert_eq!(allowed(&prompts[..1], 1, 1, ours, Some(budget)).0[0], [down(60, 60 - cut), CLOSING.to_vec(), down(5, 0)].concat());
+        }
         let rules = |thoughts: usize| Rules { turn: Duration::ZERO, parallel: 1, end: END, thoughts, ends: [ANSWER; 2], closing: vec![1; 15] };
         // the limit, the room for an answer, too little to divide, and no limit
         assert_eq!([(28000, 64000), (28000, 32000), (28000, 200), (0, 32000)].map(|(n, most)| rules(n).thoughts(most)), [28000, 24000, usize::MAX, usize::MAX]);

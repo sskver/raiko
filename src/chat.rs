@@ -48,6 +48,8 @@ pub struct Request {
     pub asked: Option<String>,
     pub model: String,
     pub stream: bool,
+    /// the most tokens it wants to have thought
+    pub budget: Option<usize>,
     pub most: Option<usize>,
     pub stop: Vec<String>,
     pub temperature: Option<f32>,
@@ -134,6 +136,10 @@ impl Request {
             asked: r["output_config"]["effort"].as_str().filter(|_| effort(r).is_ok_and(|e| e != "off")).map(String::from),
             model: r["model"].as_str().unwrap_or("raiko").to_string(),
             stream: r["stream"].as_bool().unwrap_or(false),
+            budget: match &r["thinking"]["budget_tokens"] {
+                Value::Null => None,
+                v => Some(v.as_u64().context("thinking.budget_tokens has to be a whole number")? as usize),
+            },
             most: number("max_tokens")?.map(|n| n as usize),
             stop: list("stop_sequences")?.iter().filter_map(|s| s.as_str()).filter(|s| !s.is_empty()).map(String::from).collect(),
             temperature: number("temperature")?.map(|n| n as f32),

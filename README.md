@@ -42,7 +42,7 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 | `--effort` | how much the model thinks if a request does not say, or says `medium`, which the model does not have: `low`, `high` or `xhigh` | high |
 | `--turn` | seconds: with several requests at once, each is written for so long, then the next. 0 writes each to its end | 0 |
 | `--parallel` | how many take turns, others wait | 4 |
-| `--thoughts` | ends the model's thoughts after so many tokens, or after three quarters of `max_tokens`, so that an answer follows. 0 never does | 28000 |
+| `--thoughts` | ends the model's thoughts after so many tokens, or after three quarters of `max_tokens`, so that an answer follows. 0 never does. A request's `budget_tokens` counts if it is less | 28000 |
 | `--stats yes` | passes, drafts and the cache, for each answer | |
 | `--mock yes` | a pretend model, to try the server without a GPU | |
 
