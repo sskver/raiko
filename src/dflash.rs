@@ -2,16 +2,15 @@
 //! authors' own code (github.com/z-lab/dflash, MIT) and the config of RadixArk/Qwen4-35B-A3B-Dflash2.
 
 use std::collections::HashMap;
-use std::fs::File;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use half::bf16;
-use memmap2::Mmap;
 use rayon::prelude::*;
 
 use crate::model::{Model, N, VOCAB};
 use crate::reference::{dot, inv_rms, silu, top};
 use crate::sample::{Draft, Sampler};
+use crate::tensors::Tensors;
 
 /// Layers whose mixer input it is given, one after each of the config's target_layer_ids.
 pub const TAPS: [usize; DRAFT_TAPS] = [20, 24, 28, 32, 36];
@@ -27,29 +26,11 @@ const EPS: f32 = 1e-6;
 pub const THETA: f32 = 1e7;
 
 /// The safetensors file, everything in bf16.
-pub struct DraftModel {
-    map: Mmap,
-    /// where its values start, and how many there are
-    tensors: HashMap<String, (usize, usize)>,
-}
+pub struct DraftModel(Tensors);
 
 impl DraftModel {
     pub fn open(path: &str) -> Result<Self> {
-        let file = File::open(path).with_context(|| path.to_string())?;
-        // SAFETY: nobody changes a model file while we run
-        let map = unsafe { Mmap::map(&file)? };
-        let size = map.first_chunk().map(|n| u64::from_le_bytes(*n) as usize).context("an empty file")?;
-        let head = map.get(8..8 + size).context("the drafter's header is cut off")?;
-        let head: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(head)?;
-        let mut tensors = HashMap::new();
-        for (name, t) in head.iter().filter(|(name, _)| *name != "__metadata__") {
-            ensure!(t["dtype"] == "BF16", "{name} is {}, not BF16", t["dtype"]);
-            let at = |i: usize| t["data_offsets"][i].as_u64().map(|v| v as usize + 8 + size).context("a tensor without a place");
-            let (from, to) = (at(0)?, at(1)?);
-            ensure!(from <= to && to <= map.len(), "{name} is cut off");
-            tensors.insert(name.clone(), (from, (to - from) / 2));
-        }
-        let m = Self { map, tensors };
+        let m = Self(Tensors::open(path)?);
         for (name, n) in [
             ("fc.weight", N * N * TAPS.len()),
             ("candidate_selector.predecessor_codebook", VOCAB * RANK),
@@ -62,11 +43,10 @@ impl DraftModel {
         Ok(m)
     }
     pub fn raw(&self, name: &str) -> Result<&[u8]> {
-        let (at, n) = self.tensors.get(name).with_context(|| format!("the drafter has no {name}"))?;
-        Ok(&self.map[*at..at + n * 2])
+        self.0.raw(name)
     }
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
-        Ok(self.raw(name)?.par_chunks_exact(2).map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
+        self.0.floats(name)
     }
 
     /// Goes through the candidates of each place from left to right and draws what fits after the last one drawn.
@@ -96,7 +76,7 @@ impl DraftModel {
 }
 
 /// RMS norm of every row, as long as `weight`.
-fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
+pub fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
     let row = |x: &[f32]| {
         let r = inv_rms(x, EPS);
         x.iter().zip(weight).map(|(x, w)| x * w * r).collect::<Vec<_>>()
@@ -105,7 +85,7 @@ fn norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
 }
 
 /// Every row of x times a matrix.
-fn matmul(w: &[f32], x: &[f32], width: usize) -> Vec<f32> {
+pub fn matmul(w: &[f32], x: &[f32], width: usize) -> Vec<f32> {
     let (rows, t) = (w.len() / width, x.len() / width);
     let mut y = vec![0.0; rows * t];
     let by_row: Vec<Vec<f32>> = w.par_chunks_exact(width).with_min_len(16).map(|w| x.chunks_exact(width).map(|x| dot(w, x)).collect()).collect();
@@ -125,7 +105,7 @@ fn rotate(x: &mut [f32], position: usize) {
 }
 
 /// Each row and the one before it, weighted: `base` a value and tap, `dynamic` [row][..] a group and tap.
-fn convolve(x: &[f32], dynamic: &[f32], from: usize, base: &[f32]) -> Vec<f32> {
+pub fn convolve(x: &[f32], dynamic: &[f32], from: usize, base: &[f32]) -> Vec<f32> {
     let value = |i: usize| {
         let (row, c) = (i / N, i % N);
         let tap = |tap: usize| base[tap * N + c] + dynamic[row * 4 * GROUPS + from + tap * GROUPS + c / GROUP];
@@ -145,7 +125,7 @@ pub struct DraftReference<'a> {
 
 impl<'a> DraftReference<'a> {
     pub fn new(file: &'a DraftModel, m: &'a Model) -> Result<Self> {
-        let names = file.tensors.keys().filter(|n| !n.contains("codebook"));
+        let names = file.0.names().filter(|n| !n.contains("codebook"));
         let w = names.map(|n| Ok((n.clone(), file.floats(n)?))).collect::<Result<_>>()?;
         Ok(Self { file, m, w, kv: vec![Default::default(); LAYERS] })
     }

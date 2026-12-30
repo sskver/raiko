@@ -240,24 +240,26 @@ DSpine2 read raiko's own states, with all that int8 and Q4 do to them.
 
 | tokens a pass with all 7 drafts | places, texts | incoai | DSpine2 | | 90% of resampled texts |
 |---|---|---|---|---|---|
-| agent prompts with tools | 402, 12 | 4.02 | **4.80** | +19% | +7 .. +35 |
-| after 16K tokens | 189, 4 | 4.45 | **5.21** | +17% | +13 .. +22 |
-| after 60K tokens | 60, 2 | 4.21 | **5.27** | +25% | two texts only |
-| editing files | 150, 3 | 5.74 | **6.93** | +21% | +8 .. +41 |
-| chat | 240, 6 | **3.36** | 3.09 | -8% | -12 .. -4 |
+| agent prompts with tools | 402, 12 | 4.02 | **5.23** | +30% | +19 .. +44 |
+| after 16K tokens | 189, 4 | 4.45 | **5.37** | +21% | +16 .. +26 |
+| after 60K tokens | 60, 2 | 4.21 | **5.64** | +34% | two texts only |
+| editing files | 150, 3 | 5.74 | **7.13** | +24% | +9 .. +50 |
+| chat, thinking | 240, 6 | 3.36 | **3.49** | +4% | +2 .. +6 |
+| chat, not thinking | 240, 6 | 3.64 | **3.99** | +10% | +4 .. +15 |
+| chat after 5K tokens of chat, thinking | 200, 5 | 3.43 | 3.42 | 0% | -4 .. +3 |
+| the same, not thinking | 200, 5 | 3.45 | **3.81** | +10% | +6 .. +14 |
 
-Chat loses because it is chat, not because it is short: agent prompts of 414 to 592 tokens win too (8 texts, one of them loses
-a little), and
+The first run of this had DSpine2 lose chat by 8% and win agents by only 19%. The recurrent states were handed over in the order
+of a GGUF, where the value heads that share a key head are 16 apart; the authors have them next to each other. Nothing failed, it
+only drafted worse.
 
-| chat | places, texts | incoai | DSpine2 | |
-|---|---|---|---|---|
-| thinking | 240, 6 | 3.36 | 3.09 | -8% |
-| not thinking | 240, 6 | 3.64 | 3.43 | -6% |
-| thinking, after 5K tokens of chat | 200, 5 | 3.43 | 3.03 | -12% |
-| not thinking, after 5K tokens of chat | 200, 5 | 3.45 | 3.41 | -1% |
+A pass of 8 with drafting is about 17 ms, so on agent prompts DSpine2 may take 5 ms longer to draft than incoai before nothing is
+left of the gain, in thinking chat 0.6 ms. Editing gains less than it looks, as copied drafts already do much of that.
 
-A pass of 8 with drafting is about 17 ms, so on agent prompts DSpine2 may take 3 ms longer to draft than incoai before nothing is
-left of the gain. Editing gains less than it looks, as copied drafts already do much of that.
+**The port, first step** (src/dspine.rs, `raiko spine`): all of it in plain Rust on the CPU, against the authors' MLX code in f32 on
+three saved places (692, 2,433 and 16,122 tokens). All 21 drafts are the same, and none of the 53 steps in between is off by more
+than 7e-6. With the heads in the wrong order one step is off by 100%, and the seven drafts are still the same: look at the steps.
+MLX multiplies in TF32 on the 5080 unless MLX_ENABLE_TF32=0, which looks like an error of 1e-4.
 
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the

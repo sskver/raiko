@@ -15,3 +15,6 @@ unpack weights beside warps that multiply, with two stages of shared memory betw
 
 kernels/chunks.rs uses an idea of NInfer Volta (https://github.com/azg-dev/ninfer-volta, Apache License 2.0): taking the
 recurrent state through 64 tokens at a time on the tensor cores. None of its code is here.
+
+src/dspine.rs follows the code of DSpine (https://github.com/Tencent/DSpine, Apache License 2.0) for the drafter DSpine 2, and is
+checked against it. None of its code is here.

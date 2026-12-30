@@ -4,6 +4,7 @@ mod check;
 mod copy;
 mod dflash;
 mod draft;
+mod dspine;
 mod engine;
 mod gguf;
 mod gpu;
@@ -14,6 +15,7 @@ mod quant;
 mod read;
 mod reference;
 mod sample;
+mod tensors;
 #[path = "../kernels/shape.rs"]
 mod shape;
 
@@ -62,6 +64,7 @@ raiko pairs MODEL IDS, raiko chunks MODEL IDS
 raiko passes MODEL IDS                what the passes that write text spend their time on
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
+raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on the CPU, with what its authors' code makes of saved inputs
 raiko lab [-g GPU] [-k limits|tile|attention|small|copy]        experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
@@ -177,6 +180,11 @@ fn main() -> Result<()> {
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             check::all(&mut e, &m, &mut drafter, file.as_ref(), known)
+        }
+        ["spine", path, file, ref cases @ ..] => {
+            let m = Model::open(path)?;
+            let spine = dspine::SpineReference::new(&tensors::Tensors::open(file)?, &m)?;
+            cases.iter().try_for_each(|case| dspine::compare(&spine, case))
         }
         ["truth", path, ids, file, ref rest @ ..] => {
             let (mut n, mut keep, mut noise) = (usize::MAX, model::KEEP, 0.0);

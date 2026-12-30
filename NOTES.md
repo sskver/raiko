@@ -20,6 +20,8 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - Time the parts apart before choosing what to fix. Our guesses, and the other Claude's, were often wrong.
 - A kernel cut short loses the loads that nothing uses any more. Make it use them, or the next part gets the blame.
 - `raiko passes` charges a copy to the kernel after it. Look at what comes before a kernel that seems slow.
+- Two layouts can differ in the order of heads alone. Nothing crashes, results are only a little worse. Compare every step with
+  the original, not just what comes out at the end.
 - Compare on the same tokens. Eight tokens further on, other experts are picked, and a pass takes 4% longer.
 - Look that the build worked: a failed one leaves the old program, which then compares as exactly equal.
 - `raiko bench` varies by about 6% from run to run. `raiko passes` agrees within 1%: let that decide.
