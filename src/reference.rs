@@ -67,6 +67,8 @@ pub struct Reference<'a> {
     layers: Vec<State>,
     ple_hist: Vec<f32>,
     pub tap: Option<Tap<'a>>,
+    /// index blocks attention looks at; the model wants KEEP
+    pub keep: usize,
 }
 
 impl<'a> Reference<'a> {
@@ -75,7 +77,7 @@ impl<'a> Reference<'a> {
             true => State::default(),
             false => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None }
+        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP }
     }
 
     /// The logits after one more token.
@@ -269,12 +271,12 @@ impl<'a> Reference<'a> {
             st.pooled.extend(mean);
         }
         let mut keep: Vec<usize> = (0..blocks).collect();
-        if blocks > KEEP {
+        if blocks > self.keep {
             let mut iq = self.matvec(self.m.layer(l, "indexer.q_proj.weight")?, x);
             let w = self.values(l, "indexer.q_norm.weight")?;
             iq.chunks_exact_mut(IXD).for_each(|h| self.norm_rope(h, &w, pos));
             let score = |b: &[f32]| iq.chunks_exact(IXD).map(|q| dot(q, b).max(0.0)).sum();
-            keep = top(&st.pooled.chunks_exact(IXD).map(score).collect::<Vec<f32>>(), KEEP);
+            keep = top(&st.pooled.chunks_exact(IXD).map(score).collect::<Vec<f32>>(), self.keep);
             keep.sort_unstable();
         }
         let cells: Vec<usize> = keep.iter().flat_map(|b| b * POOL..(b + 1) * POOL).chain(blocks * POOL..pos + 1).collect();

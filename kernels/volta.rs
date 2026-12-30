@@ -123,6 +123,28 @@ fn from_lane(v: f32, xor: u32) -> f32 {
     unsafe { asm!("shfl.sync.bfly.b32 {}, {}, {}, 31, -1;", out(reg32) r, in(reg32) v, in(reg32) xor, options(nostack)) };
     r
 }
+/// The sum over the lanes below this one, and over all of them.
+#[inline(always)]
+pub fn lanes_below(v: f32) -> (f32, f32) {
+    let lane = thread() as u32 % 32;
+    let (mut below, mut all) = (0.0, v);
+    let mut o = 1;
+    while o < 32 {
+        let other = from_lane(all, o);
+        below += if lane & o != 0 { other } else { 0.0 };
+        all += other;
+        o *= 2;
+    }
+    (below, all)
+}
+/// Adds 1 to a counter in shared memory, if `yes`.
+#[inline(always)]
+pub unsafe fn count_if(yes: bool, at: usize) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {}, 0;", "@yes red.shared.add.u32 [{}], 1;", "}}",
+            in(reg32) yes as u32, in(reg32) at as u32, options(nostack));
+    }
+}
 /// The sum over each group of `lanes` (a power of two) neighbouring lanes of the warp, in all of them.
 #[inline(always)]
 pub fn lane_sum(mut v: f32, lanes: usize) -> f32 {

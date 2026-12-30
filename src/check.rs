@@ -26,6 +26,7 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     type Seen = (Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>);
     let seen: RefCell<Vec<Seen>> = RefCell::new(vec![]);
     let mut r = Reference::new(m);
+    r.keep = engine.keep;
     r.tap = Some(Box::new(|name, l, v| {
         let mut seen = seen.borrow_mut();
         let Some((streams, results)) = seen.last_mut() else { return };
@@ -257,6 +258,7 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize]) -> Result<()> {
     let prompt = &prompt[..crate::read::pass(prompt.len())];
     let want = RefCell::new(vec![]);
     let mut r = Reference::new(m);
+    r.keep = engine.keep;
     r.tap = Some(Box::new(|name, _, v| {
         if name == "final" {
             want.borrow_mut().push(v.to_vec());

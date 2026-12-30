@@ -184,9 +184,10 @@ impl<'a> Drafter<'a> {
     pub fn context(&mut self, e: &Engine, n: usize) -> Result<()> {
         self.learn(e.taps_buffer().ptr, n, MAXT)
     }
-    /// The same for the engine's last long pass, of which it can only use the end.
-    pub fn context_long(&mut self, e: &Engine, n: usize) -> Result<()> {
-        let first = n.saturating_sub(RING);
+    /// The same for the engine's last long pass. `after`: tokens that will follow before the next draft; what those push
+    /// out of the window is left out.
+    pub fn context_long(&mut self, e: &Engine, n: usize, after: usize) -> Result<()> {
+        let first = (n + after).saturating_sub(RING).min(n);
         self.len += first;
         for i in (first..n).step_by(MAXT) {
             self.learn(e.long.1.taps.ptr + (i * N * 4) as u64, MAXT.min(n - i), MAXREAD)?;

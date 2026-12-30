@@ -32,8 +32,11 @@ raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
 raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P] [--top-k K] [--seed S]
                [--drafts drawn|likeliest] [--endless yes] [--slow yes]
-                                      text on the GPU, for one or more prompts (IDS:IDS); DRAFTER: a DFlash 2
+                                      text on the GPU, for one or more prompts (IDS:IDS, IDS: numbers
+                                      with commas, or @FILE); DRAFTER: a DFlash 2
                                       model.safetensors; SURE: how likely a draft must be right to be tried
+all of these on the GPU also take [-c CONTEXT], the tokens there is room for, and [-k BLOCKS], how many index
+blocks attention looks at (512; fewer only for tests)
 raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
@@ -61,7 +64,7 @@ fn main() -> Result<()> {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
-            let mut slow = false;
+            let (mut slow, mut context, mut keep) = (false, 131072, model::KEEP);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
@@ -72,6 +75,8 @@ fn main() -> Result<()> {
                     ["--top-k", v] => sampler.top_k = v.parse().context("--top-k")?,
                     ["--seed", v] => sampler.seed = v.parse().context("--seed")?,
                     ["--drafts", v @ ("drawn" | "likeliest")] => likeliest = *v == "likeliest",
+                    ["-c", v] => context = v.parse().context("-c")?,
+                    ["-k", v] => keep = v.parse().context("-k")?,
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = v.parse().context("-s")?,
@@ -84,7 +89,7 @@ fn main() -> Result<()> {
             let ids = &prompts[0];
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m)?;
+            let mut e = Engine::new(gpu.clone(), &m, context, keep)?;
             let file = drafter.map(DraftModel::open).transpose()?;
             let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
@@ -129,7 +134,11 @@ fn main() -> Result<()> {
     }
 }
 
+/// Numbers with commas between them, or @FILE with those.
 fn numbers(s: &str) -> Result<Vec<usize>> {
+    if let Some(path) = s.strip_prefix('@') {
+        return numbers(&std::fs::read_to_string(path).with_context(|| path.to_string())?);
+    }
     s.split(',').map(|t| t.trim().parse().with_context(|| format!("not a number: {t:?}"))).collect()
 }
 
@@ -160,7 +169,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
         if n > 0 {
             e.read(&left[..n], None)?;
             if let Some(d) = drafter {
-                d.context_long(e, n)?;
+                d.context_long(e, n, left.len() - n)?;
             }
             left = &left[n..];
         } else {

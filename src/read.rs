@@ -31,6 +31,7 @@ pub struct Kernels {
     pick: Kernel,
     exact: Kernel,
     recurrent: Kernel,
+    recurrent_out: Kernel,
     gather: Kernel,
 }
 
@@ -63,10 +64,13 @@ pub struct Work {
     index: Buffer,
     tasks: Buffer,
     pub taps: Buffer,
+    /// for ATTEND tokens: how each index block suits them, and the best ones
+    pub scores: Buffer,
+    pub list: Buffer,
 }
 
 impl Kernels {
-    pub fn new(gpu: &Gpu, small: &Module, large: &Module) -> Result<Self> {
+    pub fn new(gpu: &Gpu, large: &Module) -> Result<Self> {
         let tiles = gpu.module(PTX, Some(168))?;
         let k = |name: &str| large.kernel(name);
         Ok(Self {
@@ -79,14 +83,15 @@ impl Kernels {
             sum: k("read_sum")?,
             pick: k("read_pick")?,
             exact: k("exact_read")?,
-            recurrent: small.kernel("recurrent_read")?,
+            recurrent: k("recurrent_read")?,
+            recurrent_out: k("recurrent_out")?,
             gather: k("attention_gather_read")?,
         })
     }
 }
 
 impl Work {
-    pub fn new(gpu: &Gpu) -> Result<Self> {
+    pub fn new(gpu: &Gpu, context: usize, keep: usize) -> Result<Self> {
         let floats = |n: usize| gpu.zeros(n * MAXREAD * 4);
         let halves = |n: usize| gpu.zeros(n * MAXREAD * 2);
         // a task for each expert and TILE tokens
@@ -116,6 +121,8 @@ impl Work {
             index: floats(TOPK)?,
             tasks: gpu.zeros(tasks * 12)?,
             taps: floats(TAPS.len() * N)?,
+            scores: gpu.alloc(ATTEND * context / POOL * 4)?,
+            list: gpu.alloc(ATTEND * keep * 4)?,
         })
     }
 }
@@ -203,10 +210,13 @@ impl Engine<'_> {
                 self.dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
                 self.tile(&[gq.ptr, 0, gs.ptr, 0], 8, N, GATE_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.low.ptr)?;
-                let mut args = [&s.rows, &s.low, conv, a, dt, norm, history, state, &s.h, log].map(|b| b.ptr).to_vec();
+                let mut args = [&s.rows, &s.low, conv, a, dt, history, state, &s.q, log].map(|b| b.ptr).to_vec();
                 args.extend([self.logged as u64, pos as u64, t as u64]);
                 // SAFETY: recurrent.rs's parameters
-                unsafe { k.recurrent.launch(NVH, (1024, 1), MAXT * (3 * HS * 4 + 3 * HS / 8 + HS * 4 + 128), &args)? };
+                unsafe {
+                    k.recurrent.launch(NVH * 2, (512, 1), MAXT * (2 * HS + HS / 2) * 33 / 8, &args)?;
+                    k.recurrent_out.launch(t * NVH / 2, (256, 1), 32, &[&s.q, &s.rows, norm, &s.h].map(|b| b.ptr))?
+                };
                 self.dense(output, NVH * HS, N, t, &s.h, &s.last)
             }
             Mixer::Attention { input, output, index, norms, k: keys, v: values, raw, pooled } => {
@@ -222,7 +232,8 @@ impl Engine<'_> {
                     for first in (0..t).step_by(ATTEND) {
                         let n = ATTEND.min(t - first);
                         let q = s.q.ptr + (first * NQH * HD * 4) as u64;
-                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, (pos + first) as u64];
+                        self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled)?;
+                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64];
                         self.k.attend.launch(n * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                         let input = s.rows.ptr + (first * ATTENTION_ROWS * 4) as u64;
                         let y = s.h.ptr + (first * NQH * HD * 2) as u64;
@@ -269,7 +280,7 @@ impl Engine<'_> {
     pub fn read(&mut self, tokens: &[usize], mut tap: Option<Tap>) -> Result<()> {
         let t = tokens.len();
         ensure!(t > 0 && pass(t) == t, "{t} tokens in one long pass");
-        ensure!(self.tokens.len() + t <= CONTEXT, "raiko only does {CONTEXT} tokens for now");
+        ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         let mut all = self.tokens.clone();
         let (mut embed, mut words) = (vec![0.0; t * N], Vec::with_capacity(t * N));
         for (&token, e) in tokens.iter().zip(embed.chunks_exact_mut(N)) {

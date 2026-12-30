@@ -149,79 +149,143 @@ unsafe fn store_state(state: *mut f32, h: usize, s: &[[f32; 4]; 4]) {
     }
 }
 
-/// Many tokens in one launch, 8 at a time. The state is stored at the end, and nothing of it can be taken back.
+/// Many tokens in one launch, 8 at a time. The state is stored at the end, and nothing of it can be taken back. Two
+/// blocks of 512 threads share a head, 64 columns each, so a thread has the registers to keep the key it needs twice:
+/// shared memory is the limit here. y is not normed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn recurrent_read(
     input: *const f32,  // [tokens][INPUT]
     gates: *const f32,  // [tokens][128]: beta, alpha, nothing
-    conv: *const f32, a: *const f32, dt: *const f32, norm: *const f32, history: *mut f32, state: *mut f32,
-    y: *mut u16, // f16 [tokens][VALUES * S]
+    conv: *const f32, a: *const f32, dt: *const f32, history: *mut f32, state: *mut f32,
+    y: *mut f32, // [tokens][VALUES * S]
     log: *const f32, kept: u32, position: u32, tokens: u32,
 ) {
     const T: usize = 8;
+    const PART: usize = 512; // threads
+    const COLUMNS: usize = PART / 8;
+    const OWN: usize = 2 * S + COLUMNS; // a token's q, k and the block's part of v
     unsafe {
-        let (t, h, tokens) = (thread(), block(), tokens as usize);
+        let (t, h, side, tokens, position) = (thread(), block() / 2, block() % 2, tokens as usize, position as usize);
         let qkv = shared();
-        let squares = qkv + T * 3 * S * 4;
-        let out = squares + T * 3 * S / 8;
-        let at = Shared { qkv, squares, out, out_squares: out + T * S * 4 };
-        let mut s = load_state(state, log, kept as usize, h);
+        let squares = qkv + T * OWN * 4;
+        let (column, part) = (side * COLUMNS + t / 8, t % 8);
+        let at = state.add((h * S + column) * S + part * 16);
+        let mut s = [[0f32; 4]; 4];
+        let mut i = 0;
+        while i < 4 {
+            s[i] = read4(at.add(i * 4));
+            i += 1;
+        }
+        let mut k = 0;
+        while k < kept as usize {
+            let log = log.add((k * VALUES + h) * LOG);
+            let (delta, keep) = (read(log.add(S + column)), read(log.add(2 * S)));
+            let mut i = 0;
+            while i < 4 {
+                let key = read4(log.add(part * 16 + i * 4));
+                let mut j = 0;
+                while j < 4 {
+                    s[i][j] = fma(key[j], delta, s[i][j] * keep);
+                    j += 1;
+                }
+                i += 1;
+            }
+            k += 1;
+        }
         let (a, dt) = (load_f32(a.add(h)), load_f32(dt.add(h)));
 
         let mut first = 0;
         while first < tokens {
-            let (mut p, passes) = (0, times(T * 3 * S / THREADS));
+            let (mut p, passes) = (0, times(T * OWN / PART));
             while p < passes {
-                let e = p * THREADS + t;
-                let (k, i) = (first + e / (3 * S), e % (3 * S));
+                let e = p * PART + t;
+                let (k, i) = (first + e / OWN, e % OWN);
                 let live = k < tokens;
                 let k = if live { k } else { 0 };
                 let channel = match i / S {
-                    0 => h % KEYS * S,
-                    1 => (KEYS + h % KEYS) * S,
-                    _ => (2 * KEYS + h) * S,
-                } + i % S;
+                    0 => h % KEYS * S + i,
+                    1 => (KEYS + h % KEYS) * S + i - S,
+                    _ => (2 * KEYS + h) * S + side * COLUMNS + i - 2 * S,
+                };
                 let (mut sum, mut j, mut now) = (0.0, 0, 0.0);
                 while j < 4 {
-                    let old = history.add((position as usize + RING + k + j - 3) % RING * CHANNELS + channel);
+                    let old = history.add((position + RING + k + j - 3) % RING * CHANNELS + channel);
                     let new = input.wrapping_add((k + j).wrapping_sub(3).wrapping_mul(INPUT).wrapping_add(channel));
                     now = read(if k + j >= 3 { new } else { old });
                     sum = fma(load_f32(conv.add(channel * 4 + j)), now, sum);
                     j += 1;
                 }
                 // only the last three tokens matter later; the first ones' history is still being read
-                let last = live && k + 3 >= tokens && (i >= 2 * S || h < KEYS);
-                store_if(last, history.add((position as usize + k) % RING * CHANNELS + channel), now);
+                let last = live && k + 3 >= tokens && (i >= 2 * S || h < KEYS && side == 0);
+                store_if(last, history.add((position + k) % RING * CHANNELS + channel), now);
                 let v = silu(sum);
                 put_f32(qkv + e * 4, v);
                 put_f32(squares + e / 32 * 4, lane_sum(v * v, 32));
                 p += 1;
             }
             barrier();
-            let left = tokens - first;
-            let count = if left < T { left } else { T };
-            let mut k = 0;
-            while k < count {
-                let gate = gates.add((first + k) * 128 + h);
-                step(&mut s, at, k, sigmoid(load_f32(gate)), keep_factor(load_f32(gate.add(VALUES)) + dt, a));
-                k += 1;
+            let end = if first + T < tokens { first + T } else { tokens };
+            let mut token = first;
+            while token < end {
+                let k = token - first;
+                let nq = inverse_sqrt(four(squares + k * (OWN / 8)) + 1e-6);
+                let nk = inverse_sqrt(four(squares + k * (OWN / 8) + 16) + 1e-6);
+                let gate = gates.add(token * 128 + h);
+                let (beta, keep) = (sigmoid(load_f32(gate)), keep_factor(load_f32(gate.add(VALUES)) + dt, a));
+                let at = qkv + (k * OWN + part * 16) * 4;
+                let mut key = [[0f32; 4]; 4];
+                let (mut old, mut i) = (0.0, 0);
+                while i < 4 {
+                    key[i] = get4_f32(at + S * 4 + i * 16);
+                    let mut j = 0;
+                    while j < 4 {
+                        s[i][j] *= keep;
+                        old = fma(s[i][j], key[i][j], old);
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                let v = get_f32(qkv + (k * OWN + 2 * S + t / 8) * 4);
+                let delta = (v - lane_sum(old, 8) * nk) * beta * nk;
+                let (mut o, mut i) = (0.0, 0);
+                while i < 4 {
+                    let q = get4_f32(at + i * 16);
+                    let mut j = 0;
+                    while j < 4 {
+                        s[i][j] = fma(key[i][j], delta, s[i][j]);
+                        o = fma(s[i][j], q[j], o);
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                const ROOT: f32 = 0.088_388_35; // 1 / sqrt(S)
+                store_if(part == 0, y.add((token * VALUES + h) * S + column), lane_sum(o, 8) * nq * ROOT);
+                token += 1;
             }
-            barrier();
-            let (k, c) = (t / S, t % S);
-            let live = k < count;
-            let (mut sum, mut i) = (0.0, 0);
-            while i < 32 {
-                sum += get_f32(at.out_squares + (k * 32 + i) * 4);
-                i += 1;
-            }
-            let token = first + if live { k } else { 0 };
-            let gate = load_f32(input.add(token * INPUT + CHANNELS + h * S + c));
-            let r = inverse_sqrt(fma(sum, 1.0 / S as f32, 1e-6));
-            store_half_if(live, y.add((token * VALUES + h) * S + c), get_f32(out + t * 4) * r * load_f32(norm.add(c)) * sigmoid(gate));
             barrier();
             first += T;
         }
-        store_state(state, h, &s);
+        let mut i = 0;
+        while i < 4 {
+            store4(at.add(i * 4), s[i]);
+            i += 1;
+        }
+    }
+}
+
+/// The norm and the gate that `recurrent_read` leaves out, y as f16. Grid tokens * VALUES / 2, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn recurrent_out(x: *const f32, input: *const f32, norm: *const f32, y: *mut u16) {
+    unsafe {
+        let (t, sm) = (thread(), shared());
+        let at = block() * 256 + t;
+        let (token, i) = (at / (VALUES * S), at % (VALUES * S));
+        let v = load_f32(x.add(at));
+        put_f32(sm + t / 32 * 4, lane_sum(v * v, 32));
+        barrier();
+        let r = inverse_sqrt(fma(four(sm + t / S * 16), 1.0 / S as f32, 1e-6));
+        let gate = sigmoid(load_f32(input.add(token * INPUT + CHANNELS + i)));
+        store_half_if(true, y.add(at), v * r * load_f32(norm.add(t % S)) * gate);
     }
 }
 

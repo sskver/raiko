@@ -113,13 +113,20 @@ unsafe fn attend(
     v: *const u16,
     part: *mut f32, // [T][KV][SHARES][HEADS][S]
     sums: *mut f32, // [T][KV][SHARES][HEADS][2]: the largest score, the sum of the exponentials
+    list: *const u32, // [T][keep]: the blocks of POOL tokens it may look at, if there are more than that
+    keep: usize,
     position: usize,
 ) {
     unsafe {
         let (t, b, sm) = (thread(), block(), shared());
         let (warp, lane) = (t / 32, t % 32);
         let (token, kv, share) = (b / (KV * SHARES), b / SHARES % KV, b % SHARES);
-        let cells = position + token + 1;
+        // the chosen blocks, then the tokens of the unfinished one
+        let blocks = (position + token + 1) / POOL;
+        let chosen = blocks > keep;
+        let kept = if chosen { keep } else { blocks } * POOL;
+        let cells = kept + (position + token + 1) % POOL;
+        let list = list.add(token * keep);
         let size = cells.div_ceil(SHARES * CELLS) * CELLS;
         let (start, end) = (share * size, (share + 1) * size);
         let end = if end < cells { end } else { cells };
@@ -144,6 +151,13 @@ unsafe fn attend(
             let mut c = 0;
             while c < CELLS {
                 let cell = if at + c < end { at + c } else { at };
+                let cell = if cell >= kept {
+                    blocks * POOL + cell - kept
+                } else if chosen {
+                    load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
+                } else {
+                    cell
+                };
                 put_f32(keys + c * ROW + t * 4, load_half(k.add((cell * KV + kv) * S + t)));
                 values[c] = load_half(v.add((cell * KV + kv) * S + t));
                 c += 1;
@@ -234,9 +248,9 @@ pub unsafe extern "ptx-kernel" fn attention_prepare(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_attend(
-    q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, position: u32,
+    q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
 ) {
-    unsafe { attend(q, k, v, part, sums, position as usize) }
+    unsafe { attend(q, k, v, part, sums, list, keep as usize, position as usize) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {

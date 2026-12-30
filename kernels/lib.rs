@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod attention;
+mod choose;
 mod dense;
 mod draft;
 mod experts;

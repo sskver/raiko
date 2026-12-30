@@ -13,8 +13,8 @@ pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
 /// Tokens one pass can take.
 pub const MAXT: usize = 8;
-/// Tokens attention can look at without choosing between them, which it cannot do yet.
-pub const CONTEXT: usize = KEEP * POOL;
+/// Rows of the rings that keep the last tokens' n-gram values and raw index keys.
+const RING: usize = 2048;
 
 /// Rows of a matrix made of several, all with the same input.
 pub const RECURRENT_ROWS: usize = NCH + NVH * HS;
@@ -91,6 +91,8 @@ pub struct Kernels {
     sized: Vec<Sized>,
     pub prepare: Kernel,
     pub attend: Kernel,
+    pub score: Kernel,
+    pub choose: Kernel,
     gather: Kernel,
     pub ngram_gate: Kernel,
     pub ngram_conv: Kernel,
@@ -144,6 +146,10 @@ pub struct Engine<'a> {
     pub head: (Mix, [Buffer; 2]),
     pub rope: Buffer,
     pub tokens: Vec<usize>,
+    /// tokens there is room for
+    pub context: usize,
+    /// index blocks attention looks at; the model wants KEEP, tests want few
+    pub keep: usize,
     /// tokens of the last pass that stay
     pub kept: usize,
     /// of those, the ones whose updates recurrent states still wait for
@@ -169,11 +175,13 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         s.mix.prefer_shared()?;
         Ok(s)
     };
-    let long = read::Kernels::new(gpu, &small, &large)?;
+    let long = read::Kernels::new(gpu, &large)?;
     let short = Kernels {
         sized: (1..=MAXT).map(sized).collect::<Result<_>>()?,
         prepare: large.kernel("attention_prepare")?,
         attend: large.kernel("attention_attend")?,
+        score: large.kernel("choose_score")?,
+        choose: large.kernel("choose_best")?,
         gather: large.kernel("attention_gather")?,
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
@@ -185,6 +193,7 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
 struct Loader<'a> {
     gpu: &'a Gpu,
     m: &'a Model,
+    context: usize,
 }
 
 impl Loader<'_> {
@@ -258,10 +267,10 @@ impl Loader<'_> {
                     self.upload(t("indexer.q_norm.weight")?)?,
                     self.upload(t("indexer.k_norm.weight")?)?,
                 ],
-                k: self.gpu.zeros(CONTEXT * NKV * HD * 2)?,
-                v: self.gpu.zeros(CONTEXT * NKV * HD * 2)?,
-                raw: self.gpu.zeros(CONTEXT * IXD * 4)?,
-                pooled: self.gpu.zeros(CONTEXT / POOL * IXD * 2)?,
+                k: self.gpu.zeros(self.context * NKV * HD * 2)?,
+                v: self.gpu.zeros(self.context * NKV * HD * 2)?,
+                raw: self.gpu.zeros(RING * IXD * 4)?,
+                pooled: self.gpu.zeros(self.context / POOL * IXD * 2)?,
             }
         } else {
             let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], read::GATE_ROWS - 2 * NVH)?;
@@ -306,10 +315,11 @@ impl Loader<'_> {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(gpu: Gpu, m: &'a Model) -> Result<Self> {
+    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize) -> Result<Self> {
+        let context = context.next_multiple_of(POOL);
         let (k, long) = kernels(&gpu)?;
-        let long = (long, read::Work::new(&gpu)?);
-        let load = Loader { gpu: &gpu, m };
+        let long = (long, read::Work::new(&gpu, context, keep)?);
+        let load = Loader { gpu: &gpu, m, context };
         let t = |name: &str| m.gguf.tensor(name);
         let ple = |name: &str| m.layer(PLE_LAYER, &format!("ple_{name}.weight"));
         let mut layers = vec![];
@@ -322,13 +332,13 @@ impl<'a> Engine<'a> {
             input: load.bf16(&[ple("key")?, ple("value")?])?,
             norms: [load.upload(ple("norm_key")?)?, load.upload(ple("norm_query")?)?, load.upload(ple("norm_conv")?)?],
             conv: load.floats(ple("conv1d")?)?,
-            history: gpu.zeros(CONTEXT * D * 4)?,
+            history: gpu.zeros(RING * D * 4)?,
         };
         let head = (
             load.mix(t("output_hc_norm.weight")?, t("output_hc_down.weight")?, t("output_hc_up.weight")?)?,
             load.q8(&[t("output.weight")?], 0)?,
         );
-        let rope: Vec<f32> = (0..CONTEXT)
+        let rope: Vec<f32> = (0..context)
             .flat_map(|p| {
                 let angle = move |i: usize| p as f32 * m.rope_base.powf(-2.0 * i as f32 / NROT as f32);
                 (0..NROT / 2).map(move |i| angle(i).cos()).chain((0..NROT / 2).map(move |i| angle(i).sin()))
@@ -368,7 +378,7 @@ impl<'a> Engine<'a> {
             top: floats(5 * LANES)?,
             taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0, logged: 0, long })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0, logged: 0, long, context, keep })
     }
 
     /// Forgets all tokens.
@@ -438,13 +448,30 @@ impl<'a> Engine<'a> {
                         [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
                     self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
-                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, pos];
+                    self.choose(t, self.tokens.len(), s.iq.ptr, pooled)?;
+                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, self.long.1.list.ptr, self.keep as u64, pos];
                     self.k.attend.launch(t * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
                     self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;
                 }
                 output(o)
             }
+        }
+    }
+
+    /// Lists the index blocks that `t` tokens from `position` on look at, if they have to choose. `iq`: their queries.
+    pub fn choose(&self, t: usize, position: usize, iq: u64, pooled: &Buffer) -> Result<()> {
+        let blocks = (position + t) / POOL;
+        if blocks <= self.keep {
+            return Ok(());
+        }
+        let (s, stride) = (&self.long.1, (self.context / POOL) as u64);
+        let parts = blocks.div_ceil(32).min(80);
+        // SAFETY: choose.rs's parameters
+        unsafe {
+            let args = [iq, pooled.ptr, s.scores.ptr, stride, t as u64, blocks as u64, parts as u64];
+            self.k.score.launch(t.div_ceil(8) * parts, (256, 1), 8 * IXH * IXD * 4 + 32 * (IXD * 4 + 16), &args)?;
+            self.k.choose.launch(t, (256, 1), 1024 + 64 + 16, &[s.scores.ptr, stride, s.list.ptr, self.keep as u64, position as u64])
         }
     }
 
@@ -495,7 +522,7 @@ impl<'a> Engine<'a> {
     pub fn forward(&mut self, tokens: &[usize], rows: usize, inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<()> {
         let t = tokens.len();
         ensure!((1..=MAXT).contains(&t) && (1..=t).contains(&rows), "{t} tokens in one pass");
-        ensure!(self.tokens.len() + t <= CONTEXT, "raiko only does {CONTEXT} tokens for now");
+        ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         let (mut streams, mut words) = (vec![], vec![]);
         let mut all = self.tokens.clone();
         let mut row = vec![0.0; N];
