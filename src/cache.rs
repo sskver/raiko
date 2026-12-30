@@ -10,8 +10,9 @@ use std::rc::Rc;
 use anyhow::{Context, Result, ensure};
 
 use crate::engine::{Engine, fit};
-use crate::gpu::{Gpu, Place, Store};
+use crate::gpu::{Buffer, Gpu, Place, Store};
 use crate::read;
+use crate::shape::POOL;
 
 /// Tokens of a chunk.
 const CHUNK: usize = 1024;
@@ -54,6 +55,15 @@ fn common(a: &[usize], b: &[usize]) -> usize {
 /// Bytes of a chunk.
 fn chunk_size(e: &Engine) -> usize {
     e.token_rows().iter().map(|r| r.1 * CHUNK).sum()
+}
+
+/// Copies what the first `n` tokens have in each buffer of a chunk. `rows`: bytes for a token in each.
+fn copy_rows(from: &[u8], to: &mut [u8], rows: &[usize], n: usize) {
+    let mut at = 0;
+    for row in rows {
+        to[at..at + n * row].copy_from_slice(&from[at..at + n * row]);
+        at += CHUNK * row;
+    }
 }
 
 impl Snapshot {
@@ -148,13 +158,15 @@ impl Cache {
             // a chunk that goes on in another way belongs to another conversation, and so do those after it
             let goes_on = self.live.get(i).is_some_and(|c| c.tokens.borrow().len() == known);
             if !goes_on {
-                let old = self.live.split_off(i);
+                let mut old = self.live.split_off(i);
+                let first = (!old.is_empty()).then(|| old.remove(0));
                 self.release(old);
-                let Some(store) = self.store(size)? else {
+                // rows of blocks that were finished before the ways part. The last one's may be the other conversation's
+                let Some((chunk, same)) = self.part(first, known / POOL * POOL, &rows, size)? else {
                     return Ok(false);
                 };
-                self.live.push(Rc::new(Chunk { tokens: vec![].into(), store }));
-                known = 0;
+                self.live.push(chunk);
+                known = same;
             }
             let chunk = &self.live[i];
             let mut at = 0;
@@ -168,6 +180,44 @@ impl Cache {
             *chunk.tokens.borrow_mut() = want.to_vec();
         }
         Ok(true)
+    }
+
+    /// A chunk with the first `same` tokens of `old` that nobody else uses, and how many of them it really has. None if there
+    /// is no room for it.
+    fn part(&mut self, old: Option<Rc<Chunk>>, same: usize, rows: &[(&Buffer, usize, usize)], size: usize) -> Result<Option<(Rc<Chunk>, usize)>> {
+        let (old, useless) = if same > 0 { (old, None) } else { (None, old) };
+        self.release(useless.into_iter().collect());
+        // with nobody else there, it is enough to forget the rest
+        let alone = |c: &Rc<Chunk>| Rc::strong_count(c) == 1;
+        let store = if old.as_ref().is_some_and(alone) { None } else { self.store(size)? };
+        match (old, store) {
+            // making room may have left us alone with it too
+            (Some(old), store) if alone(&old) => {
+                self.free.extend(store);
+                old.tokens.borrow_mut().truncate(same);
+                Ok(Some((old, same)))
+            }
+            (Some(old), Some(store)) => {
+                let mut tokens = vec![];
+                if let (Some(from), Some(to)) = (old.store.address(), store.address()) {
+                    // copies into the old one, and out of what the new one was before, have to be done
+                    self.gpu.sync()?;
+                    let rows: Vec<usize> = rows.iter().map(|r| r.1).collect();
+                    // SAFETY: two stores of at least `size` bytes that live on, and nobody else touches them now
+                    let (from, to) = unsafe { (std::slice::from_raw_parts(from as *const u8, size), std::slice::from_raw_parts_mut(to as *mut u8, size)) };
+                    copy_rows(from, to, &rows, same);
+                    tokens.extend_from_slice(&old.tokens.borrow()[..same]);
+                }
+                self.release(vec![old]);
+                let same = tokens.len();
+                Ok(Some((Rc::new(Chunk { tokens: tokens.into(), store }), same)))
+            }
+            (None, Some(store)) => Ok(Some((Rc::new(Chunk { tokens: vec![].into(), store }), 0))),
+            (old, None) => {
+                self.release(old.into_iter().collect());
+                Ok(None)
+            }
+        }
     }
 
     /// Gets memory before anybody waits for it, for a conversation of so many tokens and the snapshots that reading it takes.
@@ -279,4 +329,21 @@ pub fn read_while(
         }
     }
     Ok(Some(known))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_only_the_first_rows() {
+        let rows = [6, 2, 1];
+        let from: Vec<u8> = (0..9 * CHUNK).map(|i| (i % 250) as u8 + 1).collect();
+        let mut to = vec![0; from.len()];
+        copy_rows(&from, &mut to, &rows, 8);
+        for (at, row) in [(0, 6), (6 * CHUNK, 2), (8 * CHUNK, 1)] {
+            assert_eq!(to[at..at + 8 * row], from[at..at + 8 * row]);
+            assert!(to[at + 8 * row..at + CHUNK * row].iter().all(|v| *v == 0));
+        }
+    }
 }
