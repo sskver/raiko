@@ -84,15 +84,26 @@ of values, 16 bytes a lane, all loads started before the first store. Random blo
 
 So about 6 us and 0.73 us a block, as fast as a plain copy (11.4 to 11.7). Out of 1 GB the same as out of 8. yelena has iommu=pt.
 
-How many blocks would be missing? Recorded in real sessions, the last 5 attention layers, passes of 4 tokens, the slot given up by clock.
-Blocks a layer, and ms a pass for 10 layers at 11.4 GB/s; the 6 us a layer come on top (0.06 ms):
+How many blocks would be missing? Recorded in real sessions, passes of 4 tokens, the slot given up by clock. ms a pass for all 10 layers at
+11.4 GB/s, from the first 5 and the last 5 attention layers; the 6 us a layer come on top (0.06 ms):
 
 | slots a layer | GB | after 120,000 tokens | after 245,000 |
 |---|---|---|---|
-| 4,096 | 0.34 | 142, 1.02 ms | 270, 1.94 ms |
-| 8,192 | 0.67 | 63, 0.46 | 167, 1.20 |
-| 16,384 | 1.34 | 21, 0.15 | 99, 0.71 |
-| 24,576 | 2.01 | 5, 0.04 | 68, 0.49 |
+| 4,096 | 0.34 | 1.17 | 1.84 |
+| 8,192 | 0.67 | 0.57 | 1.12 |
+| 16,384 | 1.34 | 0.19 | 0.65 |
+| 24,576 | 2.01 | 0.05 | 0.44 |
+
+How many slots fit? The most memory that nvidia-smi saw, MiB of 32,768:
+
+| context | alone | with DSpine 2 |
+|---|---|---|
+| 4,096 | 25,976 | 27,206 |
+| 131,072 | | 29,836 |
+| 262,144 | 31,298 | does not fit |
+
+So 26.5 GiB stay whatever the context is, and besides keys and values a token takes 1.2 KB. Worked out for the drafter and 0.5 GB kept free:
+62,000 slots a layer at 262,144 tokens (95% of all blocks), 58,000 at 524,288 (45%) and 50,000 at 1,048,576 (19%).
 
 A pass of 7,680 tokens wants 82% of the old blocks after 120,000 tokens and 91% after 245,000: there everything is copied anyway.
 
@@ -345,6 +356,13 @@ Kept: `mix` has 16 blocks more. They wait until its own weights are there (the g
 
 **It first looked like 4%.** `dense` goes on by the number of blocks of the launch, so with 128 more of them 768 of 2,048 rows were left out,
 in the lab test too. The suite said so; the timing had been believed before it.
+
+**Since then `raiko passes` checks first.** All logits of 16 tokens in passes of 1 to 8 and 16, and of a token after them, must be the same to the last
+bit for all sizes, and the same as in testdata/passes.txt. Otherwise it prints no times. Tried with that bug built in again: refused, the sizes 2 to
+8 made other logits. A change that is meant to alter rounding needs a new line there, put in by hand once `raiko test` has passed.
+
+Baseline of 2026-12-30: 286 to 290 tok/s in `raiko work` (three runs of nearly the same code; single runs differ by 1%), KL to the original 0.007
+agents, 0.031 code and documents, 0.066 Hungarian.
 
 ### The head finds its candidates in 4 bits
 

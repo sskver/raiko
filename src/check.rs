@@ -636,6 +636,39 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// Kernels that compute something else are often fast. So before anything is timed: the logits of the prompt's last WIDE tokens in
+/// passes of each size, all to the last bit, and of a token after them, which has the states in it. They must be those of
+/// testdata/passes.txt: a line for a prompt, its number and theirs.
+fn known(e: &mut Engine, prompt: &[usize], n: usize, sizes: &[usize]) -> Result<()> {
+    // FNV-1a
+    let add = |h: u64, v: u32| (h ^ v as u64).wrapping_mul(0x100_0000_01b3);
+    const START: u64 = 0xcbf2_9ce4_8422_2325;
+    let name = prompt.iter().fold(START, |h, t| add(h, *t as u32));
+    let mut seen = vec![];
+    for &size in sizes {
+        e.reset()?;
+        e.read(&prompt[..n], None)?;
+        let mut sum = START;
+        for part in prompt[n..n + WIDE].chunks(size).chain([&prompt[..1]]) {
+            // 16 tokens in threes end with one
+            for part in part.chunks(crate::engine::fit(part.len())) {
+                e.forward(part, part.len(), None, None)?;
+                sum = e.logits(part.len())?.iter().fold(sum, |h, v| add(h, v.to_bits()));
+            }
+        }
+        seen.push(sum);
+    }
+    ensure!(seen.iter().all(|s| *s == seen[0]), "passes of other sizes ({sizes:?}) make other logits: {seen:x?}. No times for that");
+    let line = format!("{name:016x} {:016x}", seen[0]);
+    ensure!(
+        include_str!("../testdata/passes.txt").lines().any(|l| l == line),
+        "the logits are not the known ones, so there are no times. If they were meant to change and `raiko test` passes, this belongs in testdata/passes.txt:\n{line}"
+    );
+    println!("the same logits as in testdata/passes.txt, for all sizes");
+    e.reset()?;
+    e.read(&prompt[..n], None)
+}
+
 /// What short passes of 1 to WIDE tokens spend their time on, after a prompt. No check, but it belongs to them.
 pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     const TIMES: usize = 20;
@@ -645,6 +678,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     let gpu = e.gpu.clone();
     let mut rows: Vec<(String, usize, Vec<f32>)> = vec![];
     let sizes = [1, 2, 3, 4, 5, 6, 7, MAXT, WIDE];
+    known(e, prompt, n, &sizes)?;
     // how much of the passes of real work each size is (`raiko work`, LAB.md)
     const SHARES: [f32; 9] = [0.001, 0.069, 0.221, 0.165, 0.111, 0.072, 0.059, 0.246, 0.056];
     let mut totals = vec![];
