@@ -253,6 +253,28 @@ same texts token for token:
 The 7 edits had 40 longer passes, which kept 197 copied tokens (4.9 each); the 8 others 22 and 78 (3.5 each). 5 passes went without the
 drafter. One run each: differences below a percent say little.
 
+### Where the time of real work goes (`raiko work MODEL IDS:IDS -d DRAFTER`)
+
+The benchmark from here on: the same 15 steps, each written after three times at temperature 0, medians; the three texts must be the
+same. Whose words the 15 steps are: the drafts above were scored on what raiko wrote, never on logged answers. The text before them is
+the model's own in 2 of 15 and another model's in 12 (older than the first file of this one), and one is not known. DSpine 2 keeps
+more than a copy in each of the three groups.
+
+| tokens in the pass | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| of 1,244 rounds, % | 0.1 | 6.9 | 22.1 | 16.5 | 11.1 | 7.2 | 5.9 | 24.5 | 5.6 |
+| of the time, % | 0.1 | 5.3 | 18.3 | 14.6 | 10.7 | 7.3 | 6.3 | **27.4** | 9.9 |
+
+A round takes 15.73 ms: 3.33 for drafts, 12.33 for the pass, and 0.07 (0.4%) when the GPU does neither. The CPU has launched a whole
+pass after 1.6 ms and then waits. 280.7 tok/s, the slowest and the fastest runs 280.2 and 280.9.
+
+`raiko passes` weighs its times with these shares: "a pass of real work", one number for a change to a kernel.
+
+**tok/s only compares versions that write the same texts.** After the change to the rows of `route` and `exact` (below) some sums are
+rounded differently and the texts go other ways: 5,749 tokens instead of 5,491, 4.28 a round instead of 4.41, and 276.1 tok/s instead of
+280.7, though passes of every size are faster. With the shares above and the times measured in each benchmark a round went from 15.69 to
+15.57 ms (0.8%); on the same tokens (`raiko passes`) a pass gained 1.7%.
+
 ## Three drafters
 
 All are DFlash 2 with the same files and settings, so they load as they are. tok/s, copies on:
@@ -512,10 +534,15 @@ No launch has more blocks than fit, and a block's loads come back together.
   scales 8.5. So there is some 1.4 us to gain at most, and no order of the weights gains it.
 - **mix loads the streams only where they are used**: with one token 31 of 32 warps loaded them for nothing. 3 tokens 1.70 -> 1.67 ms a
   pass, and fewer spilled registers. The pass: 6.81, 8.11, 9.54, 10.49, 14.43, 23.89 -> 6.82, 8.09, 9.42, 10.44, 14.26, 23.73 ms.
-- **Picking the experts takes 4.7 us** in the last block, while all others are done. Sorting each lane's 8 and merging lists two by two
-  is fewer steps, but takes 7.2 us: route 0.62 -> 0.85 ms at 1 token. The merging as a loop 0.74; the old way with its inner loop as
-  a loop 0.64. Taken back. It gets worse with the size of the code (17.2, 21.5, 14.6 KB for the old, the loop and the last): perhaps
-  because this part runs in one block of 97, on another core each time. Not proven.
+- **Picking the experts takes 4.7 us** in the last block, while all others are done. Done twice in a row there, the second time takes
+  4.5: it is not code that is not in the cache yet, but one step waiting for the one before. Three other ways, route's ms at 1, 3 and
+  8 tokens where it takes 0.63, 0.75, 1.04: sorting each lane's 8 and merging lists two by two, 0.85 at 1; counting for each value how
+  many are larger, first in its warp and then among the 64 left, 0.59, 0.94, 1.24. Fewer steps that wait but more to do, and the old way
+  picks for up to 8 tokens at once. All taken back.
+- **Each warp read all of the input.** The rows of the router and of `exact` (bf16, the input as floats) were a warp each, so 8 warps
+  read the same 8 KB, 64 KB for each token out of the L1 cache. Asking for the inputs early gained nothing: it was not the wait.
+  Now each thread has 8 inputs for all 8 rows and the warps' sums meet in shared memory. ms at 1, 3 and 8 tokens: route 0.63, 0.75, 1.04
+  -> 0.61, 0.70, 0.92; exact 0.15, 0.19, 0.32 -> 0.15, 0.16, 0.21. A pass of real work 12.23 -> 12.03 ms.
 - **recurrent asked for the convolution's inputs only after the state was there.** All asked for at the start: the end 0.3 to 1.2 us
   earlier with stamps, but nothing in the pass (0.38 / 0.46 / 0.50 ms before and after). Taken back.
 

@@ -671,7 +671,7 @@ impl<'a> Engine<'a> {
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs's `exact` and of attention.rs
                 unsafe {
-                    k.exact.launch(INDEX_ROWS / 8, (256, 1), 0, &[index.ptr, s.x.ptr, s.index.ptr, INDEX_ROWS as u64])?;
+                    k.exact.launch(INDEX_ROWS / 8, (256, 1), t * 256, &[index.ptr, s.x.ptr, s.index.ptr, INDEX_ROWS as u64])?;
                     let mut args =
                         [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
@@ -735,7 +735,7 @@ impl<'a> Engine<'a> {
         unsafe {
             let [gq, gs] = &l.shared_gate_up;
             let args = [&l.router, gq, gs, &s.x, &s.xq, &s.xs, &s.logits, &s.weight, &s.shared_h, &s.plan, &s.route_counter].map(|b| b.ptr);
-            k.route.launch(ROUTE_BLOCKS, (256, 1), 1024, &args)?;
+            k.route.launch(ROUTE_BLOCKS, (256, 1), 1024 + t * 256, &args)?;
             let args = [ptr(&l.gate_up.0), [&s.xq, &s.xs, &s.shared_h, &s.h, &s.hs, &s.plan].map(|b| b.ptr).to_vec()].concat();
             k.gate_up[l.gate_up.1 - 4].launch((t * TOPK * 16).min(320), (256, 1), t * (N * 5 / 4 + 256), &args)?;
             let args = [ptr(&l.down.0), ptr(&l.shared_down), [&s.h, &s.hs, &s.weight, &s.plan, &s.last].map(|b| b.ptr).to_vec()].concat();
@@ -791,7 +791,7 @@ impl<'a> Engine<'a> {
         let (s, n, pos) = (&self.w, &self.ngram, self.tokens.len() as u64);
         // SAFETY: the parameters of dense.rs's `exact` and of ngram.rs
         unsafe {
-            self.k.of(t).exact.launch(640, (256, 1), 0, &[n.input.ptr, s.words.ptr, s.rows.ptr, NGRAM_ROWS as u64])?;
+            self.k.of(t).exact.launch(NGRAM_ROWS / 8, (256, 1), t * 256, &[n.input.ptr, s.words.ptr, s.rows.ptr, NGRAM_ROWS as u64])?;
             let [kn, qn, cn] = &n.norms;
             let mut args = [&s.streams, &s.last, &s.inject, &s.rows, kn, qn, cn, &n.history].map(|b| b.ptr).to_vec();
             args.push(pos);

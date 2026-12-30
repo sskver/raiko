@@ -342,6 +342,8 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize], known: Option<&st
             same += (a[0].0 == b[0].0) as usize;
         }
         println!("  the likeliest next token is the same for {same} of {} tokens", some.len());
+        // some 6% of all are far off by chance (LAB.md)
+        ensure!(far * 10 < errors.len(), "{name} passes compute something else than the CPU");
     }
     Ok(())
 }
@@ -642,7 +644,9 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     let mut rows: Vec<(String, usize, Vec<f32>)> = vec![];
-    let sizes = [1, 2, 3, 4, MAXT, WIDE];
+    let sizes = [1, 2, 3, 4, 5, 6, 7, MAXT, WIDE];
+    // how much of the passes of real work each size is (`raiko work`, LAB.md)
+    const SHARES: [f32; 9] = [0.001, 0.069, 0.221, 0.165, 0.111, 0.072, 0.059, 0.246, 0.056];
     let mut totals = vec![];
     for (i, &t) in sizes.iter().enumerate() {
         let next = &prompt[n..n + t];
@@ -659,7 +663,8 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
             for (name, ms) in gpu.watch(|| pass(e))? {
                 // the size is part of many names, and the bits of some
                 let (name, blocks) = name.split_once(" in ").unwrap_or((&name, ""));
-                let name = name.strip_suffix(&format!("_{t}")).unwrap_or(name);
+                // a wide pass does some things in halves
+                let name = [t, MAXT].iter().find_map(|t| name.strip_suffix(&format!("_{t}"))).unwrap_or(name);
                 let name = match name {
                     "dense_2048" if blocks == "640" => "head",
                     _ if name.starts_with("gate_up") => "gate_up",
@@ -679,7 +684,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     // what its reads alone would take, at the speed that the V100 reaches
     const SPEED: f32 = 880e6;
     let mut gaps = vec![];
-    for t in [1, 3, 4] {
+    for t in [1, 3, MAXT] {
         let mut used = vec![];
         e.forward(&prompt[n..n + t], t, None, Some(&mut |name: &str, _: usize, mut v: Vec<f32>| {
             if name == "experts" {
@@ -696,8 +701,8 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     }
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|a, b| (gaps[2][*b].0 - gaps[2][*b].1).total_cmp(&(gaps[2][*a].0 - gaps[2][*a].1)));
-    println!("ms, of which reading at 880 GB/s, and the rest: for 1, 3 and 4 tokens; launches");
-    for i in order {
+    println!("ms, of which reading at 880 GB/s, and the rest: for 1, 3 and {MAXT} tokens; launches");
+    for i in order.into_iter().filter(|i| rows[*i].1 > 0 && !rows[*i].0.starts_with('(')) {
         let each = gaps.iter().map(|g| format!("{:>8.3} {:>6.3} {:>6.3} |", g[i].0, g[i].1, g[i].0 - g[i].1)).collect::<String>();
         println!("  {:<28}{each} {:>4}", rows[i].0, rows[i].1 / TIMES);
     }
@@ -714,6 +719,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     }
     let sum = |i: usize| rows.iter().map(|r| r.2[i]).sum::<f32>();
     println!("  {:<20} {}  {:>4}", "all, watched", (0..sizes.len()).map(|i| format!("{:>7.3}", sum(i))).collect::<String>(), rows.iter().map(|r| r.1 / TIMES).sum::<usize>());
+    println!("  a pass of real work: {:.3} ms", totals.iter().zip(SHARES).map(|(ms, share)| ms * share).sum::<f32>());
     println!("  {:<20} {}", "a pass, not watched", totals.iter().map(|m| format!("{m:>7.3}")).collect::<String>());
     Ok(())
 }

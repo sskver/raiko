@@ -9,7 +9,7 @@
 //!   scale  2 bytes: Q4 and Q5 the group's scale and min, Q6 a scale for each half
 //!   top    4 bytes for 8 groups: the f16 scale of the scales, and that of the mins
 
-use crate::dense::{bf16_row, load_bf16_row};
+use crate::dense::bf16_rows;
 use crate::shape::{DOWN_ROWS, FF, N, NEXP as EXPERTS, PLAN, TOPK, WIDE};
 use crate::volta::*;
 
@@ -254,17 +254,7 @@ unsafe fn route<const T: usize>(
         const ROUTER: usize = EXPERTS / 8 + 1;
         stamp(1);
         if b < ROUTER {
-            let row = b * 8 + warp;
-            let live = row <= EXPERTS;
-            let from = if live { row } else { EXPERTS };
-            let w = load_bf16_row(router, from, lane);
-            stamp_after(2, w[0][0]);
-            stamp_after(3, w[7][3]);
-            let (mut k, tokens) = (0, times(T));
-            while k < tokens {
-                store_if(live && lane == 0, logits.add(k * (EXPERTS + 1) + row), lane_sum(bf16_row(w, x.add(k * N), lane), 32));
-                k += 1;
-            }
+            bf16_rows::<T>(router, b * 8, |row| row <= EXPERTS, x, sm + 1024, |k, row, sum| store_if(true, logits.add(k * (EXPERTS + 1) + row), sum));
         } else {
             // each warp has a gate row and the same up row, for all tokens
             let row = (b - ROUTER) * 8 + warp;

@@ -46,3 +46,5 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - A limit in a check needs a deliberate small bug to prove that it is tight enough.
 - A condition on the thread's number in a helper needs `hidden` too, or the block hangs (`stamp` did).
 - The first run of new kernels includes some 30 s of the driver's compiler. A short time limit looks like a hang.
+- A kernel that seems faster than its reads allow, or reads less than before, is wrong until the tests say otherwise: `exact` without
+  its loop over the rest of the rows left half of the n-gram's out, and passes "gained" 10%.

@@ -241,8 +241,9 @@ coarse! {
 }
 
 /// One lane's part of a bf16 row of 2048 . a float input: 8 values in each of the row's 8 chunks.
+#[cfg(lab)]
 #[inline(always)]
-pub unsafe fn bf16_row(w: [[u32; 4]; 8], x: *const f32, lane: usize) -> f32 {
+unsafe fn bf16_row(w: [[u32; 4]; 8], x: *const f32, lane: usize) -> f32 {
     unsafe {
         let (mut sum, mut i) = (0.0, 0);
         while i < 8 {
@@ -261,8 +262,9 @@ pub unsafe fn bf16_row(w: [[u32; 4]; 8], x: *const f32, lane: usize) -> f32 {
         sum
     }
 }
+#[cfg(lab)]
 #[inline(always)]
-pub unsafe fn load_bf16_row(w: *const u32, row: usize, lane: usize) -> [[u32; 4]; 8] {
+unsafe fn load_bf16_row(w: *const u32, row: usize, lane: usize) -> [[u32; 4]; 8] {
     unsafe {
         let mut v = [[0; 4]; 8];
         let mut i = 0;
@@ -274,22 +276,57 @@ pub unsafe fn load_bf16_row(w: *const u32, row: usize, lane: usize) -> [[u32; 4]
     }
 }
 
-/// y = W x in floats, for bf16 rows of 2048 and the few inputs that must not be rounded.
+/// The products of 8 bf16 rows of 2048 from `first` on, if they are there, with the float inputs of T tokens: `done` gets the
+/// token, the row and the sum. A block of 256 threads; `parts`: T * 256 bytes of its shared memory.
+///
+/// A thread has the same 8 inputs for all 8 rows. With a row a warp each warp reads all of the input, and that is more than the
+/// L1 cache can give.
 #[inline(always)]
-unsafe fn exact<const T: usize>(w: *const u32, x: *const f32, y: *mut f32, rows: u32) {
+pub unsafe fn bf16_rows<const T: usize>(w: *const u32, first: usize, there: impl Fn(usize) -> bool, x: *const f32, parts: usize, done: impl Fn(usize, usize, f32)) {
+    const WIDTH: usize = 2048;
     unsafe {
-        let (warp, lane, rows) = (thread() / 32, thread() % 32, rows as usize);
-        let mut row = block() * (threads() / 32) + warp;
-        while row < rows {
-            let w = load_bf16_row(w, row, lane);
-            let (mut k, tokens) = (0, times(T));
-            while k < tokens {
-                store_if(lane == 0, y.add(k * rows + row), lane_sum(bf16_row(w, x.add(k * 2048), lane), 32));
-                k += 1;
+        let (t, warp, lane) = (thread(), thread() / 32, thread() % 32);
+        let (mut rows, mut r) = ([[0; 4]; 8], 0);
+        while r < 8 {
+            rows[r] = load4(w.byte_add(if there(first + r) { first + r } else { 0 } * 2 * WIDTH + t * 16));
+            r += 1;
+        }
+        // a token's input is on its way while the one before is worked on
+        let fetch = |k: usize| [load4(x.add(k * WIDTH + t * 8) as *const u32), load4(x.add(k * WIDTH + t * 8 + 4) as *const u32)];
+        let (mut next, mut k, tokens) = (fetch(0), 0, times(T));
+        while k < tokens {
+            let x = next;
+            next = fetch(if k + 1 < tokens { k + 1 } else { 0 });
+            let (mut sums, mut r) = ([0f32; 8], 0);
+            while r < 8 {
+                let mut i = 0;
+                while i < 4 {
+                    let (w, x) = (rows[r][i], x[i / 2]);
+                    sums[r] = fma(f32::from_bits(w << 16), f32::from_bits(x[i % 2 * 2]), sums[r]);
+                    sums[r] = fma(f32::from_bits(w & 0xffff_0000), f32::from_bits(x[i % 2 * 2 + 1]), sums[r]);
+                    i += 1;
+                }
+                r += 1;
             }
-            row += blocks() * (threads() / 32);
+            let (r, sum) = lane_sums(sums, lane, 32);
+            put_f32_if(lane % 4 == 0, parts + ((k * 8 + r) * 8 + warp) * 4, sum);
+            k += 1;
+        }
+        barrier();
+        if hidden(t) < T * 8 {
+            let (a, b) = (get4_f32(parts + t * 32), get4_f32(parts + t * 32 + 16));
+            if there(first + t % 8) {
+                done(t / 8, first + t % 8, a[0] + a[1] + (a[2] + a[3]) + (b[0] + b[1] + (b[2] + b[3])));
+            }
         }
     }
+}
+
+/// y = W x in floats, for bf16 rows of 2048 and the few inputs that must not be rounded. A block for 8 rows.
+#[inline(always)]
+unsafe fn exact<const T: usize>(w: *const u32, x: *const f32, y: *mut f32, rows: u32) {
+    let rows = rows as usize;
+    unsafe { bf16_rows::<T>(w, block() * 8, |row| row < rows, x, shared(), |k, row, sum| store_if(true, y.add(k * rows + row), sum)) }
 }
 
 /// The same for any number of tokens, as long passes did it before tile.rs took f16 weights. CHUNK tokens a block: rows / 8 blocks of 256 threads for each chunk.
