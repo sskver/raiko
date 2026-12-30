@@ -10,13 +10,9 @@
 //!   top    4 bytes for 8 groups: the f16 scale of the scales, and that of the mins
 
 use crate::dense::{bf16_row, load_bf16_row};
+use crate::shape::{FF, MAXT, N, NEXP as EXPERTS, TOPK};
 use crate::volta::*;
 
-const N: usize = 2048;
-const FF: usize = 512;
-const EXPERTS: usize = 256;
-const TOPK: usize = 8;
-const MAXT: usize = 8;
 /// Rows of gate_up a warp holds at once.
 const ROWS: usize = 2;
 

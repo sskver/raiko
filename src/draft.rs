@@ -3,19 +3,16 @@
 use anyhow::Result;
 
 use crate::dflash::*;
-use crate::engine::{Engine, MAXT, PTX, Part};
+use crate::engine::{Engine, PTX, Part};
 use crate::gpu::{Buffer, Gpu, Kernel};
 use crate::model::{Model, N};
+use crate::shape::{DRAFT_FF as HIDDEN, DRAFT_KEYS as KEYS, DRAFT_SHARES as SHARES, DRAFT_WINDOW as RING, MAXT};
 use crate::pack::quantize_q8;
 use crate::sample::{Draft, Sampler};
 
-const HIDDEN: usize = 3 * N;
 const DYNAMIC: usize = 4 * GROUPS;
 const KV_ROWS: usize = 2 * KV_HEADS * HD;
 const QKV_ROWS: usize = N + KV_ROWS;
-const RING: usize = WINDOW;
-const KEYS: usize = 128;
-const SHARES: usize = RING / KEYS + 1;
 
 /// A convolution and the norm before it.
 struct Conv {

@@ -6,20 +6,10 @@
 //! token does to it, a factor and the two vectors of a rank-1 update. The next pass learns how many of those tokens were
 //! kept, and applies their updates to the state it has to load anyway.
 
+use crate::shape::{HISTORY as RING, HS as S, LOG, N, NCH as CHANNELS, NKH as KEYS, NVH as VALUES, RECURRENT_ROWS as INPUT};
 use crate::volta::*;
 
-const N: usize = 2048;
-const KEYS: usize = 16; // key heads
-const VALUES: usize = 32; // value heads, and as many blocks
-const S: usize = 128; // head size
-const CHANNELS: usize = (2 * KEYS + VALUES) * S; // q, k, v
-const INPUT: usize = CHANNELS + VALUES * S; // and the output's gate
-/// Rows of the convolution's history. A token's row is its position's, so nothing has to move, and dropping the last few
-/// tokens takes no work.
-const RING: usize = 16;
 const THREADS: usize = 1024;
-/// A token's update of a head: its key, delta for every column, and the factor.
-const LOG: usize = 2 * S + 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

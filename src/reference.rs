@@ -73,9 +73,9 @@ pub struct Reference<'a> {
 
 impl<'a> Reference<'a> {
     pub fn new(m: &'a Model) -> Self {
-        let layers = (0..NL).map(|l| match is_attention(l) {
-            true => State::default(),
-            false => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
+        let layers = m.layers.iter().map(|kind| match kind {
+            Kind::Attention => State::default(),
+            Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
         Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP }
     }
@@ -88,8 +88,8 @@ impl<'a> Reference<'a> {
         for s in self.streams.chunks_exact_mut(N) {
             g.row(g.tensor("token_embd.weight")?, token, s);
         }
-        for l in 0..NL {
-            if l == PLE_LAYER {
+        for l in 0..self.m.layers.len() {
+            if l == self.m.ngram_layer {
                 self.ngram()?;
             }
             for (half, input, output) in [("attn", "mixer_in", "mixer_out"), ("ffn", "ffn_in", "ffn_out")] {
@@ -98,7 +98,7 @@ impl<'a> Reference<'a> {
                 self.see(input, l, &x);
                 let y = match half {
                     "ffn" => self.experts(l, &x)?,
-                    _ if is_attention(l) => self.attention(l, &x)?,
+                    _ if self.m.layers[l] == Kind::Attention => self.attention(l, &x)?,
                     _ => self.recurrent(l, &x)?,
                 };
                 self.see(output, l, &y);
@@ -112,7 +112,7 @@ impl<'a> Reference<'a> {
             }
         }
         let (x, _) = self.mix(&self.streams, g.tensor("output_hc_norm.weight")?, g.tensor("output_hc_down.weight")?, g.tensor("output_hc_up.weight")?);
-        self.see("final", NL, &x);
+        self.see("final", self.m.layers.len(), &x);
         Ok(self.matvec(g.tensor("output.weight")?, &x))
     }
 
@@ -129,7 +129,7 @@ impl<'a> Reference<'a> {
         };
         (0..rows).into_par_iter().with_min_len(16).map_init(|| vec![0.0; t.ne[0]], row).collect()
     }
-    fn matvec(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
+    pub fn matvec(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
         self.matvec_rows(t, 0, t.rows(), x)
     }
     fn values(&self, l: usize, name: &str) -> Result<Vec<f32>> {
@@ -175,7 +175,7 @@ impl<'a> Reference<'a> {
     /// Hashed 2- and 3-gram embeddings, gated into every stream, then a dilated causal convolution.
     fn ngram(&mut self) -> Result<()> {
         let e = self.m.ngram(&self.tokens)?;
-        let l = PLE_LAYER;
+        let l = self.m.ngram_layer;
         let key = self.matvec(self.m.layer(l, "ple_key.weight")?, &e);
         let value = self.matvec(self.m.layer(l, "ple_value.weight")?, &e);
         let (nk, nq) = (self.values(l, "ple_norm_key.weight")?, self.values(l, "ple_norm_query.weight")?);

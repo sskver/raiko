@@ -3,21 +3,8 @@
 use core::hint::assert_unchecked;
 
 use crate::dense::{bf16_row, load_bf16_row};
+use crate::shape::{DRAFT_BLOCK as ROWS, DRAFT_FF as HIDDEN, DRAFT_GROUPS as GROUPS, DRAFT_HD as HD, DRAFT_HEADS as HEADS, DRAFT_KEYS as KEYS, DRAFT_KV as KV_HEADS, DRAFT_SHARES as SHARES, DRAFT_TAPS as TAPS, DRAFT_WINDOW as RING, MAXT, N};
 use crate::volta::*;
-
-const N: usize = 2048;
-const ROWS: usize = 8;
-const HEADS: usize = 16;
-const KV_HEADS: usize = 2;
-const HD: usize = 128;
-const GROUPS: usize = 128; // 16 values share a dynamic weight
-const HIDDEN: usize = 6144;
-const TAPS: usize = 5;
-const MAXT: usize = 8;
-/// Real tokens it can look back at, in a ring; after them come the draft's own rows.
-const RING: usize = 2048;
-const KEYS: usize = 128; // slots of the ring for one block
-const SHARES: usize = RING / KEYS + 1;
 
 /// y [T][N] = W x: W bf16 [N][TAPS][N], x [TAPS][stride][N]
 #[unsafe(no_mangle)]

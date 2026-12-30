@@ -15,27 +15,8 @@ use crate::pack::{Planes, planes, split_q8, to_bf16};
 
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
-/// Tokens one pass can take.
-pub const MAXT: usize = 8;
-/// Rows of the rings that keep the last tokens' n-gram values and raw index keys.
-const RING: usize = 2048;
-/// The same for the recurrent layers' convolutions (kernels/recurrent.rs).
-const HISTORY: usize = 16;
-
-/// Rows of a matrix made of several, all with the same input.
-pub const RECURRENT_ROWS: usize = NCH + NVH * HS;
-pub const ATTENTION_ROWS: usize = NQH * 2 * HD + 2 * NKV * HD;
-pub const INDEX_ROWS: usize = (IXH + 1) * IXD;
-pub const NGRAM_ROWS: usize = D + N;
-/// Shares attention splits its tokens into (kernels/attention.rs).
-pub const SHARES: usize = 33;
-
-/// What a token does to a recurrent head's state (kernels/recurrent.rs).
-const LOG: usize = 2 * HS + 4;
 /// Shared memory of a block of `attend`: queries, keys, weights and their scales.
 pub const ATTEND_SHARED: usize = 8 * HD * 4 + 32 * (HD * 4 + 16) + 8 * 33 * 4;
-/// Lanes that share a row of logits (kernels/top.rs).
-const LANES: usize = 4096;
 
 /// The hyper-connection read's weights: norm, down with its inject rows, up.
 pub struct Mix(pub [Buffer; 5]);
@@ -169,6 +150,8 @@ pub struct Engine<'a> {
     pub head: (Mix, [Buffer; 2]),
     pub rope: Buffer,
     pub tokens: Vec<usize>,
+    /// a pass has begun and not ended: if it failed, nobody knows what the states hold
+    pub broken: bool,
     /// tokens there is room for
     pub context: usize,
     /// index blocks attention looks at; the model wants KEEP, tests want few
@@ -250,9 +233,9 @@ impl Loader<'_> {
         for t in ts {
             let mut rows = vec![0f32; width * t.rows()];
             rows.par_chunks_exact_mut(width).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
-            v.par_extend(rows.par_iter().map(|v| half::f16::from_f32(v * read::TILE_GAIN).to_bits()));
+            v.par_extend(rows.par_iter().map(|v| half::f16::from_f32(v * TILE_GAIN).to_bits()));
         }
-        v.resize((v.len() / width).next_multiple_of(read::TILE_ROWS) * width, 0);
+        v.resize((v.len() / width).next_multiple_of(TILE_ROWS) * width, 0);
         self.gpu.upload(&v)
     }
     fn bf16(&self, ts: &[&Tensor]) -> Result<Buffer> {
@@ -284,7 +267,7 @@ impl Loader<'_> {
     }
     fn mix(&self, norm: &Tensor, down: &Tensor, up: &Tensor) -> Result<Mix> {
         // the head's has no inject rows; read.rs wants whole tiles
-        let [dq, ds] = self.q8(&[down], read::LOW_ROWS - down.rows())?;
+        let [dq, ds] = self.q8(&[down], LOW_ROWS - down.rows())?;
         let [uq, us] = self.q8(&[up], 0)?;
         Ok(Mix([self.upload(norm)?, dq, ds, uq, us]))
     }
@@ -295,7 +278,7 @@ impl Loader<'_> {
             let t = |name: &str| self.m.layer(l, &format!("hc_{half}_{name}.weight"));
             self.mix(t("norm")?, t("down_inject")?, t("up")?)
         };
-        let mixer = if is_attention(l) {
+        let mixer = if self.m.layers[l] == Kind::Attention {
             Mixer::Attention {
                 input: self.q8(&[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?], 0)?,
                 output: self.q8(&[t("attn_output.weight")?], 0)?,
@@ -313,7 +296,7 @@ impl Loader<'_> {
                 pooled: self.gpu.zeros(self.context / POOL * IXD * 2)?,
             }
         } else {
-            let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], read::GATE_ROWS - 2 * NVH)?;
+            let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], GATE_ROWS - 2 * NVH)?;
             Mixer::Recurrent {
                 input: self.q8(&[t("attn_qkv_gate.weight")?], 0)?,
                 output: self.q8(&[t("ssm_out.weight")?], 0)?,
@@ -362,10 +345,10 @@ impl<'a> Engine<'a> {
         let long = (long, read::Work::new(&gpu, context, keep, most)?);
         let load = Loader { gpu: &gpu, m, context };
         let t = |name: &str| m.gguf.tensor(name);
-        let ple = |name: &str| m.layer(PLE_LAYER, &format!("ple_{name}.weight"));
+        let ple = |name: &str| m.layer(m.ngram_layer, &format!("ple_{name}.weight"));
         let mut layers = vec![];
-        for l in 0..NL {
-            eprint!("\rloading layer {}/{NL}", l + 1);
+        for l in 0..m.layers.len() {
+            eprint!("\rloading layer {}/{}", l + 1, m.layers.len());
             layers.push(load.layer(l)?);
         }
         eprintln!();
@@ -420,7 +403,7 @@ impl<'a> Engine<'a> {
             top: floats(5 * LANES)?,
             taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], kept: 0, logged: 0, long, context, keep, pairs: true, laps: None })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -449,6 +432,7 @@ impl<'a> Engine<'a> {
         }
         self.ngram.history.clear()?;
         self.tokens.clear();
+        self.broken = false;
         self.kept = 0;
         self.logged = 0;
         Ok(())
@@ -490,6 +474,7 @@ impl<'a> Engine<'a> {
     /// Says that the buffers now hold what `tokens` left behind.
     pub fn go_to(&mut self, tokens: &[usize], logged: usize) {
         self.tokens = tokens.to_vec();
+        self.broken = false;
         self.kept = logged;
         self.logged = logged;
     }
@@ -644,6 +629,8 @@ impl<'a> Engine<'a> {
             all.push(token);
             words.extend(self.m.ngram(&all)?);
         }
+        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        self.broken = true;
         self.w.streams.write(0, &streams)?;
         self.w.words.write(0, &words)?;
 
@@ -662,7 +649,7 @@ impl<'a> Engine<'a> {
                 self.w.streams.write(0, &inputs[l])?;
                 fresh = true;
             }
-            if l == PLE_LAYER {
+            if l == self.m.ngram_layer {
                 if fresh {
                     self.w.last.clear()?;
                     self.w.inject.clear()?;
@@ -689,17 +676,18 @@ impl<'a> Engine<'a> {
         }
         if let Some(inputs) = inputs {
             self.gpu.sync()?;
-            self.w.streams.write(0, &inputs[NL])?;
+            self.w.streams.write(0, &inputs[self.layers.len()])?;
             fresh = true;
         }
         self.mix(t, &self.head.0, fresh)?;
-        see(&mut tap, "final", NL, &self.w.x, N)?;
+        see(&mut tap, "final", self.layers.len(), &self.w.x, N)?;
         let at = |b: &Buffer, n: usize| b.ptr + ((t - rows) * n) as u64;
         // SAFETY: both hold `rows` rows from there on
         unsafe { self.head(at(&self.w.xq, N), at(&self.w.xs, N / 8), rows)? };
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
         self.tokens = all;
+        self.broken = false;
         self.kept = t;
         self.logged = t;
         Ok(())

@@ -101,7 +101,7 @@ pub struct Loaded(Vec<Layer>);
 
 pub fn prepare(gpu: &Gpu, m: &Model) -> Result<Loaded> {
     const LAYERS: [usize; 6] = [2, 11, 17, 22, 26, 36];
-    let seen = RefCell::new(vec![vec![]; NL]);
+    let seen = RefCell::new(vec![vec![]; m.layers.len()]);
     let part = RefCell::new((vec![], vec![]));
     let mut r = Reference::new(m);
     r.tap = Some(Box::new(|name, l, v| match name {

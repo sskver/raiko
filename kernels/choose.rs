@@ -2,11 +2,9 @@
 //! rates them all, `choose` lists the best ones in their own order.
 
 use crate::tensor::*;
+use crate::shape::{IXD as S, IXH as HEADS, POOL};
 use crate::volta::*;
 
-const POOL: usize = 4;
-const HEADS: usize = 4;
-const S: usize = 128;
 /// Tokens a GPU block of `score` takes, a warp each, and index blocks at once, a lane each.
 const TOKENS: usize = 8;
 const AT_ONCE: usize = 32;

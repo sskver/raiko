@@ -4,7 +4,6 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod attention;
-mod both;
 mod choose;
 mod dense;
 mod draft;
@@ -15,6 +14,7 @@ mod mix;
 mod ngram;
 mod read;
 mod recurrent;
+mod shape;
 mod tensor;
 mod tile;
 mod top;

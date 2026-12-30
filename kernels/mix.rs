@@ -9,12 +9,9 @@
 //! few rows each, and meet again. Up: a block makes 32 columns of the result. Each block asks for everything it will
 //! need before it starts, so memory is waited for once.
 
+use crate::shape::{D, HC, LR, N};
 use crate::volta::*;
 
-const N: usize = 2048;
-const HC: usize = 4;
-const D: usize = N * HC;
-const LR: usize = 256;
 const ROWS: usize = LR + HC;
 
 const SLICE: usize = 512;

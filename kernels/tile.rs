@@ -7,19 +7,12 @@
 use core::arch::asm;
 
 use crate::tensor::*;
+use crate::shape::{TILE as TOKENS, TILE_GAIN as GAIN, TILE_PITCH as PITCH, TILE_ROWS as ROWS, TILE_STAGE as STAGE, TILE_VALUES as K};
 use crate::volta::*;
 
-const TOKENS: usize = 192;
-const ROWS: usize = 128;
-const K: usize = 64; // values of a row in a stage
 const MAKERS: usize = 128; // threads, after the 256 that multiply
 const THREADS: usize = 256 + MAKERS;
-/// Bytes from a row to the next in shared memory: 8 halves more, so that the lanes read other banks.
-const PITCH: usize = (K + 8) * 2;
 const INPUTS: usize = TOKENS * PITCH;
-pub const STAGE: usize = INPUTS + ROWS * PITCH;
-/// Weights are made this much larger: small ones would lose bits as f16.
-const GAIN: f32 = 64.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -1,16 +1,8 @@
 //! What a long pass does between its matrices, which kernels/tile.rs multiplies. The hyper-connection read is taken
 //! apart here: `streams`, down, `low`, up, `mixed`.
 
+use crate::shape::{D, FF, HC, LOW_ROWS as LOW, LR, N, PICKS};
 use crate::volta::*;
-
-const N: usize = 2048;
-const HC: usize = 4;
-const D: usize = N * HC;
-const LR: usize = 256;
-const FF: usize = 512;
-const PICKS: usize = 9;
-/// Values of a row of the down projection's output: LR, the write gains, and nothing.
-const LOW: usize = 384;
 
 /// Every stream starts as the token's embedding. Grid tokens * 8, block 256.
 #[unsafe(no_mangle)]

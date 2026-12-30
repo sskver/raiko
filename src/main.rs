@@ -1,6 +1,4 @@
 mod bench;
-#[path = "../kernels/both.rs"]
-mod both;
 mod cache;
 mod check;
 mod dflash;
@@ -15,6 +13,8 @@ mod quant;
 mod read;
 mod reference;
 mod sample;
+#[path = "../kernels/shape.rs"]
+mod shape;
 
 use std::cell::Cell;
 use std::fs::File;
@@ -44,10 +44,15 @@ all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
+raiko test MODEL [-d DRAFTER] [--truth FILE] [-g GPU]
+                                      all of the checks below, about two minutes; for after every change
 raiko check MODEL IDS [-d DRAFTER] [-t SIZES] [-g GPU]
                                       compares every layer with the CPU's; SIZES (1,3,8): tokens in each pass
 raiko read MODEL IDS [-g GPU]         reads prompts in long and short passes and compares
-raiko judge MODEL IDS [-g GPU]        compares both with the CPU
+raiko judge MODEL IDS [--truth FILE] [-g GPU]
+                                      compares both with the CPU, or with what it wrote to FILE before
+raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS]
+                                      the CPU's results for `judge`, about a second for each token
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
@@ -75,6 +80,7 @@ fn main() -> Result<()> {
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
             let (mut slow, mut context, mut keep) = (false, 131072, model::KEEP);
+            let mut known = None;
             let (mut most, mut profile, mut room, mut place) = (8184, false, 0.0, Place::Ram);
             for o in rest.chunks(2) {
                 match o {
@@ -88,6 +94,7 @@ fn main() -> Result<()> {
                     ["--drafts", v @ ("drawn" | "likeliest")] => likeliest = *v == "likeliest",
                     ["-c", v] => context = v.parse().context("-c")?,
                     ["-r", v] => most = v.parse().context("-r")?,
+                    ["--truth", v] => known = Some(*v),
                     ["--profile", v] => profile = *v == "yes",
                     ["-k", v] => keep = v.parse().context("-k")?,
                     ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
@@ -120,7 +127,7 @@ fn main() -> Result<()> {
                 return check::pairs(&mut e, ids);
             }
             if cmd == "judge" {
-                return check::judge(&mut e, &m, ids);
+                return check::judge(&mut e, &m, ids, known);
             }
             if cmd == "undo" {
                 return check::undo(&mut e, ids);
@@ -140,6 +147,35 @@ fn main() -> Result<()> {
                 return check::drafts(&mut e, gpu, &mut DraftReference::new(file, &m)?, ids, &sizes);
             }
             check::run(&mut e, &m, ids, &sizes)
+        }
+        ["test", path, ref rest @ ..] => {
+            let (mut gpu, mut drafter, mut known) = (0, None, None);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-d", v] => drafter = Some(*v),
+                    ["--truth", v] => known = Some(*v),
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            let m = Model::open(path)?;
+            let gpu = Gpu::open(gpu)?;
+            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, 8184)?;
+            let file = drafter.map(DraftModel::open).transpose()?;
+            let mut drafter = file.as_ref().map(|f| Drafter::new(&gpu, f, &m)).transpose()?;
+            check::all(&mut e, &m, &mut drafter, file.as_ref(), known)
+        }
+        ["truth", path, ids, file, ref rest @ ..] => {
+            let (mut n, mut keep) = (usize::MAX, model::KEEP);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-n", v] => n = v.parse().context("-n")?,
+                    ["-k", v] => keep = v.parse().context("-k")?,
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            let ids = numbers(ids)?;
+            check::write_truth(&Model::open(path)?, &ids[..n.min(ids.len())], keep, file)
         }
         ["lab", ref rest @ ..] => {
             let (mut gpu, mut only) = (0, None);
@@ -209,7 +245,7 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
     let read = start.elapsed().as_secs_f64();
 
     let start = Instant::now();
-    let (mut kept, mut drafting, mut drafted) = (vec![0; engine::MAXT], 0.0, 0);
+    let (mut kept, mut drafting, mut drafted) = (vec![0; shape::MAXT], 0.0, 0);
     while out.len() < o.n && (o.endless || !out.contains(&end)) {
         let pass = Instant::now();
         let anchor = out[out.len() - 1];

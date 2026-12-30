@@ -7,12 +7,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 use crate::draft::Drafter;
-use crate::engine::{Engine, MAXT, Part};
+use crate::engine::{Engine, Part};
 use crate::gpu::{Gpu, Place, Store};
 use crate::read;
+use crate::shape::MAXT;
 
 /// Tokens of a chunk.
 const CHUNK: usize = 1024;
@@ -101,6 +102,7 @@ impl Cache {
     /// Takes a snapshot of the conversation on the GPU. Does nothing if there is no room for it.
     pub fn save(&mut self, e: &Engine, d: Option<&Drafter>, minor: bool) -> Result<()> {
         let len = e.tokens.len();
+        ensure!(!e.broken, "there is nothing to save after a failed pass");
         self.clock += 1;
         if let Some(s) = self.snapshots.iter_mut().find(|s| s.len == len && s.fits(&e.tokens)) {
             s.used = self.clock;
@@ -158,11 +160,12 @@ impl Cache {
     /// Gets the GPU to where the most of `prompt` is behind it, and says how much that is. At least a token is left.
     pub fn resume(&mut self, e: &mut Engine, mut d: Option<&mut Drafter>, prompt: &[usize]) -> Result<usize> {
         let before = &prompt[..prompt.len() - 1];
+        // rows of tokens that were there before a failed pass are still good
         let same = common(&e.tokens, before);
         let best = (0..self.snapshots.len()).filter(|&i| self.snapshots[i].fits(before)).max_by_key(|&i| self.snapshots[i].len);
         let found = best.map_or(0, |i| self.snapshots[i].len);
         // the GPU may be there already
-        if same == e.tokens.len() && same >= found && d.as_ref().is_none_or(|d| d.len() == same) {
+        if !e.broken && same == e.tokens.len() && same >= found && d.as_ref().is_none_or(|d| d.len() == same) {
             return Ok(same);
         }
         let Some(best) = best else {

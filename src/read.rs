@@ -3,7 +3,6 @@
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
-use crate::both::PAIR_SHARES;
 use crate::dflash::TAPS;
 use crate::engine::*;
 use crate::gpu::{Buffer, Gpu, Kernel, Module};
@@ -11,19 +10,10 @@ use crate::model::*;
 
 /// Tokens the n-gram layer and the raw index keys take at once: they go through rings of 2048 rows.
 const RINGED: usize = 1528;
-/// What a block of kernels/tile.rs takes: tokens, rows, bytes of shared memory.
-const TILE: usize = 192;
-pub const TILE_ROWS: usize = 128;
-pub const TILE_GAIN: f32 = 64.0;
-/// Rows of the router with the shared expert's gate, in whole tiles.
-const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);
-const TILE_SHARED: usize = 2 * (TILE + TILE_ROWS) * 144;
-/// Rows of the hyper-connection's down projection, and of beta and alpha, with the empty ones that fill the tile.
-pub const LOW_ROWS: usize = 384;
-pub const GATE_ROWS: usize = 128;
+/// Shared memory of a block of kernels/tile.rs: two stages.
+const TILE_SHARED: usize = 2 * TILE_STAGE;
 /// Tokens attention takes at once: its shares need a lot of memory.
 const ATTEND: usize = 64;
-const PICKS: usize = TOPK + 1;
 
 pub struct Kernels {
     tile: [Kernel; 5],
@@ -366,6 +356,8 @@ impl Engine<'_> {
             words.iter_mut().zip(e).for_each(|(w, e)| *w = half::f16::from_f32(e).to_bits());
             Ok(())
         })?;
+        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        self.broken = true;
         let (k, s) = &self.long;
         let mut see = |name: &str, l: usize, b: &Buffer| match &mut tap {
             Some(tap) => tap(name, l, b.read_f32(t * N)?),
@@ -383,7 +375,7 @@ impl Engine<'_> {
             s.embed.copy(0, &s.last, t * N * 2)?;
             for (l, layer) in self.layers.iter().enumerate() {
                 let write = l > 0;
-                if l == PLE_LAYER {
+                if l == self.m.ngram_layer {
                     let [kn, qn, cn] = &n.norms;
                     let all = (&s.all, t.div_ceil(TILE));
                     self.tile(&[n.input_long.ptr, 0, 0, 0], 16, N, NGRAM_ROWS, all, &s.order, s.embed.ptr, s.rows.ptr)?;
@@ -397,7 +389,7 @@ impl Engine<'_> {
                         self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, n.history.ptr, n.conv.ptr, pos])?;
                     }
                 }
-                self.read_mix(t, &layer.mix[0], write && l != PLE_LAYER)?;
+                self.read_mix(t, &layer.mix[0], write && l != self.m.ngram_layer)?;
                 see("mixer_in", l, &s.x)?;
                 if let Some(i) = TAPS.iter().position(|&tap| tap == l) {
                     s.taps.copy(i * s.most * N * 4, &s.x, t * N * 4)?;
@@ -412,7 +404,7 @@ impl Engine<'_> {
                 see("ffn_out", l, &s.last)?;
             }
             self.read_mix(t, &self.head.0, true)?;
-            see("final", NL, &s.x)?;
+            see("final", self.layers.len(), &s.x)?;
             let [q, d] = &self.head.1;
             // the last token's logits
             s.tasks.write(0, &[0u32, 0, 1])?;
@@ -422,6 +414,7 @@ impl Engine<'_> {
         self.gpu.sync()?;
         self.lap("head")?;
         self.tokens = all;
+        self.broken = false;
         self.kept = t;
         self.logged = 0;
         Ok(())

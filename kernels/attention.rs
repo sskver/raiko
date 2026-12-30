@@ -1,24 +1,10 @@
 //! Attention, after its input matrices: `prepare` norms and rotates the heads and adds the tokens to the cache, `attend`
 //! does the softmax over a share of the cached tokens, `gather` puts the shares together and applies the gate.
 
-use crate::both::PAIR_SHARES;
 use crate::tensor::*;
+use crate::shape::{ATTENTION_ROWS as INPUT, HD as S, IXD as IS, IXH as IQ, NKV as KV, NQH as Q, NROT as ROTATED, PAIR_SHARES, POOL, RING, SHARES};
 use crate::volta::*;
 
-const Q: usize = 16; // query heads
-const KV: usize = 2; // key and value heads
-const S: usize = 256; // head size
-const ROTATED: usize = 64;
-const INPUT: usize = Q * 2 * S + 2 * KV * S; // a query and a gate for each head; keys; values
-
-// the index that picks blocks of tokens: query heads, their size, tokens a block
-const IQ: usize = 4;
-const IS: usize = 128;
-const POOL: usize = 4;
-const RING: usize = 2048; // rows of raw index keys kept, a position's at position % RING
-
-/// Shares of the tokens for each query and key/value head.
-const SHARES: usize = 33;
 /// Tokens a block of `attend` takes at once.
 const CELLS: usize = 32;
 const HEADS: usize = Q / KV; // query heads for each key/value head

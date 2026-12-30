@@ -1,5 +1,6 @@
 //! The part of the CUDA driver raiko needs, loaded at run time.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -115,12 +116,22 @@ pub struct Store {
 struct Loaded {
     gpu: Gpu,
     raw: Handle,
+    params: HashMap<String, Vec<Param>>,
+}
+/// A kernel's parameter, as its PTX declares it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Param {
+    Pointer,
+    U32,
+    Other,
 }
 pub struct Module(Rc<Loaded>);
 
 pub struct Kernel {
     module: Rc<Loaded>,
     raw: Handle,
+    name: String,
+    params: Vec<Param>,
 }
 
 struct Event<'a>(&'a Gpu, Handle);
@@ -189,7 +200,7 @@ impl Gpu {
         // SAFETY: zero-terminated PTX, and one option or none
         let r = unsafe { (d.cuModuleLoadDataEx)(&mut raw, text.as_ptr().cast(), registers.is_some() as c_uint, &mut option, &mut value) };
         d.check(r, "loading the kernels")?;
-        Ok(Module(Rc::new(Loaded { gpu: self.clone(), raw })))
+        Ok(Module(Rc::new(Loaded { gpu: self.clone(), raw, params: params(ptx) })))
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -218,6 +229,23 @@ impl Gpu {
         }
         Ok(ms)
     }
+}
+
+/// Every kernel's parameters.
+fn params(ptx: &str) -> HashMap<String, Vec<Param>> {
+    let mut kernels = HashMap::new();
+    for entry in ptx.split(".entry ").skip(1) {
+        let Some((name, rest)) = entry.split_once('(') else { continue };
+        let list = rest.split_once(')').map_or("", |(list, _)| list);
+        let kind = |p: &str| match () {
+            _ if p.contains(".ptr") => Param::Pointer,
+            _ if p.contains(".u32") => Param::U32,
+            _ => Param::Other,
+        };
+        let params = list.split(',').filter(|p| p.contains(".param")).map(kind).collect();
+        kernels.insert(name.trim().to_string(), params);
+    }
+    kernels
 }
 
 impl Drop for Event<'_> {
@@ -317,7 +345,8 @@ impl Module {
         // a launch may ask for up to 96 KB of shared memory, twice the default limit
         const MAX_DYNAMIC_SHARED: c_int = 8;
         d.check(unsafe { (d.cuFuncSetAttribute)(raw, MAX_DYNAMIC_SHARED, 96 << 10) }, "kernel attribute")?;
-        Ok(Kernel { module: self.0.clone(), raw })
+        let params = self.0.params.get(name).with_context(|| format!("no parameters of {name} in the PTX"))?.clone();
+        Ok(Kernel { module: self.0.clone(), raw, name: name.into(), params })
     }
 }
 impl Drop for Loaded {
@@ -342,6 +371,16 @@ impl Kernel {
     /// # Safety
     /// `args` must be the kernel's parameters in order, 8 bytes each or less, and every pointer good for what it does.
     pub unsafe fn launch(&self, blocks: usize, block: (u32, u32), shared: usize, args: &[u64]) -> Result<()> {
+        // the driver would read past the end, or take a pointer for a number, and say nothing
+        ensure!(args.len() == self.params.len(), "{} takes {} parameters, not {}", self.name, self.params.len(), args.len());
+        for (i, (a, p)) in args.iter().zip(&self.params).enumerate() {
+            let fine = match p {
+                Param::Pointer => *a == 0 || *a > u32::MAX as u64,
+                Param::U32 => *a <= u32::MAX as u64,
+                Param::Other => true,
+            };
+            ensure!(fine, "parameter {i} of {} is a {p:?}, and {a:#x} is not", self.name);
+        }
         let mut p: Vec<*mut c_void> = args.iter().map(|a| (a as *const u64).cast_mut().cast()).collect();
         // SAFETY: the caller's promise
         unsafe { self.launch_with((blocks, 1), block, shared, &mut p) }
@@ -366,5 +405,18 @@ impl Kernel {
         let d = &self.module.gpu.0.driver;
         // SAFETY: attribute 9 is the shared memory carveout, in percent
         d.check(unsafe { (d.cuFuncSetAttribute)(self.raw, 9, 100) }, "kernel attribute")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_parameters() {
+        let ptx = ".visible .entry a(\n\t.param .u64 .ptr .align 1 a_0,\n\t.param .u32 a_1\n)\n{\n}\n.visible .entry b()\n{\n}";
+        let p = params(ptx);
+        assert_eq!(p["a"], [Param::Pointer, Param::U32]);
+        assert!(p["b"].is_empty());
     }
 }

@@ -2,13 +2,14 @@
 //! layer that makes it.
 
 use std::cell::RefCell;
+use std::io::Write;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
 use crate::cache::{Cache, read_prompt};
-use crate::dflash::DraftReference;
+use crate::dflash::{DraftModel, DraftReference};
 use crate::draft::Drafter;
-use crate::engine::{Engine, MAXT};
+use crate::engine::Engine;
 use crate::gpu::Place;
 use crate::model::*;
 use crate::reference::Reference;
@@ -50,14 +51,14 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     let seen = seen.take();
 
     // worst relative rms error of a token, by name and layer
-    let mut worst = vec![vec![(0f64, 0usize); NL + 1]; NAMES.len()];
+    let mut worst = vec![vec![(0f64, 0usize); m.layers.len() + 1]; NAMES.len()];
     // where rounding made another expert the last pick, the outputs cannot be compared
     let (mut picks, mut other) = (0, vec![]);
     let (mut at, mut pass) = (0, 0);
     while at < prompt.len() {
         let t = sizes[pass.min(sizes.len() - 1)].min(prompt.len() - at).min(MAXT);
         pass += 1;
-        let inputs: Vec<Vec<f32>> = (0..=NL).map(|l| (at..at + t).flat_map(|p| seen[p].0[l].clone()).collect()).collect();
+        let inputs: Vec<Vec<f32>> = (0..=m.layers.len()).map(|l| (at..at + t).flat_map(|p| seen[p].0[l].clone()).collect()).collect();
         let mut output = [0f64; MAXT];
         let mut tap = |name: &str, l: usize, got: Vec<f32>| {
             let i = NAMES.iter().position(|n| *n == name).unwrap_or(0);
@@ -104,7 +105,7 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     }
     println!("worst error of a layer given exact streams (at token)");
     for (i, name) in NAMES.iter().enumerate().take(EXPERTS) {
-        let mut o: Vec<usize> = (0..=NL).collect();
+        let mut o: Vec<usize> = (0..=m.layers.len()).collect();
         o.sort_by(|&a, &b| worst[i][b].0.total_cmp(&worst[i][a].0));
         let line: Vec<String> = o[..4].iter().map(|&l| format!("{:.1e} layer {l} ({})", worst[i][l].0, worst[i][l].1)).collect();
         println!("  {name:<10}{}", line.join("   "));
@@ -209,7 +210,8 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         println!("{name}: logits off by {e:.1e}; best {:.2?} and {:.2?}", best(a), best(b));
         // short passes round more; `judge` tells which are closer to the truth
         if e.is_nan() || e > 0.5 {
-            return by_layer(engine, prompt);
+            by_layer(engine, prompt)?;
+            bail!("long passes expect something else than short ones");
         }
     }
     Ok(())
@@ -217,6 +219,7 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 
 /// Where long passes leave the short ones' way: every layer's results, in the order they are made.
 fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    let layers = engine.layers.len();
     type Seen = Vec<(String, usize, Vec<f32>)>;
     let n = crate::read::pass(prompt.len(), engine.long.1.most);
     engine.reset()?;
@@ -245,7 +248,7 @@ fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         let errors: Vec<f64> = v.chunks_exact(N).zip(want.2.chunks_exact(N)).map(error).collect();
         let mut sorted = errors.clone();
         sorted.sort_by(f64::total_cmp);
-        if l < 4 || l == NL {
+        if l < 4 || l == layers {
             println!("  layer {l} {name:<9} middle {:.1e}, worst {:.1e}, first tokens {:.3?}", sorted[n / 2], sorted[n - 1], &errors[..4]);
         }
         Ok(())
@@ -254,23 +257,57 @@ fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     anyhow::bail!("the long passes compute something else")
 }
 
-/// Both ways of reading against the CPU's floats, by the last hidden state of every token. Slow: the CPU takes most of
-/// a second for a token.
-pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize]) -> Result<()> {
-    let prompt = &prompt[..crate::read::pass(prompt.len(), engine.long.1.most)];
-    let want = RefCell::new(vec![]);
+/// The CPU's last hidden state for every token.
+pub fn truth(m: &Model, prompt: &[usize], keep: usize, mut see: impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+    let last = RefCell::new(vec![]);
     let mut r = Reference::new(m);
-    r.keep = engine.keep;
+    r.keep = keep;
     r.tap = Some(Box::new(|name, _, v| {
         if name == "final" {
-            want.borrow_mut().push(v.to_vec());
+            *last.borrow_mut() = v.to_vec();
         }
     }));
     for &t in prompt {
         r.step(t)?;
+        see(&last.borrow())?;
     }
-    r.tap = None;
-    let want = want.take();
+    Ok(())
+}
+/// The same into a file: how many blocks attention kept, then for each token its number and f32 [N].
+pub fn write_truth(m: &Model, prompt: &[usize], keep: usize, path: &str) -> Result<()> {
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(&(keep as u32).to_le_bytes())?;
+    let mut tokens = prompt.iter();
+    truth(m, prompt, keep, |v| {
+        let token = tokens.next().map_or(0, |t| *t as u32);
+        let bytes: Vec<u8> = token.to_le_bytes().into_iter().chain(v.iter().flat_map(|v| v.to_le_bytes())).collect();
+        Ok(f.write_all(&bytes)?)
+    })
+}
+fn read_truth(path: &str, prompt: &[usize], keep: usize) -> Result<Vec<Vec<f32>>> {
+    let words: Vec<u32> = std::fs::read(path)?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    ensure!(words.first() == Some(&(keep as u32)), "{path} was made with another number of blocks");
+    let rows = words[1..].chunks_exact(N + 1);
+    ensure!(rows.clone().zip(prompt).all(|(row, t)| row[0] as usize == *t), "{path} is about other tokens");
+    Ok(rows.take(prompt.len()).map(|row| row[1..].iter().map(|v| f32::from_bits(*v)).collect()).collect())
+}
+
+/// Both ways of reading against the CPU's floats, by the last hidden state of every token. Slow: the CPU takes most of
+/// a second for a token.
+/// `known`: what `truth` wrote for these tokens, or for more.
+pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize], known: Option<&str>) -> Result<()> {
+    let want = match known {
+        Some(path) => read_truth(path, prompt, engine.keep)?,
+        None => {
+            let mut want = vec![];
+            truth(m, prompt, engine.keep, |v| {
+                want.push(v.to_vec());
+                Ok(())
+            })?;
+            want
+        }
+    };
+    let prompt = &prompt[..crate::read::pass(want.len(), engine.long.1.most)];
     for (name, long) in [("short", false), ("long", true)] {
         engine.reset()?;
         let mut got = vec![];
@@ -294,12 +331,39 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize]) -> Result<()> {
             (e[e.len() / 2], e[e.len() * 9 / 10])
         });
         println!("{name} passes against the CPU, (middle, 90%) error in each quarter of {} tokens: {:.3?}", prompt.len(), quarters.collect::<Vec<_>>());
+        // a middle hides what happens to a few, so they are counted
+        let (far, wrong) = (errors.iter().filter(|e| **e > 0.5).count(), errors.iter().filter(|e| e.is_nan() || **e > 1.0).count());
+        println!("  {far} tokens off by more than 0.5, {wrong} by more than 1");
+        // do both still expect the same token? For the worst, and for some of all
+        let mut order: Vec<usize> = (0..errors.len()).collect();
+        order.sort_by(|&a, &b| errors[b].total_cmp(&errors[a]));
+        let head = Reference::new(m);
+        let best = |x: &[f32]| -> Result<[(usize, f32); 2]> {
+            let logits = head.matvec(m.gguf.tensor("output.weight")?, x);
+            let top = crate::reference::top(&logits, 2);
+            Ok([(top[0], logits[top[0]]), (top[1], logits[top[1]])])
+        };
+        let row = |t: usize| Ok::<_, anyhow::Error>((best(&got[t * N..][..N])?, best(&want[t])?));
+        for &t in &order[..wrong.min(8)] {
+            let (a, b) = row(t)?;
+            println!("  token {t} ({}): off by {:.2}, sizes {:.0} and {:.0}; best {a:.2?}, the CPU's {b:.2?}", prompt[t], errors[t], rms(got[t * N..][..N].iter().copied()), rms(want[t].iter().copied()));
+        }
+        let some: Vec<usize> = (0..errors.len()).step_by(30).collect();
+        let mut same = 0;
+        for &t in &some {
+            let (a, b) = row(t)?;
+            same += (a[0].0 == b[0].0) as usize;
+        }
+        println!("  the likeliest next token is the same for {same} of {} tokens", some.len());
     }
     Ok(())
 }
 
 /// The first attention layer with tokens in pairs and alone: the same numbers go in, so the same must come out.
 pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    let Some(first) = engine.m.layers.iter().position(|k| *k == Kind::Attention) else {
+        return Ok(());
+    };
     let mut all: Vec<Vec<f32>> = vec![];
     for pairs in [false, true] {
         engine.reset()?;
@@ -312,7 +376,7 @@ pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
                 break;
             }
             let mut tap = |name: &str, l: usize, v: Vec<f32>| {
-                if l == 3 && name == "mixer_out" {
+                if l == first && name == "mixer_out" {
                     seen.extend(v);
                 }
                 Ok(())
@@ -389,6 +453,17 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
     }
     want.push(after);
     let all = [all[0], all[1], all[2], &longer];
+    // a pass that fails halfway must not leave anything behind
+    e.reset()?;
+    let mut cache = Cache::new(&gpu, place, 4 << 30);
+    run(e, &mut cache, all[0])?;
+    let mut fail = |_: &str, l: usize, _: Vec<f32>| if l == 5 { bail!("on purpose") } else { Ok(()) };
+    ensure!(e.forward(&[1000, 2000], 1, None, Some(&mut fail)).is_err() && e.forward(&[1000], 1, None, None).is_err(), "went on after a failed pass");
+    let (known, _, seen) = run(e, &mut cache, all[0])?;
+    ensure!(known > 0 && seen == want[0], "a failed pass leaves something behind");
+    println!("after a failed pass: knew {known}, and the same comes out");
+    drop(cache);
+
     // all in one cache with much room, then with little, so that it has to drop things
     for (limit, order) in [(4 << 30, &[0, 1, 3, 0, 2, 0, 1, 2, 2, 3, 1][..]), (700 << 20, &[0, 1, 0, 2, 0, 1, 2, 2, 1])] {
         e.reset()?;
@@ -401,5 +476,43 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
             ensure!(wrong == 0 && cache.taken <= limit, "the cache changes what the model expects, or takes too much");
         }
     }
+    Ok(())
+}
+
+/// Everything above that needs no hour, with one load of the model. `truth`: the CPU's results for the first tokens of
+/// testdata/prompt.txt, from `raiko truth`.
+pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&DraftModel>, known: Option<&str>) -> Result<()> {
+    let prompt: Vec<usize> = include_str!("../testdata/prompt.txt").split(',').map(|t| t.trim().parse()).collect::<Result<_, _>>()?;
+    let short = &prompt[..19];
+    let mut failed = vec![];
+    let mut report = |name: &'static str, r: Result<()>| {
+        match &r {
+            Ok(()) => println!("---- {name}: ok\n"),
+            Err(e) => {
+                println!("---- {name}: FAILED, {e:#}\n");
+                failed.push(name);
+            }
+        }
+    };
+    let keep = e.keep;
+    // few enough that attention has to choose among the blocks of a short prompt
+    e.keep = 3;
+    report("layers against the CPU, and taking tokens back", run(e, m, short, &[8, 3, 8]));
+    e.keep = keep;
+    if let (Some(gpu), Some(file)) = (d.as_mut(), file) {
+        gpu.reset();
+        report("drafts against the CPU", DraftReference::new(file, m).and_then(|mut cpu| drafts(e, gpu, &mut cpu, short, &[8, 3, 8])));
+        gpu.reset();
+    }
+    report("long passes against short ones", read(e, &prompt[..3003]));
+    report("tokens in pairs against alone", pairs(e, &prompt));
+    let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];
+    report("coming back to conversations", cache(e, d, &two, Place::Ram));
+    match known {
+        Some(path) => report("all of it against the CPU", judge(e, m, &prompt[..3003], Some(path))),
+        None => println!("---- against the CPU: skipped, it needs --truth FILE (see `raiko truth`)\n"),
+    }
+    ensure!(failed.is_empty(), "failed: {}", failed.join("; "));
+    println!("all checks passed");
     Ok(())
 }

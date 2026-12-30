@@ -1,0 +1,110 @@
+//! Every size that the kernels and the program that starts them must agree on. Both compile this file, so a size is
+//! written once. They are fixed when raiko is built, which is what lets the kernels be fast; `Model::open` compares them
+//! with the model file. Which layer does what is not here: the file says so.
+//!
+//! For a model of the same parts in other sizes: change them here, build, and run `raiko test`. The assertions at the end
+//! name kernels that only work with the sizes they have now. A new kind of layer needs a kernel, a `Kind` in src/model.rs
+//! and its place in src/reference.rs, src/engine.rs and src/read.rs.
+#![allow(dead_code)]
+
+// ---- the model ----
+
+pub const N: usize = 2048; // width
+pub const HC: usize = 4; // hyper-connection streams
+pub const D: usize = N * HC;
+pub const LR: usize = 256; // the hyper-connections' low rank
+pub const VOCAB: usize = 248320;
+
+pub const NEXP: usize = 256;
+pub const TOPK: usize = 8;
+pub const FF: usize = 512;
+
+// recurrent layers: key heads, value heads, head size, convolution channels (q, k, v)
+pub const NKH: usize = 16;
+pub const NVH: usize = 32;
+pub const HS: usize = 128;
+pub const NCH: usize = (2 * NKH + NVH) * HS;
+
+// attention layers: query heads, key/value heads, head size, rotated values
+pub const NQH: usize = 16;
+pub const NKV: usize = 2;
+pub const HD: usize = 256;
+pub const NROT: usize = 64;
+
+// their sparse index: heads, head size, tokens a block
+pub const IXH: usize = 4;
+pub const IXD: usize = 128;
+pub const POOL: usize = 4;
+
+// rows of the matrices with several outputs: a layer's input matrix, the index's, the n-gram layer's, the router's with
+// the shared expert's gate
+pub const RECURRENT_ROWS: usize = NCH + NVH * HS;
+pub const ATTENTION_ROWS: usize = NQH * 2 * HD + 2 * NKV * HD;
+pub const INDEX_ROWS: usize = (IXH + 1) * IXD;
+pub const NGRAM_ROWS: usize = D + N;
+/// Experts of a token, the shared one included.
+pub const PICKS: usize = TOPK + 1;
+
+// ---- the drafter, DFlash 2 ----
+
+pub const DRAFT_LAYERS: usize = 5;
+/// Layers of the big model it looks at.
+pub const DRAFT_TAPS: usize = 5;
+pub const DRAFT_HEADS: usize = 16;
+pub const DRAFT_KV: usize = 2;
+pub const DRAFT_HD: usize = 128;
+pub const DRAFT_FF: usize = 3 * N;
+/// The last real token and the seven to come.
+pub const DRAFT_BLOCK: usize = 8;
+/// Tokens it looks back.
+pub const DRAFT_WINDOW: usize = 2048;
+/// Values that share a dynamic convolution weight, and how many such groups there are.
+pub const DRAFT_GROUP: usize = 16;
+pub const DRAFT_GROUPS: usize = N / DRAFT_GROUP;
+/// Slots of its ring that one GPU block looks at, and blocks for a key/value head: the last has the draft's own rows.
+pub const DRAFT_KEYS: usize = 128;
+pub const DRAFT_SHARES: usize = DRAFT_WINDOW / DRAFT_KEYS + 1;
+
+// ---- how raiko works ----
+
+/// Tokens a short pass can take.
+pub const MAXT: usize = 8;
+/// Rows of the rings with the last tokens' n-gram values and raw index keys, a position's at position % RING.
+pub const RING: usize = 2048;
+/// The same for the recurrent layers' convolutions. Nothing has to move this way, and dropping the last few tokens takes
+/// no work.
+pub const HISTORY: usize = 16;
+/// What a token does to a recurrent head's state: its key, delta for every column, and the factor.
+pub const LOG: usize = 2 * HS + 4;
+/// GPU blocks that share the cells of a token and a key/value head: 32 with cells, and one for the newest.
+pub const SHARES: usize = 33;
+/// The same for a pair of tokens (`attention_pair`), 64 cells after 64 in turn. Each leaves only one result, for what a
+/// result takes to write and read is worth 64 cells.
+pub const PAIR_SHARES: usize = 12;
+/// Lanes that share a row of logits (kernels/top.rs).
+pub const LANES: usize = 4096;
+
+// what a GPU block of kernels/tile.rs takes: tokens, rows, values of a row at a time; bytes from a row to the next (8
+// values more, so that the lanes read other banks), and of a stage; and how much larger it makes the weights, which
+// would lose bits as f16
+pub const TILE: usize = 192;
+pub const TILE_ROWS: usize = 128;
+pub const TILE_VALUES: usize = 64;
+pub const TILE_PITCH: usize = (TILE_VALUES + 8) * 2;
+pub const TILE_STAGE: usize = (TILE + TILE_ROWS) * TILE_PITCH;
+pub const TILE_GAIN: f32 = 64.0;
+/// Rows of the hyper-connection's down projection with the empty ones that fill the tile.
+pub const LOW_ROWS: usize = (LR + HC).next_multiple_of(TILE_ROWS);
+/// The same for beta and alpha, and for the router.
+pub const GATE_ROWS: usize = (2 * NVH).next_multiple_of(TILE_ROWS);
+pub const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);
+
+// What the kernels take for granted, and would silently get wrong with other sizes.
+const _: () = {
+    assert!(N.is_multiple_of(1024) && FF.is_multiple_of(256), "rows are split into chunks of 512 and 32 values");
+    assert!(HS == 128 && NVH == 32 && NKH == 16, "kernels/recurrent.rs is laid out for these heads");
+    assert!(NQH == 8 * NKV && HD == 256, "8 query heads of two tokens fill the tensor cores' 16 rows");
+    assert!(IXH == 4 && IXD == 128, "kernels/choose.rs puts 4 heads into a matrix");
+    assert!(NEXP <= 256 && TOPK == 8, "an expert's number is a byte, and a lane has a pick");
+    assert!(HISTORY == 16 && RING.is_multiple_of(HISTORY), "read::pass relies on 16 rows");
+};

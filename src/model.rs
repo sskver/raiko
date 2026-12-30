@@ -6,49 +6,30 @@ use anyhow::{Result, ensure};
 
 use crate::gguf::{Gguf, Tensor};
 
-pub const N: usize = 2048; // width
-pub const HC: usize = 4; // hyper-connection streams
-pub const D: usize = N * HC;
-pub const LR: usize = 256; // the hyper-connections' low rank
-pub const NL: usize = 40;
-pub const VOCAB: usize = 248320;
+pub use crate::shape::*;
 
-pub const NEXP: usize = 256;
-pub const TOPK: usize = 8;
-pub const FF: usize = 512;
-
-// recurrent layers: key heads, value heads, head size, convolution channels (q, k, v)
-pub const NKH: usize = 16;
-pub const NVH: usize = 32;
-pub const HS: usize = 128;
-pub const NCH: usize = (2 * NKH + NVH) * HS;
-
-// attention layers: query heads, key/value heads, head size, rotated values
-pub const NQH: usize = 16;
-pub const NKV: usize = 2;
-pub const HD: usize = 256;
-pub const NROT: usize = 64;
-
-// their sparse index: heads, head size, tokens a block, blocks kept
-pub const IXH: usize = 4;
-pub const IXD: usize = 128;
-pub const POOL: usize = 4;
+/// Index blocks that attention looks at.
 pub const KEEP: usize = 512;
 
 // n-gram embedding
-pub const PLE_LAYER: usize = 1;
 pub const PLE_HEADS: usize = 16;
 pub const PLE_DIM: usize = 128;
-
-pub fn is_attention(layer: usize) -> bool {
-    layer % 4 == 3
-}
 
 /// Tokens in the longest n-gram.
 pub const NGRAM: usize = 3;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Recurrent,
+    Attention,
+}
+
 pub struct Model {
     pub gguf: Gguf,
+    /// what each layer mixes tokens with
+    pub layers: Vec<Kind>,
+    /// the layer before which the n-gram embedding is added
+    pub ngram_layer: usize,
     pub eps: f32,
     pub rope_base: f32,
 }
@@ -60,12 +41,20 @@ impl Model {
         let arch = gguf.str("general.architecture")?;
         ensure!(arch == "qwen4exp", "a {arch} model, raiko only runs Qwen4-35B-A3B");
         for (key, want) in [
-            ("block_count", NL + 1), // the last one is the MTP layer
             ("embedding_length", N),
             ("attention.head_count", NQH),
             ("attention.head_count_kv", NKV),
             ("attention.key_length", HD),
             ("rope.dimension_count", NROT),
+            ("expert_feed_forward_length", FF),
+            ("expert_shared_feed_forward_length", FF),
+            ("attention.indexer.head_count", IXH),
+            ("attention.indexer.key_length", IXD),
+            ("ssm.group_count", NKH),
+            ("ssm.time_step_rank", NVH),
+            ("ssm.conv_kernel", 4),
+            ("ple.conv_kernel", 4),
+            ("ple.ngram_size", NGRAM),
             ("expert_count", NEXP),
             ("expert_used_count", TOPK),
             ("hyper_connection.count", HC),
@@ -79,7 +68,19 @@ impl Model {
         for (key, want) in [("head_offsets", PLE_HEADS), ("head_vocab_sizes", PLE_HEADS), ("layer_multipliers", 3)] {
             ensure!(gguf.ints(&format!("qwen4exp.ple.{key}"))?.len() == want, "ple.{key} does not hold {want} values");
         }
+        // the last layers are for MTP, which raiko does not use
+        let count = (gguf.num("qwen4exp.block_count")? - gguf.num("qwen4exp.nextn_predict_layers")?) as usize;
+        let recurrent = gguf.ints("qwen4exp.attention.recurrent_layers")?;
+        ensure!(count > 0 && recurrent.len() >= count, "recurrent_layers says nothing about some of the {count} layers");
+        let layers: Vec<Kind> = recurrent[..count].iter().map(|r| if *r != 0 { Kind::Recurrent } else { Kind::Attention }).collect();
+        for (l, ratio) in gguf.ints("qwen4exp.attention.compress_ratios")?.iter().enumerate().take(count) {
+            ensure!(layers[l] == Kind::Recurrent || *ratio == POOL as u64, "layer {l} has index blocks of {ratio} tokens, raiko needs {POOL}");
+        }
+        let ngram = gguf.ints("qwen4exp.ple.layers")?;
+        ensure!(ngram.len() == 1 && (1..count as u64).contains(&ngram[0]), "n-gram embeddings at layers {ngram:?}, raiko needs one, not at the first");
         let m = Self {
+            ngram_layer: ngram[0] as usize,
+            layers,
             eps: gguf.num("qwen4exp.attention.layer_norm_rms_epsilon")? as f32,
             rope_base: gguf.num("qwen4exp.rope.freq_base")? as f32,
             gguf,
@@ -132,7 +133,7 @@ impl Model {
         }
         let table = self.gguf.tensor("per_layer_token_embd.weight")?;
         ensure!(table.ne[0] == PLE_DIM, "the n-gram table is {} wide, raiko needs {PLE_DIM}", table.ne[0]);
-        for l in 0..NL {
+        for (l, kind) in self.layers.iter().enumerate() {
             let mut want = vec![
                 ("hc_attn_norm.weight", D, 1, 1),
                 ("hc_attn_down_inject.weight", D, LR + HC, 1),
@@ -149,7 +150,7 @@ impl Model {
                 ("ffn_up_shexp.weight", N, FF, 1),
                 ("ffn_down_shexp.weight", FF, N, 1),
             ];
-            want.extend(if is_attention(l) {
+            want.extend(if *kind == Kind::Attention {
                 vec![
                     ("attn_q.weight", N, NQH * 2 * HD, 1),
                     ("attn_k.weight", N, NKV * HD, 1),
@@ -173,7 +174,7 @@ impl Model {
                     ("ssm_out.weight", NVH * HS, N, 1),
                 ]
             });
-            if l == PLE_LAYER {
+            if l == self.ngram_layer {
                 want.extend([
                     ("ple_key.weight", N, D, 1),
                     ("ple_value.weight", N, N, 1),
@@ -198,15 +199,15 @@ impl Model {
             *match name.as_str() {
                 "per_layer_token_embd.weight" | "token_embd.weight" => &mut host,
                 "output.weight" => &mut head,
-                n if n.starts_with(&format!("blk.{NL}.")) => &mut mtp,
+                n if n.starts_with(&format!("blk.{}.", self.layers.len())) => &mut mtp,
                 n if n.contains("_exps.") => &mut experts,
                 _ => &mut dense,
             } += t.bytes;
         }
         let line = |name: &str, bytes: usize| println!("  {name:<9}{:7.2} GiB", bytes as f64 / (1u64 << 30) as f64);
-        // K/V as int8 with an f16 scale per 64 values, and the index's f16 block keys
-        let kv = (NL / 4 * (2 * NKV * (HD + 2 * HD / 64) + 2 * IXD / POOL)) << 18;
-        let state = (NL - NL / 4) * 4 * (NVH * HS * HS + 3 * NCH);
+        let attention = self.layers.iter().filter(|k| **k == Kind::Attention).count();
+        let kv = (attention * 2 * (2 * NKV * HD + IXD / POOL)) << 17;
+        let state = (self.layers.len() - attention) * 4 * (NVH * HS * HS + 3 * NCH);
         println!("{}", self.gguf.str("general.name")?);
         for (ty, bytes) in types {
             line(&format!("{ty:?}"), bytes);
@@ -216,7 +217,7 @@ impl Model {
         line("dense", dense);
         line("head", head);
         line("state", state);
-        line("K/V 256K", kv);
+        line("K/V 128K", kv);
         line("total", experts + dense + head + state + kv);
         println!("RAM");
         line("tables", host);

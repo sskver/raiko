@@ -155,7 +155,7 @@ fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
     let mut total = [0f32; 9];
     // GPU blocks for a pair, and what is new
     let names = [
-        ("attention_attend_read", 33), ("lab_solo", 16), ("lab_solo_ahead", 16), ("lab_pair_4", 4), ("lab_pair_8", 8), ("attention_pair", crate::both::PAIR_SHARES),
+        ("attention_attend_read", 33), ("lab_solo", 16), ("lab_solo_ahead", 16), ("lab_pair_4", 4), ("lab_pair_8", 8), ("attention_pair", crate::shape::PAIR_SHARES),
         ("lab_pair_16", 16), ("lab_pair_ahead", 16), ("lab_split", 8),
     ];
     let mut union = 0.0;

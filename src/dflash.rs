@@ -14,18 +14,13 @@ use crate::reference::{dot, inv_rms, silu, top};
 use crate::sample::{Draft, Sampler};
 
 /// Layers whose mixer input it is given, one after each of the config's target_layer_ids.
-pub const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
-pub const LAYERS: usize = 5;
-/// The last real token and the seven to come.
-pub const BLOCK: usize = 8;
+pub const TAPS: [usize; DRAFT_TAPS] = [20, 24, 28, 32, 36];
 pub const MASK: usize = 248077;
-pub const HEADS: usize = 16;
-pub const KV_HEADS: usize = 2;
-pub const HD: usize = 128;
-pub const WINDOW: usize = 2048;
-/// Values that share a dynamic convolution weight.
-const GROUP: usize = 16;
-pub const GROUPS: usize = N / GROUP;
+pub use crate::shape::{
+    DRAFT_BLOCK as BLOCK, DRAFT_GROUPS as GROUPS, DRAFT_HD as HD, DRAFT_HEADS as HEADS, DRAFT_KV as KV_HEADS, DRAFT_LAYERS as LAYERS,
+    DRAFT_WINDOW as WINDOW,
+};
+use crate::shape::{DRAFT_GROUP as GROUP, DRAFT_TAPS};
 pub const RANK: usize = 256;
 pub const PICKS: usize = 16;
 const EPS: f32 = 1e-6;
