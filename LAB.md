@@ -305,6 +305,29 @@ A warp fetched its inputs from shared memory once for each of its two rows. ms a
 
 Writing: chat 215 -> 222 tok/s at temperature 0, 210 -> 217 at 1, agent prompts 230 -> 237. The same text.
 
+### The recurrent kernel for writing
+
+It had a block of 1024 threads for each of the 32 heads: 32 of 80 cores. Now two blocks of 512 for a head. All that needs no
+state comes first and for all tokens at once (convolution, norms, gates), and the loop shuffles once a token, as the one for
+long passes did. The halves of a head meet once, for the norm of the output; only then is the log for taking tokens back
+overwritten, as the other half may still be reading it.
+
+| us a launch, 1 / 8 tokens | recurrent | ms a pass, 1 / 2 / 4 / 8 tokens |
+|---|---|---|
+| before | 18.6 / 50.9 | 7.27 / 8.40 / 11.04 / 15.67 |
+| now | **12.8 / 22.5** | 7.11 / 8.20 / 10.65 / **14.86** |
+
+Writing: chat 222 -> 236 tok/s at temperature 0, 217 -> 232 at 1, agent prompts 237 -> 242, editing 331 -> 345.
+
+It rounds differently, so texts part after 3 to 107 tokens. Is it as good? Given the same input, every layer is exactly as far
+off the CPU as before. And the old kernel with one gate changed by a ten millionth parts from itself after 0 to 187 tokens. Over
+3,003 tokens against the CPU, both kernels as they are and nudged twice:
+
+| | off by more than 50% | by more than 100% | middle error of the first quarter |
+|---|---|---|---|
+| old | 164, 139, 180 | 27, 23, 29 | 0.174, 0.176, 0.177 |
+| new | 175, 176, 178 | 36, 28, 31 | 0.180, 0.173, 0.172 |
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every

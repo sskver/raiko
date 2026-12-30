@@ -5,9 +5,10 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 ## Before calling a kernel done
 
 - **Count the GPU blocks. The V100 has 80 cores.** Fewer blocks than that, and the rest idle; a few more than 80 that do not
-  fit two to a core, and everything takes two rounds. It got us three times:
+  fit two to a core, and everything takes two rounds. It got us four times:
   - the top 8 of long passes, on too few cores
   - the shared expert, on 16 of 80: 50 of `route`'s 64 us
+  - the recurrent kernel for writing: one block a head, 32 heads. 51 us, 23 since
   - the experts' `down`: 128 blocks of 50 KB each, two rounds: 81 us, not 51
 - **Shared memory: 48 KB a block at most, if two are to fit a core.** A jump between 7 and 8 tokens is the sign.
 - **No spills.** `ptxas -v` tells. `hidden()` keeps the compiler from holding every address in a register.
@@ -20,4 +21,6 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - A kernel cut short loses the loads that nothing uses any more. Make it use them, or the next part gets the blame.
 - `raiko bench` varies by about 6% from run to run. `raiko passes` agrees within 1%: let that decide.
 - Break a check on purpose once. One that never fails proves nothing.
-- `raiko test` after every change, and the text must stay the same to the last token.
+- `raiko test` after every change. If the order of sums is the same, the text must be too, to the last token.
+- If the rounding did change, the text will. Then nudge the old kernel by a ten millionth and see if it moves as much. One
+  count of far-off tokens says little: the same kernel gives 23 to 29.

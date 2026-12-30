@@ -185,7 +185,7 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
             dense_4096: k("dense_4096")?,
             exact: k("exact")?,
             mix: small.kernel(&format!("mix_{t}"))?,
-            recurrent: small.kernel(&format!("recurrent_{t}"))?,
+            recurrent: k("recurrent")?,
             route: k("route")?,
             gate_up: [k("gate_up_4")?, k("gate_up_5")?],
             down: [k("down_5")?, k("down_6")?],
@@ -529,11 +529,10 @@ impl<'a> Engine<'a> {
             Mixer::Recurrent { input: i, output: o, rest, history, state, log } => {
                 input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
-                let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys, log].map(|b| b.ptr).to_vec();
+                let mut args = [&s.rows, &s.x, gq, gs, conv, a, dt, norm, history, state, &s.y, &s.ys, log, &s.parts, &s.counter].map(|b| b.ptr).to_vec();
                 args.extend([self.logged as u64, pos]);
-                let passes = (t * 3 * HS).div_ceil(1024);
                 // SAFETY: recurrent.rs's parameters
-                unsafe { k.recurrent.launch(NVH, (1024, 1), passes * 4224 + t * (32 + HS * 4 + 128), &args)? };
+                unsafe { k.recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
                 output(o)
             }
             Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
