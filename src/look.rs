@@ -35,9 +35,23 @@ struct Look {
 pub struct Bar {
     /// tokens a second of the last answer, or the one being written
     pub speed: f64,
+    /// all tokens written since the start, and read, and the seconds that took. Neither counts what was known, nor waiting
+    pub wrote: (usize, f64),
+    pub read: (usize, f64),
     pub answers: usize,
     /// how full the context is, in percent
     pub full: f64,
+}
+
+impl Bar {
+    fn text(&self) -> String {
+        let number = |v: f64| if v > 0.0 { format!("{v:.0}") } else { "-".to_string() };
+        let mean = |(tokens, seconds): (usize, f64)| number(if seconds > 0.0 { tokens as f64 / seconds } else { 0.0 });
+        format!(
+            " raiko ▌ write {} tok/s, avg {} ▌ read avg {} tok/s ▌ {} req ▌ kv {:.0}% ",
+            number(self.speed), mean(self.wrote), mean(self.read), self.answers, self.full
+        )
+    }
 }
 
 /// None: not the server.
@@ -52,12 +66,7 @@ impl Look {
     fn bar(&mut self) -> String {
         let (Some(bar), Some(_)) = (&self.bar, self.terminal) else { return String::new() };
         self.drawn = Some(Instant::now());
-        let parts = [
-            if bar.speed > 0.0 { format!("{:.0} tok/s", bar.speed) } else { "- tok/s".to_string() },
-            format!("{} req", bar.answers),
-            format!("kv {:.0}%", bar.full),
-        ];
-        let line = format!(" raiko ▌ {} ", parts.join(" ▌ "));
+        let line = bar.text();
         // cut off at the edge: a second line would not be wiped
         format!("\x1b[?7l{}\x1b[?7h", self.ink(&line, &VOID, Some(&BONE)))
     }
@@ -159,4 +168,17 @@ fn clock() -> String {
     // SAFETY: both are valid, and Time is laid out as in glibc on x86-64
     unsafe { localtime_r(&now, &mut t) };
     format!("{:02}-{:02} {:02}:{:02}:{:02}", t.month + 1, t.day, t.hour, t.min, t.sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_tells_means_of_all_tokens() {
+        assert_eq!(Bar::default().text(), " raiko ▌ write - tok/s, avg - ▌ read avg - tok/s ▌ 0 req ▌ kv 0% ");
+        // 100 tokens in 1 s and 900 in 3 s are 250 a second, not the 200 between their speeds
+        let bar = Bar { speed: 281.4, wrote: (1000, 4.0), read: (69000, 14.0), answers: 3, full: 26.2 };
+        assert_eq!(bar.text(), " raiko ▌ write 281 tok/s, avg 250 ▌ read avg 4929 tok/s ▌ 3 req ▌ kv 26% ");
+    }
 }

@@ -189,8 +189,6 @@ impl Server<'_> {
     /// Hands on what the model writes until the answer ends. The outer error: the client is gone. The inner: the model failed.
     fn follow(&self, mut a: Answer, hears: Receiver<Result<News>>, size: usize, step: &mut dyn FnMut(Step) -> Sent<()>) -> Sent<Result<End, String>> {
         let (mut known, mut wrote) = (0, 0);
-        // the first token still belongs to reading
-        let mut first = None;
         let mut all = vec![];
         loop {
             match hears.recv_timeout(LOOK) {
@@ -210,13 +208,7 @@ impl Server<'_> {
                     }
                     join(&mut all, events.clone());
                     step(Step::Events(events))?;
-                    let (from, before) = *first.get_or_insert((Instant::now(), wrote));
-                    look::bar(false, |b| {
-                        if wrote > before {
-                            b.speed = (wrote - before) as f64 / from.elapsed().as_secs_f64();
-                        }
-                        b.full = (size + wrote) as f64 / self.context as f64 * 1e2;
-                    });
+                    look::bar(false, |b| b.full = (size + wrote) as f64 / self.context as f64 * 1e2);
                 }
                 Ok(Err(e)) => return Ok(Err(format!("{e:#}"))),
                 Err(RecvTimeoutError::Disconnected) => break,

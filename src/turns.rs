@@ -64,15 +64,25 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
         was_fresh = new;
 
         let start = Instant::now();
+        // when reading began and what was known then, and when the first token was there, and the last
+        let (mut reads, mut writes, mut last) = (None, None, start);
         let (mut wrote, mut moved, mut paused, mut closed) = (Vec::<usize>::new(), false, false, false);
         let limit = rules.thoughts(job.whole);
         let result = writer.write(job.ask.clone(), &mut |news| {
             fresh.extend(queue.try_iter());
             let (news, may_wait) = match news {
                 // a turn has to get somewhere, however long it took to come back to the conversation
-                News::Reads { known } => (News::Reads { known: *job.known.get_or_insert(known) }, std::mem::replace(&mut moved, true)),
+                News::Reads { known } => {
+                    reads.get_or_insert((Instant::now(), known));
+                    (News::Reads { known: *job.known.get_or_insert(known) }, std::mem::replace(&mut moved, true))
+                }
                 News::Wrote(new) => {
                     wrote.extend(&new);
+                    last = Instant::now();
+                    let (first, before) = *writes.get_or_insert((last, new.len()));
+                    if wrote.len() > before {
+                        look::bar(false, |b| b.speed = (wrote.len() - before) as f64 / (last - first).as_secs_f64());
+                    }
                     let over = new.contains(&rules.end) || wrote.len() >= job.ask.most;
                     job.thoughts = job.thoughts.filter(|_| !new.iter().any(|t| rules.ends.contains(t))).map(|n| n + new.len());
                     closed = !over && job.thoughts.is_some_and(|n| n >= limit);
@@ -86,6 +96,13 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
             paused = may_wait && others && !rules.turn.is_zero() && start.elapsed() >= rules.turn;
             !paused && !closed
         });
+        // the first token still belongs to reading. A turn that ended before it does not say how much it read
+        if let (Some((began, known)), Some((first, before))) = (reads, writes) {
+            look::bar(true, |b| {
+                b.read = (b.read.0 + job.ask.prompt.len() - known, b.read.1 + (first - began).as_secs_f64());
+                b.wrote = (b.wrote.0 + wrote.len() - before, b.wrote.1 + (last - first).as_secs_f64());
+            });
+        }
         if let Err(e) = result {
             look::say("engine", &format!("failed: {e:#}"));
             // if the client is gone, nobody needs to know
