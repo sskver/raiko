@@ -59,6 +59,7 @@ raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS] [--noise PART]
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
 raiko pairs MODEL IDS, raiko chunks MODEL IDS
                                       compare the kernels for many tokens with those for one, and with f64
+raiko passes MODEL IDS                what the passes that write text spend their time on
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
 raiko lab [-g GPU] [-k limits|tile|attention|small|copy]        experiments that need no model, see LAB.md
@@ -80,7 +81,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
@@ -128,6 +129,9 @@ fn main() -> Result<()> {
             }
             if cmd == "read" {
                 return prompts.iter().try_for_each(|p| check::read(&mut e, p));
+            }
+            if cmd == "passes" {
+                return check::passes(&mut e, ids);
             }
             if cmd == "chunks" {
                 return check::chunks(&mut e, ids);

@@ -233,6 +233,29 @@ chat at temperature 1. It stays 0.35.
 Prompts of fewer than 56 tokens are now read in short passes: 35 tokens 85 ms, not 117. At 60 the long pass is ahead, 132 ms
 against 139, at 200 it is 169 against 437.
 
+**Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
+3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
+same thing.
+
+## What a writing pass is made of (`raiko passes MODEL IDS`)
+
+ms a pass at 5K tokens. Memory: the bytes a kernel has to read (and write) at 880 GB/s, worked out. 1, 2, 4 and 8 tokens use
+8, 11.7, 22.4 and 37.5 different experts in a layer.
+
+| | launches | 1 token | memory | 8 tokens | memory | over it at 8 |
+|---|---|---|---|---|---|---|
+| route: router, shared expert's first half, picks | 40 | 0.92 | 0.15 | 2.49 | 0.15 | **2.3** |
+| mix: hyper-connections | 81 | 1.43 | 0.41 | 2.63 | 0.41 | **2.2** |
+| experts' down | 40 | 0.70 | 0.30 | 3.49 | 1.37 | **2.1** |
+| recurrent | 30 | 0.56 | 0.14 | 1.53 | 0.14 | 1.4 |
+| experts' gate and up | 40 | 0.84 | 0.47 | 3.28 | 2.18 | 1.1 |
+| attention | 10 | 0.44 | 0.05 | 1.42 | 0.38 | 1.0 |
+| matrices of 2048 inputs, the head too | 41 | 2.11 | 1.75 | 2.76 | 1.75 | 1.0 |
+| matrices of 4096 inputs | 40 | 0.81 | 0.41 | 1.13 | 0.41 | 0.7 |
+| the rest | 53 | 0.55 | | 0.83 | | |
+| all, watched | 375 | 8.34 | 3.7 | 19.5 | 6.8 | |
+| the pass as it is | | 7.67 | | 18.9 | | |
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every

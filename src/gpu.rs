@@ -1,5 +1,6 @@
 //! The part of the CUDA driver raiko needs, loaded at run time.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -77,6 +78,8 @@ impl Driver {
 struct Context_ {
     driver: Driver,
     device: c_int,
+    /// while somebody watches: the kernels launched, and an event after each
+    watched: RefCell<Option<Vec<(String, Handle)>>>,
 }
 impl Drop for Context_ {
     fn drop(&mut self) {
@@ -173,7 +176,7 @@ impl Gpu {
             d.check((d.cuDevicePrimaryCtxRetain)(&mut ctx, device), "opening the GPU")?;
             d.check((d.cuCtxSetCurrent)(ctx), "opening the GPU")?;
         }
-        Ok(Self(Rc::new(Context_ { driver: d, device })))
+        Ok(Self(Rc::new(Context_ { driver: d, device, watched: RefCell::new(None) })))
     }
 
     pub fn name(&self) -> Result<String> {
@@ -233,6 +236,29 @@ impl Gpu {
         let d = &self.0.driver;
         // SAFETY: no arguments
         d.check(unsafe { (d.cuCtxSynchronize)() }, "running the kernels")
+    }
+
+    /// Runs `f` and returns its kernels in order, each with the ms from the end of the one before to its own end. Copies and
+    /// gaps count for the kernel after them.
+    pub fn watch(&self, f: impl FnOnce() -> Result<()>) -> Result<Vec<(String, f32)>> {
+        let start = self.event()?;
+        start.record()?;
+        *self.0.watched.borrow_mut() = Some(vec![]);
+        let done = f();
+        let seen = self.0.watched.borrow_mut().take().unwrap_or_default();
+        // events from here on free themselves
+        let seen: Vec<(String, Event)> = seen.into_iter().map(|(name, e)| (name, Event(self, e))).collect();
+        done?;
+        self.sync()?;
+        let (d, mut last, mut times) = (&self.0.driver, &start, vec![]);
+        for (name, e) in &seen {
+            let mut ms = 0.0;
+            // SAFETY: both are recorded and done
+            d.check(unsafe { (d.cuEventElapsedTime)(&mut ms, last.1, e.1) }, "event")?;
+            times.push((name.clone(), ms));
+            last = e;
+        }
+        Ok(times)
     }
 
     fn event(&self) -> Result<Event<'_>> {
@@ -480,7 +506,15 @@ impl Kernel {
                 self.raw, bx as c_uint, by as c_uint, 1, x, y, 1, shared as c_uint, null_mut(), args.as_mut_ptr(), null_mut(),
             )
         };
-        d.check(r, "launching a kernel")
+        d.check(r, "launching a kernel")?;
+        if let Some(seen) = &mut *self.module.gpu.0.watched.borrow_mut() {
+            let e = self.module.gpu.event()?;
+            e.record()?;
+            seen.push((self.name.clone(), e.1));
+            // `watch` frees it
+            std::mem::forget(e);
+        }
+        Ok(())
     }
 
     /// Gives the launch as much of the L1 cache as shared memory as it can use.

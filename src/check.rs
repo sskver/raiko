@@ -554,6 +554,54 @@ pub fn cache(e: &mut Engine, d: &mut Option<Drafter>, prompts: &[Vec<usize>], pl
     Ok(())
 }
 
+/// What short passes of 1 to MAXT tokens spend their time on, after a prompt. No check, but it belongs to them.
+pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
+    const TIMES: usize = 20;
+    e.reset()?;
+    let n = crate::read::pass(prompt.len() - MAXT, e.long.1.most);
+    e.read(&prompt[..n], None)?;
+    let gpu = e.gpu.clone();
+    let mut rows: Vec<(String, usize, Vec<f32>)> = vec![];
+    let sizes = [1, 2, 4, MAXT];
+    let mut totals = vec![];
+    for (i, &t) in sizes.iter().enumerate() {
+        let next = &prompt[n..n + t];
+        let pass = |e: &mut Engine| -> Result<()> {
+            e.forward(next, t, None, None)?;
+            e.keep(0);
+            Ok(())
+        };
+        pass(e)?;
+        let start = std::time::Instant::now();
+        (0..TIMES).try_for_each(|_| pass(e))?;
+        totals.push(start.elapsed().as_secs_f32() * 1e3 / TIMES as f32);
+        for _ in 0..TIMES {
+            for (name, ms) in gpu.watch(|| pass(e))? {
+                // the size is part of many names
+                let name = name.strip_suffix(&format!("_{t}")).unwrap_or(&name).to_string();
+                let at = rows.iter().position(|r| r.0 == name).unwrap_or_else(|| {
+                    rows.push((name, 0, vec![0.0; sizes.len()]));
+                    rows.len() - 1
+                });
+                rows[at].1 += (i == 0) as usize;
+                rows[at].2[i] += ms / TIMES as f32;
+            }
+        }
+    }
+    let last = sizes.len() - 1;
+    rows.sort_by(|a, b| b.2[last].total_cmp(&a.2[last]));
+    println!("ms a pass, for {sizes:?} tokens after {n}; launches; us a launch for 1 and {MAXT}");
+    for (name, count, ms) in &rows {
+        let count = (count / TIMES).max(1);
+        let each = |ms: f32| ms * 1e3 / count as f32;
+        println!("  {name:<20} {}  {count:>4}  {:>6.1} {:>6.1}", ms.iter().map(|m| format!("{m:>7.3}")).collect::<String>(), each(ms[0]), each(ms[last]));
+    }
+    let sum = |i: usize| rows.iter().map(|r| r.2[i]).sum::<f32>();
+    println!("  {:<20} {}  {:>4}", "all, watched", (0..sizes.len()).map(|i| format!("{:>7.3}", sum(i))).collect::<String>(), rows.iter().map(|r| r.1 / TIMES).sum::<usize>());
+    println!("  {:<20} {}", "a pass, not watched", totals.iter().map(|m| format!("{m:>7.3}")).collect::<String>());
+    Ok(())
+}
+
 /// Everything above that needs no hour, with one load of the model. `truth`: the CPU's results for the first tokens of
 /// testdata/prompt.txt, from `raiko truth`.
 pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&DraftModel>, known: Option<&str>) -> Result<()> {
