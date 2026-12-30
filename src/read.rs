@@ -472,6 +472,7 @@ impl Engine<'_> {
             s.tasks.write(0, &[0u32, 0, 1])?;
             let x = s.half_x.ptr + ((t - 1) * N * 2) as u64;
             self.tile(&[q.ptr, 0, d.ptr, 0], 8, N, VOCAB, (&s.tasks, 1), &s.order, x, self.w.out.ptr)?;
+            self.whole.set(true);
         }
         self.gpu.sync()?;
         self.lap("head")?;

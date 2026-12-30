@@ -308,6 +308,70 @@ clock) are right.
 - **Narrow loads.** All kernels searched for loads of 1, 2 and 4 bytes. In the large ones they are scales next to 16 byte loads, from
   memory: some 1 us of a dense_2048 launch's 46, while memory is the limit. No other case like spine_look.
 
+### Fetching ahead
+
+While a kernel computes, the memory could already bring the next one's weights to the L2 cache. A pass of real work, ms, all in one go:
+
+| nobody | the blocks after `dense_4096`'s | after `down`'s | both | the 16 cores that `mix` leaves free | all three |
+|---|---|---|---|---|---|
+| 11.98 | 11.98 | 12.02 | 12.11 | **11.82** | 12.02 |
+
+Kept: `mix` has 16 blocks more. They wait until its own weights are there (the grid barrier's counter tells) and then fetch up to 4 MB: the start of
+`dense_2048`, all of `route`'s, or the start of the head. Not with one or two tokens, where `mix` is done before them.
+
+**It first looked like 4%.** `dense` goes on by the number of blocks of the launch, so with 128 more of them 768 of 2,048 rows were left out,
+in the lab test too. The suite said so; the timing had been believed before it.
+
+### The head finds its candidates in 4 bits
+
+The drafter has the head in 4 bits on the card. Now the model's passes use it too, if at most 20 tokens are wanted: the 256 best of the 4-bit
+head, then their logits from the int8 rows, the same to the last bit as `dense` makes them. Simulated with the original model's last hidden
+states of 9,881 tokens (code, documents, agents, Hungarian): all 20 best of the int8 head were among the 256, every time. The CPU gets 2 KB a
+row, not 80. `logits` and more than 20 tokens still use the whole head.
+
+Both together: `raiko test` with the same errors as before, 10 texts at temperature 0 and at 1 the same as before token for token. `raiko
+work`, 5,749 tokens: a round 15.04 -> 14.76 ms, 284.2 -> **289.6 tok/s**.
+
+### Against the original model
+
+The 106 GB of bf16 in transformers' own layers, f32, one layer at a time; block selection written again in pieces and equal to the original
+code to 8e-7. raiko reads the prompt in long passes and the rest in short ones (`raiko logits`). KL from the original to raiko, natural
+logarithm:
+
+| | tokens | loss, original | raiko | same best token | KL, mean / middle |
+|---|---|---|---|---|---|
+| 5 agent steps, 27 to 59K before | 1,978 | 0.354 | 0.353 +- 0.002 | 97.2% | 0.007 / 0.0001 |
+| 5 pieces of code and documents | 4,000 | 0.693 | 0.702 +- 0.005 | 96.3% | 0.031 / 0.0005 |
+| 2 Hungarian answers | 901 | 0.553 | 0.474 | 91.9% | 0.066 / 0.008 |
+
+raiko wrote the agents' last tokens and the Hungarian ones itself, so its loss there is flattered; KL is not. Where the original is sure (a whole
+unit ahead) it is the same token in 1,619 of 1,619 places of the agents' texts.
+
+**Whose fault is the rest?** `raiko truth` works the GGUF out exactly, on the CPU. The worst text: original 0.220, the file 0.269, raiko 0.277, KL 0.067 for the
+file and 0.072 for raiko. testdata/prompt.txt: KL 0.257 and 0.268. It is the file. (The original with its sums in other pieces is off from
+itself by 0.0005.)
+
+**No drift.** Two answers of 16,000 tokens, the last 790: after 15,000 tokens in short passes KL 0.015 and 0.008, after reading the same in long
+ones 0.016 and 0.008. States, their log and snapshots are f32.
+
+### 90 questions
+
+The same as Strata had (multiple choice, AIME, code; temperature 0; the same file). Strata ends thoughts at 12,000 tokens with a sentence;
+raiko does not, so 18 answers ran to 16,384 tokens without one. With the same cut:
+
+| | right | choice | AIME | code | tokens |
+|---|---|---|---|---|---|
+| Strata | 65 | | | | 421,518 |
+| raiko | **65** | 29 of 36 | 27 of 30 | 9 of 24 | 427,702 |
+
+5 only Strata has, 5 only raiko. Without the cut 60.
+
+### More drafts, or fewer?
+
+- Drafting again after 7 good drafts (DLoop, arXiv 2610.07659) needs a drafter trained for it. If the second 7 were as good as with all inputs, it would
+  still bring 0.3% at most: 14% of the rounds of edits and 9% of the others keep all 7, and it costs 12.4 ms.
+- The limit of 0.3 with today's times: 0.25 gives +0.7% for agents and -0.9% for Hungarian, 0.2 about the same and -2.4%.
+
 ### The kernels of a draft
 
 265 launches, 3.04 ms, of which reading matrices 0.92. (Watched, each launch takes some 1.9 us more; "the CPU, before a copy" is only

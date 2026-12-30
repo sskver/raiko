@@ -48,3 +48,6 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - The first run of new kernels includes some 30 s of the driver's compiler. A short time limit looks like a hang.
 - A kernel that seems faster than its reads allow, or reads less than before, is wrong until the tests say otherwise: `exact` without
   its loop over the rest of the rows left half of the n-gram's out, and passes "gained" 10%.
+- Blocks added to a launch change `blocks()`, and with it every loop that goes on by it.
+- Nothing about speed is told to anybody before `raiko test` has passed. (4% became 1.4%.)
+- Comparing answers with another engine: the same limit for thoughts first.

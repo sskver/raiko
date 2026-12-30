@@ -2,6 +2,7 @@
 //! drafter's weights for what it does to the model's states. dspine.rs has the same steps in plain words.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
@@ -157,7 +158,8 @@ pub struct Spine<'a> {
     tail_norms: [Buffer; 2],
     /// the embeddings in int8, and the model's head in 4 bits: it finds the candidates, the model's own rows judge them
     embed: [Buffer; 2],
-    head: Matrix,
+    /// in 4 bits, for all tokens. The engine finds its own candidates with it too
+    pub head: Rc<[Buffer; 2]>,
     logits: Buffer,
     kept: Buffer,
     b: HashMap<&'static str, Buffer>,
@@ -265,14 +267,14 @@ impl<'a> Spine<'a> {
             Ok(all)
         };
         let embed = [gpu.alloc(VOCAB * N)?, gpu.alloc(VOCAB * N / 16)?];
-        let head = Matrix { q: gpu.alloc(VOCAB * N / 2)?, s: gpu.alloc(VOCAB * N / 16)?, coarse: true };
+        let head = [gpu.alloc(VOCAB * N / 2)?, gpu.alloc(VOCAB * N / 16)?];
         for from in (0..VOCAB).step_by(4096) {
             let [q, s] = quantize_q8(&table("token_embd.weight", &mut (from..VOCAB.min(from + 4096)))?);
             embed[0].write(from * N, &q)?;
             embed[1].write(from * N / 16, &s)?;
             let [q, s] = quantize_q4(&table("output.weight", &mut (from..VOCAB.min(from + 4096)))?);
-            head.q.write(from * N / 2, &q)?;
-            head.s.write(from * N / 16, &s)?;
+            head[0].write(from * N / 2, &q)?;
+            head[1].write(from * N / 16, &s)?;
         }
         // the last part's input is a row, then the token before: a matrix for each half
         let tail = |part: usize| -> Result<Vec<f32>> {
@@ -295,7 +297,7 @@ impl<'a> Spine<'a> {
             tail: [rough(&tail(0)?)?, self::matrix(gpu, &tail(1)?, true)?, self::matrix(gpu, &floats("tail_corrector.down_proj.weight")?, true)?],
             tail_norms: [vector("tail_corrector.h_norm.weight")?, vector("tail_corrector.embed_norm.weight")?],
             embed,
-            head,
+            head: head.into(),
             logits: gpu.alloc(ROWS * VOCAB * 4)?,
             kept: gpu.upload(KEPT.as_flattened())?,
             b: BUFFERS.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
@@ -560,7 +562,7 @@ impl<'a> Spine<'a> {
         look(&mut tap, "h_raw", "x", ALL)?;
 
         // the head, and the tokens that can come at each place
-        self.run("coarse_2048_7", 640, 256, ALL * 9 / 8, &[self.head.q.ptr, self.head.s.ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
+        self.run("coarse_2048_7", 640, 256, ALL * 9 / 8, &[self.head[0].ptr, self.head[1].ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
         self.run("top", ROWS * LANES / 256, 256, 0, &[self.logits.ptr, b("t1")])?;
         self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens")])?;
 

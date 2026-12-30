@@ -1,6 +1,7 @@
 //! The model on the GPU.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -77,6 +78,7 @@ pub struct Sized {
     dense_2048: Kernel,
     dense_4096: Kernel,
     exact: Kernel,
+    coarse: Kernel,
     mix: Kernel,
     recurrent: Kernel,
     route: Kernel,
@@ -95,6 +97,8 @@ pub struct Kernels {
     pub ngram_gate: Kernel,
     pub ngram_conv: Kernel,
     top: Kernel,
+    sift: Kernel,
+    judge: Kernel,
 }
 
 /// A part of a buffer.
@@ -136,6 +140,8 @@ pub struct Work {
     words: Buffer,
     pub out: Buffer,
     top: Buffer,
+    /// the candidates of the quick head, tokens and logits
+    likely: [Buffer; 2],
     /// where `top` lands: new memory for it each time would take longer than the copy
     landing: RefCell<Store>,
 }
@@ -167,6 +173,11 @@ pub struct Engine<'a> {
     pub chunks: bool,
     /// what DSpine 2 wants to know of the last tokens, if it is there
     pub notes: Option<Notes>,
+    /// the head in 4 bits, if the drafter has it: finds the candidates that the int8 rows then judge
+    pub quick: Option<Rc<[Buffer; 2]>>,
+    /// does `out` have the logits of all tokens? And the head's inputs for the pass, to make them
+    pub whole: Cell<bool>,
+    asked: Cell<([u64; 2], usize)>,
     /// for checks: the layer whose recurrent kernels' input and output long passes leave here
     pub spy: Option<(usize, RefCell<Vec<Vec<f32>>>)>,
     /// what long passes spend their time on, if anyone asks: that takes waiting for the GPU after each part
@@ -187,6 +198,7 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
             dense_2048: k("dense_2048")?,
             dense_4096: k("dense_4096")?,
             exact: k("exact")?,
+            coarse: k("coarse_2048")?,
             mix: small.kernel(&format!("mix_{}", t.min(MAXT)))?,
             recurrent: large.kernel(&format!("recurrent_{}", t.min(MAXT)))?,
             route: k("route")?,
@@ -208,6 +220,8 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
         top: large.kernel("top")?,
+        sift: large.kernel("spine_sift")?,
+        judge: large.kernel("judge")?,
     };
     Ok((short, long))
 }
@@ -485,9 +499,10 @@ impl<'a> Engine<'a> {
             words: floats(NGRAM_ROWS)?,
             out: floats(VOCAB)?,
             top: floats(5 * LANES)?,
+            likely: [floats(SPINE_CANDIDATES)?, floats(SPINE_CANDIDATES)?],
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, spy: None, laps: None })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -884,7 +899,7 @@ impl<'a> Engine<'a> {
         see(&mut tap, "final", self.layers.len(), &self.w.x, N)?;
         let at = |b: &Buffer, n: usize| b.ptr + ((t - rows) * n) as u64;
         // SAFETY: both hold `rows` rows from there on
-        unsafe { self.head(at(&self.w.xq, N), at(&self.w.xs, N / 8), rows)? };
+        unsafe { self.head([at(&self.w.xq, N), at(&self.w.xs, N / 8)], rows)? };
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
         self.tokens.extend(tokens);
@@ -894,14 +909,28 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// Logits of `rows` int8 rows, for `top` or `logits`.
+    /// Logits of `rows` int8 rows, for `top`: of all tokens, or of those that the quick head finds likely.
     ///
     /// # Safety
     /// The pointers must be to that many rows and their scales.
-    pub unsafe fn head(&self, xq: u64, xs: u64, rows: usize) -> Result<()> {
-        let [q, s] = &self.head.1;
-        // SAFETY: dense.rs's parameters
-        unsafe { self.k.of(rows).dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
+    unsafe fn head(&self, x: [u64; 2], rows: usize) -> Result<()> {
+        self.asked.set((x, rows));
+        let Some(quick) = &self.quick else { return self.whole_head() };
+        self.whole.set(false);
+        let (s, [q, d], [tokens, scores]) = (&self.w, &self.head.1, &self.w.likely);
+        // SAFETY: the parameters of dense.rs's `coarse`, of top.rs and of dspine.rs's `spine_sift`
+        unsafe {
+            self.k.of(rows).coarse.launch(640, (256, 1), rows * N * 9 / 8, &[quick[0].ptr, quick[1].ptr, x[0], x[1], s.out.ptr, VOCAB as u64])?;
+            self.k.top.launch(rows * LANES / 256, (256, 1), 0, &[s.out.ptr, s.top.ptr])?;
+            self.k.sift.launch(rows, (256, 1), 128, &[s.top.ptr, tokens.ptr])?;
+            self.k.judge.launch(rows * SPINE_CANDIDATES / 8, (256, 1), 0, &[q.ptr, d.ptr, x[0], x[1], tokens.ptr, scores.ptr])
+        }
+    }
+    fn whole_head(&self) -> Result<()> {
+        let ([q, d], (x, rows)) = (&self.head.1, self.asked.get());
+        self.whole.set(true);
+        // SAFETY: dense.rs's parameters, and `head` was given the pointers
+        unsafe { self.k.of(rows).dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, d.ptr, x[0], x[1], self.w.out.ptr, VOCAB as u64]) }
     }
 
     /// The head's int8 rows and their scales.
@@ -911,11 +940,24 @@ impl<'a> Engine<'a> {
 
     /// All logits of the last pass, one row after the other.
     pub fn logits(&self, rows: usize) -> Result<Vec<f32>> {
+        if !self.whole.get() {
+            self.whole_head()?;
+        }
         self.w.out.read_f32(rows * VOCAB)
     }
 
     /// The `k` best tokens of each row, best first.
     pub fn top(&self, rows: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>> {
+        // in 9,881 tokens the 256 candidates always had the 20 best (LAB.md)
+        if !self.whole.get() && k <= 20 {
+            let mut landing = self.w.landing.borrow_mut();
+            let tokens = landing.start::<f32>(&self.w.likely[0], rows * SPINE_CANDIDATES)?.wait()?.to_vec();
+            let scores = landing.start::<f32>(&self.w.likely[1], rows * SPINE_CANDIDATES)?.wait()?;
+            return Ok(scores.chunks_exact(SPINE_CANDIDATES).zip(tokens.chunks_exact(SPINE_CANDIDATES)).map(|(v, i)| best_of([(v, i)], k)).collect());
+        }
+        if !self.whole.get() {
+            self.whole_head()?;
+        }
         // SAFETY: top.rs's parameters
         unsafe { self.k.top.launch(rows * LANES / 256, (256, 1), 0, &[self.w.out.ptr, self.w.top.ptr])? };
         let mut landing = self.w.landing.borrow_mut();
@@ -948,7 +990,7 @@ fn largest(v: &[f32]) -> f32 {
 }
 
 /// The `k` best of values and their tokens, best first; of equals, the first token.
-fn best_of(lists: [(&[f32], &[f32]); 2], k: usize) -> Vec<(usize, f32)> {
+fn best_of<const LISTS: usize>(lists: [(&[f32], &[f32]); LISTS], k: usize) -> Vec<(usize, f32)> {
     const PART: usize = 128;
     let mut tops: Vec<f32> = lists.iter().flat_map(|(v, _)| v.chunks(PART).map(largest)).collect();
     let parts = tops.clone();

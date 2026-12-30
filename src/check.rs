@@ -940,8 +940,8 @@ pub fn walk(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
 }
 
 /// All logits for each token of texts after their prompts, as f16 in FILE.0, FILE.1 and so on: to compare with the original model. The
-/// prompt is read and the rest goes through short passes, as if it were written.
-pub fn write_logits(e: &mut Engine, texts: &[Vec<usize>], file: &str) -> Result<()> {
+/// prompt is read and the rest goes through short passes, as if it were written. Only for about the `last` tokens.
+pub fn write_logits(e: &mut Engine, texts: &[Vec<usize>], last: usize, file: &str) -> Result<()> {
     use std::io::Write;
     for (i, text) in texts.iter().enumerate() {
         let (start, text) = (text[0], &text[1..]);
@@ -951,10 +951,15 @@ pub fn write_logits(e: &mut Engine, texts: &[Vec<usize>], file: &str) -> Result<
             Ok(out.write_all(&bytes)?)
         };
         crate::cache::read_prompt(e, None, &text[..start], &[], false)?;
-        write(e, 1)?;
-        for part in text[start..text.len() - 1].chunks(MAXT) {
+        if text.len() - start <= last {
+            write(e, 1)?;
+        }
+        let first = (text.len() - 1 - start).saturating_sub(last) / MAXT;
+        for (i, part) in text[start..text.len() - 1].chunks(MAXT).enumerate() {
             e.forward(part, part.len(), None, None)?;
-            write(e, part.len())?;
+            if i >= first {
+                write(e, part.len())?;
+            }
         }
         println!("text {i}: {} tokens after {start}", text.len() - start);
     }

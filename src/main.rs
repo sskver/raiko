@@ -69,7 +69,8 @@ raiko walk MODEL TEXTS -d DRAFTER
 raiko work MODEL IDS:IDS -d DRAFTER [-n TOKENS]
                                       the benchmark: writes after each prompt three times, and tells the medians, how long the passes
                                       are, and where the time goes
-raiko logits MODEL TEXTS --truth FILE  what comes after each token of texts, all of it, to FILE.0 ..
+raiko logits MODEL TEXTS --truth FILE [-n LAST]
+                                      what comes after each token of texts, all of it, to FILE.0 ..
 raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
 raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects that to cost drafts
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
@@ -171,7 +172,7 @@ fn main() -> Result<()> {
                 return check::judge(&mut e, &m, ids, known);
             }
             if cmd == "logits" {
-                return check::write_logits(&mut e, &prompts, known.context("this needs --truth FILE to write to")?);
+                return check::write_logits(&mut e, &prompts, n, known.context("this needs --truth FILE to write to")?);
             }
             if cmd == "undo" {
                 return check::undo(&mut e, ids);
@@ -270,7 +271,9 @@ fn main() -> Result<()> {
 
 fn open_drafter<'a>(e: &mut Engine, m: &'a Model, path: &str) -> Result<Spine<'a>> {
     e.take_notes()?;
-    Spine::new(&e.gpu, &tensors::Tensors::open(path)?, m, true)
+    let spine = Spine::new(&e.gpu, &tensors::Tensors::open(path)?, m, true)?;
+    e.quick = Some(spine.head.clone());
+    Ok(spine)
 }
 
 /// Numbers with commas between them, or @FILE with those.
