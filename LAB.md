@@ -155,6 +155,38 @@ Writing 190.3 -> 200.9 tok/s, reading 60K 4,301 -> 4,380, the text the same. Wha
   even with a limit of 0.4%. In every chunk one of the 16 rows cares. (With an impossible limit the counter said 100%.)
 - The card runs at its limit of 250 W while it reads, so clocks move. Less work may also mean higher clocks.
 
+## Two that were not worth it, and what tiles are filled with
+
+- **The recurrent state on all 80 cores**: 64 GPU blocks of 16 warps, so 16 cores have nothing to do. A warp needs no
+  other, so they can be dealt out evenly. Slower: 21.7 us a token as it is, 22.5 in 128 blocks of 8 warps, 23.3 in 80 of 13. Cores
+  are not what it waits for. Perhaps it is that a head's warps, together on a core, find the same keys in L1. Not measured.
+- **Passes of 16,376 tokens**: 4,726 -> 4,827 tok/s at 60K, the text the same. Experts' gate/up 30.6 -> 28.1 us, down 19.2 ->
+  17.8. But the buffers for them would take about 2.4 GB (worked out, not measured), or 110K tokens of context.
+- Tokens an expert gets in a pass of 8184 (60K prompt): 14 / 155 / 636 at 10 / 50 / 90%, 5,014 at most; 241 of 256
+  experts are used. Tiles of 192 tokens are 70% full. 128: 79% but a third more tiles; 256: 63% and a sixth fewer.
+- Rows that only fill up tiles: the hyper-connection's down matrix has 260 and computes 384, the router 257 and 384, beta
+  and alpha 64 and 128. Down is the one that costs: a third of its 10 us.
+
+## Drafts copied from the context
+
+What followed the last time the text went the same way (src/copy.rs) is tried if it promises more than the drafter keeps of
+late. How far a match can be trusted is learned from the text. Temperature 0, tok/s, the text the same:
+
+| | drafter only | with copies | copied tokens kept |
+|---|---|---|---|
+| rename things in a file, all of it as the answer | 340 | **407** | 1,347 of 1,372 |
+| add comments to a file | 334 | **381** | 569 of 574 |
+| explain a file and quote it | 203 | 208 | 203 of 322 |
+| the six chat prompts | 201 | 201 | |
+
+A pass of 8 tokens takes 19 ms, so 420 is the most there is. Longer passes would be next.
+
+## How far off is far off?
+
+Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every
+layer's results (`raiko truth --noise 0.001`) is off from itself just as often: 13 and 90, at many of the same tokens. Some
+places in a text are that touchy: a slightly different number, another expert, another answer.
+
 ## Kernel size
 
 A scheduler keeps 12 KB of code. Loops over things in memory should stay loops (`times`): route_8 went from 120 KB to 25,

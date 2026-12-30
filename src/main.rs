@@ -1,6 +1,7 @@
 mod bench;
 mod cache;
 mod check;
+mod copy;
 mod dflash;
 mod draft;
 mod engine;
@@ -24,6 +25,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 
 use cache::Cache;
+use copy::Copies;
 use dflash::{DraftModel, DraftReference};
 use draft::Drafter;
 use engine::Engine;
@@ -36,7 +38,7 @@ const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan
 raiko ref MODEL IDS [-n N] [-d FILE]  greedy text on the CPU; IDS is 1,2,3; -d writes every layer's values
 raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P] [--top-k K] [--seed S]
-               [--drafts drawn|likeliest] [--endless yes] [--slow yes]
+               [--drafts drawn|likeliest] [--endless yes] [--slow yes] [--copy no]
                                       text on the GPU, for one or more prompts (IDS:IDS, IDS: numbers
                                       with commas, or @FILE); DRAFTER: a DFlash 2
                                       model.safetensors; SURE: how likely a draft must be right to be tried
@@ -80,7 +82,7 @@ fn main() -> Result<()> {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
-            let (mut slow, mut context, mut keep) = (false, 131072, model::KEEP);
+            let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
             let mut known = None;
             let (mut most, mut profile, mut room, mut place) = (8184, false, 0.0, Place::Ram);
             for o in rest.chunks(2) {
@@ -100,6 +102,7 @@ fn main() -> Result<()> {
                     ["-k", v] => keep = v.parse().context("-k")?,
                     ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
                     ["--cache-in", v @ ("ram" | "vram")] => place = if *v == "ram" { Place::Ram } else { Place::Vram },
+                    ["--copy", v] => copy = *v != "no",
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = v.parse().context("-s")?,
@@ -134,7 +137,7 @@ fn main() -> Result<()> {
                 return check::undo(&mut e, ids);
             }
             if cmd == "run" {
-                let mut o = Options { n, sampler, sure, likeliest, endless, slow };
+                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy };
                 let (mut tokens, mut time) = (0, 0.0);
                 for prompt in &prompts {
                     let (n, t) = generate(&mut e, &m, prompt, &mut o, &mut drafter, &mut cache)?;
@@ -229,6 +232,8 @@ struct Options {
     endless: bool,
     /// read the prompt in short passes, as text is written
     slow: bool,
+    /// draft what came after the same words before
+    copy: bool,
 }
 
 fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafter: &mut Option<Drafter>, cache: &mut Option<Cache>) -> Result<(usize, f64)> {
@@ -248,11 +253,24 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
 
     let start = Instant::now();
     let (mut kept, mut drafting, mut drafted) = (vec![0; shape::MAXT], 0.0, 0);
+    // copied drafts, and how many of the drafter's are kept in a pass of late
+    let mut copies = o.copy.then(|| {
+        let mut c = Copies::new();
+        c.extend(prompt);
+        c.extend(&out);
+        c
+    });
+    let (mut usual, mut copied) = (if drafter.is_some() { 2.0 } else { 0.5 }, (0, 0, 0));
     while out.len() < o.n && (o.endless || !out.contains(&end)) {
         let pass = Instant::now();
         let anchor = out[out.len() - 1];
-        let mut drafts = vec![];
-        if let Some(d) = drafter {
+        let mut drafts = copies.as_mut().map_or(vec![], |c| c.draft(shape::MAXT - 1));
+        // the drafter takes time, so it is only asked if it promises more
+        let copy = copy::expected(&drafts) > usual;
+        if !copy {
+            drafts.clear();
+        }
+        if let Some(d) = drafter.as_ref().filter(|_| !copy) {
             drafts = d.draft(e, anchor, &mut o.sampler, o.likeliest)?;
             // this must not look at what was drawn, or the drafts would change the odds
             let mut chance = 1.0;
@@ -274,6 +292,18 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
         e.keep(new.len());
         if let Some(d) = drafter {
             d.context(e, new.len())?;
+        }
+        let right = new.iter().zip(&drafts).take_while(|(a, b)| **a == b.token).count();
+        if copy {
+            copied = (copied.0 + 1, copied.1 + drafts.len(), copied.2 + right);
+        } else if drafter.is_some() {
+            usual += (right as f32 - usual) * 0.05;
+        }
+        if let Some(c) = &mut copies {
+            if copy {
+                c.learn(drafts.len(), right);
+            }
+            c.extend(&new);
         }
         drafted += drafts.len();
         kept[new.len() - 1] += 1;
@@ -298,6 +328,9 @@ fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, drafte
         "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
         wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
     );
+    if copied.0 > 0 {
+        eprintln!("  copied in {} passes: {} drafts, {} kept", copied.0, copied.1, copied.2);
+    }
     Ok((n, wrote))
 }
 
