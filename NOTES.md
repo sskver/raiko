@@ -19,8 +19,15 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 
 - Time the parts apart before choosing what to fix. Our guesses, and the other Claude's, were often wrong.
 - A kernel cut short loses the loads that nothing uses any more. Make it use them, or the next part gets the blame.
+- `raiko passes` charges a copy to the kernel after it. Look at what comes before a kernel that seems slow.
+- Look that the build worked: a failed one leaves the old program, which then compares as exactly equal.
 - `raiko bench` varies by about 6% from run to run. `raiko passes` agrees within 1%: let that decide.
 - Break a check on purpose once. One that never fails proves nothing.
 - `raiko test` after every change. If the order of sums is the same, the text must be too, to the last token.
 - If the rounding did change, the text will. Then nudge the old kernel by a ten millionth and see if it moves as much. One
   count of far-off tokens says little: the same kernel gives 23 to 29.
+
+## Around the repository
+
+- A worker session of Claude Code in its protected mode leaves empty `.env`, `package.json` and the like behind, all in
+  `.git/info/exclude`. Its `.git/commondir` keeps Nix from finding the repository: remove that one.

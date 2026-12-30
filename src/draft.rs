@@ -1,5 +1,7 @@
 //! The drafter on the GPU (kernels/draft.rs). Its matrices become Q8, except for the first.
 
+use std::sync::LazyLock;
+
 use anyhow::Result;
 
 use crate::dflash::*;
@@ -65,7 +67,8 @@ pub struct Drafter<'a> {
     file: &'a DraftModel,
     m: &'a Model,
     /// the embeddings of the tokens to come: all the same
-    mask: Vec<f32>,
+    /// the embedding of the mask for all rows but the first
+    mask: Buffer,
     k: Kernels,
     w: Work,
     layers: Vec<Layer>,
@@ -84,7 +87,9 @@ pub struct Drafter<'a> {
 
 /// Cosines, then sines, of each position from `first` on.
 fn rope(first: usize, rows: usize) -> Vec<f32> {
-    let angle = |p: usize, i: usize| p as f64 * (THETA as f64).powf(-2.0 * i as f64 / HD as f64);
+    static TURNS: LazyLock<[f64; HD / 2]> = LazyLock::new(|| std::array::from_fn(|i| (THETA as f64).powf(-2.0 * i as f64 / HD as f64)));
+    let turns = &*TURNS;
+    let angle = |p: usize, i: usize| p as f64 * turns[i];
     let row = |p: usize| (0..HD / 2).map(move |i| angle(p, i).cos() as f32).chain((0..HD / 2).map(move |i| angle(p, i).sin() as f32));
     (first..first + rows).flat_map(row).collect()
 }
@@ -158,7 +163,7 @@ impl<'a> Drafter<'a> {
         Ok(Self {
             file,
             m,
-            mask: mask.repeat(BLOCK - 1),
+            mask: gpu.upload(&mask.repeat(BLOCK - 1))?,
             k,
             w,
             layers: (0..LAYERS).map(layer).collect::<Result<_>>()?,
@@ -201,7 +206,7 @@ impl<'a> Drafter<'a> {
         // SAFETY: draft.rs's parameters
         unsafe {
             self.k.fuse.launch(N / 8, (256, 1), 0, &[self.fuse.ptr, taps, w.y.ptr, n as u64, stride as u64])?;
-            self.k.norm.launch(n, (256, 1), 32, &[&w.y, &self.fuse_norm, &w.x, &w.xq, &w.xs].map(|b| b.ptr))?;
+            self.k.norm.launch(n, (1024, 1), 128, &[&w.y, &self.fuse_norm, &w.x, &w.xq, &w.xs].map(|b| b.ptr))?;
             let rows = LAYERS * KV_ROWS;
             self.dense(&self.kv, n, &w.rows, rows)?;
             let args = [w.rows.ptr, rows as u64, self.k_norms.ptr, w.rope.ptr, self.keys.ptr, self.values.ptr, LAYERS as u64, 0, self.len as u64, RING as u64];
@@ -233,22 +238,22 @@ impl<'a> Drafter<'a> {
     pub fn draft(&self, e: &Engine, anchor: usize, sampler: &mut Sampler, likeliest: bool) -> Result<Vec<Draft>> {
         let (k, w) = (&self.k, &self.w);
         let embed = self.m.gguf.tensor("token_embd.weight")?;
-        let mut h = vec![0.0; BLOCK * N];
-        self.m.gguf.row(embed, anchor, &mut h[..N]);
-        h[N..].copy_from_slice(&self.mask);
+        let mut h = vec![0.0; N];
+        self.m.gguf.row(embed, anchor, &mut h);
         w.h.write(0, &h)?;
+        w.h.copy(N * 4, &self.mask, self.mask.bytes)?;
         w.rope.write(0, &rope(self.len, BLOCK))?;
         let shares = self.len.min(RING).div_ceil(KEYS) + 1;
         let ptr = |b: &[&Buffer]| b.iter().map(|b| b.ptr).collect::<Vec<_>>();
         // SAFETY: the parameters of draft.rs and dense.rs
         unsafe {
-            k.norm.launch(BLOCK, (256, 1), 32, &ptr(&[&w.h, &self.first_norm, &w.x, &w.xq, &w.xs]))?;
+            k.norm.launch(BLOCK, (1024, 1), 128, &ptr(&[&w.h, &self.first_norm, &w.x, &w.xq, &w.xs]))?;
             for (l, layer) in self.layers.iter().enumerate() {
                 let conv = |c: &Conv| {
                     self.dense(&c.dynamic, BLOCK, &w.dynamic, DYNAMIC)?;
                     k.conv.launch(BLOCK * 8, (256, 1), 0, &ptr(&[&w.x, &w.dynamic, &c.base, &w.xq, &w.xs]))
                 };
-                let add = |c: &Conv, norm: &Buffer| k.add.launch(BLOCK, (256, 1), 32, &ptr(&[&w.y, &w.dynamic, &c.base, &w.h, norm, &w.x, &w.xq, &w.xs]));
+                let add = |c: &Conv, norm: &Buffer| k.add.launch(BLOCK, (1024, 1), 128, &ptr(&[&w.y, &w.dynamic, &c.base, &w.h, norm, &w.x, &w.xq, &w.xs]));
 
                 conv(&layer.attention)?;
                 self.dense(&layer.qkv, BLOCK, &w.rows, QKV_ROWS)?;

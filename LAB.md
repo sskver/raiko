@@ -371,6 +371,10 @@ in 83 of 84 samples, 173 W on average, 206 at most, and no reason for throttling
 The drafter's 74 launches, 2.3 ms: the head for 7 rows 0.77 (640 blocks), attention 0.38 (272), the MLPs' down 0.34 (256) and gate
 and up 0.24 (480). 35 launches take under 8 us, 0.2 ms together. The model has few so small.
 
+`draft_norm` looked slow there, 100 us on 8 blocks. It was the copy before it: 64 KB, of which 56 are the mask's embedding, always
+the same. Now only the first row is sent, the table of positions is not worked out anew for each draft, and the two kernels with
+one block a row have 1024 threads. All of that is worth 0.3%: 235.8 -> 236.6 tok/s in chat.
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every

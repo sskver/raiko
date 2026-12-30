@@ -34,27 +34,30 @@ pub unsafe extern "ptx-kernel" fn draft_fuse(w: *const u32, x: *const f32, y: *m
     }
 }
 
-/// The RMS norm of a block's row, 8 values a thread, and its int8 version.
+/// Values of a row for each of a block's 1024 threads.
+const SHARE: usize = N / 1024;
+
+/// The RMS norm of a block's row and its int8 version.
 #[inline(always)]
-unsafe fn norm_row(v: [f32; 8], gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32) {
+unsafe fn norm_row(v: [f32; SHARE], gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32) {
     unsafe {
         let (t, row, sm) = (thread(), block(), shared());
         let (mut sum, mut i) = (0.0, 0);
-        while i < 8 {
+        while i < SHARE {
             sum = fma(v[i], v[i], sum);
             i += 1;
         }
         put_f32(sm + t / 32 * 4, lane_sum(sum, 32));
         barrier();
         let (mut sum, mut i) = (0.0, 0);
-        while i < 8 {
+        while i < 32 {
             sum += get_f32(sm + i * 4);
             i += 1;
         }
         let r = inverse_sqrt(fma(sum, 1.0 / N as f32, 1e-6));
         let mut i = 0;
-        while i < 8 {
-            let c = i * 256 + t;
+        while i < SHARE {
+            let c = i * 1024 + t;
             let v = v[i] * r * load_f32(gamma.add(c));
             let (q, s) = quantize(v, 127.0);
             let at = row * N + c;
@@ -66,14 +69,14 @@ unsafe fn norm_row(v: [f32; 8], gamma: *const f32, x: *mut f32, xq: *mut i8, xs:
     }
 }
 
-/// Blocks: a row each, 256 threads, 32 bytes of shared memory.
+/// Blocks: a row each, 1024 threads, 128 bytes of shared memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn draft_norm(h: *const f32, gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32) {
     unsafe {
-        let mut v = [0f32; 8];
+        let mut v = [0f32; SHARE];
         let mut i = 0;
-        while i < 8 {
-            v[i] = load_f32(h.add(block() * N + i * 256 + thread()));
+        while i < SHARE {
+            v[i] = load_f32(h.add(block() * N + i * 1024 + thread()));
             i += 1;
         }
         norm_row(v, gamma, x, xq, xs)
@@ -108,10 +111,10 @@ pub unsafe extern "ptx-kernel" fn draft_add(
     y: *const f32, dynamic: *const f32, base: *const f32, h: *mut f32, gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32,
 ) {
     unsafe {
-        let mut v = [0f32; 8];
+        let mut v = [0f32; SHARE];
         let mut i = 0;
-        while i < 8 {
-            let c = i * 256 + thread();
+        while i < SHARE {
+            let c = i * 1024 + thread();
             let at = h.add(block() * N + c);
             v[i] = read(at) + convolve(y, dynamic.add(2 * GROUPS), base.add(2 * N), block(), c);
             store_if(true, at, v[i]);
