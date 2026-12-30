@@ -16,8 +16,11 @@ use crate::shape::{HD, NKV, POOL};
 const LAYERS: usize = 10;
 /// Bytes of a block's keys and values in a layer.
 const BLOCK: usize = POOL * NKV * HD * 2 * 2;
-/// Bytes a millisecond from pinned RAM to the card (LAB.md).
+/// Bytes a millisecond from pinned RAM to the card, copied as a whole (LAB.md).
 const PCIE: f64 = 11.4e6;
+/// Milliseconds for a kernel that fetches single blocks: for its launch, and for each block. Measured on yelena.
+const LAUNCH: f64 = 0.006;
+const FETCH: f64 = 0.00073;
 
 /// One text from one place on: for each token the picks of each layer, in order.
 pub struct Record {
@@ -169,7 +172,8 @@ pub fn report(records: &[Record]) {
         let (n, old) = (r.tokens(), r.start / POOL);
         println!("\n{n} tokens after {}: {old} blocks before them, {} picks a token, {} layers", r.start, r.keep, r.picks.len());
         let mean = |f: &(dyn Fn(usize) -> f64 + Sync)| (0..r.picks.len()).into_par_iter().map(f).sum::<f64>() / r.picks.len() as f64;
-        let ms = |blocks: f64| blocks * (LAYERS * BLOCK) as f64 / PCIE;
+        let ms = |blocks: f64| LAYERS as f64 * (LAUNCH + blocks * FETCH);
+        let whole = |blocks: f64| blocks * (LAYERS * BLOCK) as f64 / PCIE;
         println!("writing: blocks that a pass fetches in a layer, and ms for all {LAYERS} layers. The share of the old blocks that the slots hold");
         println!("  {:>6} {:>6}   {:^22} {:^22} {:^22}", "slots", "share", "1 token, oldest", "1 token, clock", "4 tokens, clock");
         for slots in [1024, 2048, 4096, 8192, 12288, 16384, 24576] {
@@ -191,13 +195,13 @@ pub fn report(records: &[Record]) {
             if size <= n {
                 let blocks = mean(&|l| {
                     let passes = r.passes(l, size);
-                    let whole = n / size;
-                    passes[..whole].iter().map(|p| p.partition_point(|b| (*b as usize) < old)).sum::<usize>() as f64 / whole as f64
+                    let count = n / size;
+                    passes[..count].iter().map(|p| p.partition_point(|b| (*b as usize) < old)).sum::<usize>() as f64 / count as f64
                 });
                 println!("  {size:>6} tokens {blocks:>8.0} blocks {:>5.1}% {:>8.1} ms", 100.0 * blocks / old as f64, ms(blocks));
             }
         }
-        println!("  all of them    {old:>8} blocks 100.0% {:>8.1} ms", ms(old as f64));
+        println!("  all of them    {old:>8} blocks 100.0% {:>8.1} ms, copied as a whole", whole(old as f64));
     }
 }
 
