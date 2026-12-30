@@ -8,6 +8,7 @@ mod choose;
 mod chunks;
 mod dense;
 mod draft;
+mod dspine;
 mod experts;
 #[cfg(lab)]
 mod lab;

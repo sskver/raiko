@@ -84,6 +84,15 @@ pub const DOWN_ROWS: usize = 26;
 pub const PLAN: usize = 4;
 /// GPU blocks of `route`: 8 rows each of the router and the shared expert's gate, then of its two matrices.
 pub const ROUTE_BLOCKS: usize = NEXP / 8 + 1 + FF / 8;
+/// DSpine 2: the tokens it drafts, those its bridges choose from, and how many of them count.
+pub const SPINE_ROWS: usize = 7;
+pub const SPINE_CORE: usize = 8192;
+pub const SPINE_PICKS: usize = 16;
+/// Its value head's number in the model's recurrent states. It has the two that share a key head next to each other; in a
+/// GGUF, and so in raiko, they are NKH apart. Mixed up, all still runs, and drafts worse.
+pub const fn spine_head(h: usize) -> usize {
+    h / 2 + h % 2 * NKH
+}
 /// Tokens that `chunk_run` takes at once.
 pub const CHUNK: usize = 64;
 /// GPU blocks that share the cells of a token and a key/value head: 32 with cells, and one for the newest.

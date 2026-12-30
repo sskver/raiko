@@ -15,6 +15,7 @@ mod quant;
 mod read;
 mod reference;
 mod sample;
+mod spine;
 mod tensors;
 #[path = "../kernels/shape.rs"]
 mod shape;
@@ -64,7 +65,7 @@ raiko pairs MODEL IDS, raiko chunks MODEL IDS
 raiko passes MODEL IDS                what the passes that write text spend their time on
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
-raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on the CPU, with what its authors' code makes of saved inputs
+raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
 raiko lab [-g GPU] [-k limits|tile|attention|small|copy]        experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
@@ -183,8 +184,15 @@ fn main() -> Result<()> {
         }
         ["spine", path, file, ref cases @ ..] => {
             let m = Model::open(path)?;
-            let spine = dspine::SpineReference::new(&tensors::Tensors::open(file)?, &m)?;
-            cases.iter().try_for_each(|case| dspine::compare(&spine, case))
+            let file = tensors::Tensors::open(file)?;
+            let slow = dspine::SpineReference::new(&file, &m)?;
+            cases.iter().try_for_each(|case| dspine::compare(case, 1e-4, |seen, tap| slow.draft(seen, tap)))?;
+            drop(slow);
+            println!("the same on the GPU");
+            let gpu = Gpu::open(0)?;
+            let e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST)?;
+            let spine = spine::Spine::new(&gpu, &file, &m)?;
+            cases.iter().try_for_each(|case| dspine::compare(case, 1e-3, |seen, tap| spine.draft(&e, &spine.place(seen)?, tap)))
         }
         ["truth", path, ids, file, ref rest @ ..] => {
             let (mut n, mut keep, mut noise) = (usize::MAX, model::KEEP, 0.0);

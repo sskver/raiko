@@ -261,6 +261,11 @@ three saved places (692, 2,433 and 16,122 tokens). All 21 drafts are the same, a
 than 7e-6. With the heads in the wrong order one step is off by 100%, and the seven drafts are still the same: look at the steps.
 MLX multiplies in TF32 on the 5080 unless MLX_ENABLE_TF32=0, which looks like an error of 1e-4.
 
+**Second step** (kernels/dspine.rs, src/spine.rs): the same on the V100 in 16 plain kernels, f32 throughout, the matrices in bf16 as they
+came. The same 21 drafts, no step before the scores off by more than 2e-5; the scores by 3e-4, as they come from the model's own int8
+head and not from a bf16 copy. Not fast yet: every matrix reads twice the bytes it has to, and the last part goes to the CPU for
+each token. The order of the heads is in one place, `spine_head` in kernels/shape.rs.
+
 **Judging drafts as a block** (Sun et al.) and not one after the other keeps about 1% more tokens a pass at temperature 1: 3.145 ->
 3.179 on agent prompts, 2.830 -> 2.857 in chat, the same drafts judged both ways 300 times each. At temperature 0 it is the
 same thing.

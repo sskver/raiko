@@ -11,12 +11,10 @@ use half::bf16;
 use rayon::prelude::*;
 
 use crate::dflash::{GROUPS, convolve, matmul, norm};
-use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, VOCAB};
+use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, SPINE_CORE, SPINE_PICKS as BRIDGE_PICKS, SPINE_ROWS as ROWS, VOCAB, spine_head};
 use crate::reference::{Reference, dot, inv_rms, sigmoid, silu, top};
 use crate::tensors::Tensors;
 
-/// Tokens it drafts, one row of its input for each.
-pub const ROWS: usize = 7;
 pub const LAYERS: usize = 5;
 /// Layers of the model: whose mixer input it is given, whose keys and values each of its layers reads, and whose
 /// recurrent states.
@@ -24,10 +22,9 @@ pub const TAPS: [usize; 5] = [20, 24, 28, 32, 36];
 pub const READS: [usize; LAYERS] = [23, 27, 31, 35, 39];
 pub const STATES: [usize; 2] = [34, 38];
 /// For each of its layers, which of STATES it reads, and if it goes on with the state itself from row to row.
-const RECURRENT: [Option<(usize, bool)>; LAYERS] = [None, None, Some((0, false)), Some((0, true)), Some((1, true))];
+pub const RECURRENT: [Option<(usize, bool)>; LAYERS] = [None, None, Some((0, false)), Some((0, true)), Some((1, true))];
 /// The first layer with a bridge: it guesses the row's token and tells the next rows.
 const BRIDGES: usize = 3;
-const BRIDGE_PICKS: usize = 16;
 const BRIDGE_HEADS: usize = 8;
 /// Tokens the last part chooses from.
 const CANDIDATES: usize = 1024;
@@ -84,7 +81,7 @@ impl<'a> SpineReference<'a> {
             ensure!(w.get(name).is_some_and(|w| w.len() == n), "this is not the DSpine 2 drafter for Qwen4 that raiko knows: {name}");
         }
         let core = file.numbers("bridge.core_ids")?;
-        ensure!(core.iter().all(|t| *t < VOCAB), "a token of the bridges is outside the vocabulary");
+        ensure!(core.len() == SPINE_CORE && core.iter().all(|t| *t < VOCAB), "a token of the bridges is outside the vocabulary");
         let mut spine = Self { m, w, core, core_head: vec![], core_embed: vec![] };
         spine.core_head = spine.core.iter().map(|t| spine.row("output.weight", *t)).collect::<Result<Vec<_>>>()?.concat();
         spine.core_embed = spine.core.iter().map(|t| spine.row("token_embd.weight", *t)).collect::<Result<Vec<_>>>()?.concat();
@@ -216,8 +213,7 @@ impl<'a> SpineReference<'a> {
         }
         // [head][row][HS]
         let head = |h: usize| {
-            // here two neighbouring value heads share a key head. In a GGUF, and so in raiko, they are NKH apart
-            let mut s = state[(h / 2 + h % 2 * NKH) * HS * HS..][..HS * HS].to_vec();
+            let mut s = state[spine_head(h) * HS * HS..][..HS * HS].to_vec();
             let mut out = vec![];
             for row in 0..ROWS {
                 let of = |x: &'_ [f32]| x[(row * NKH + h / 2) * HS..][..HS].to_vec();
@@ -349,8 +345,9 @@ impl<'a> SpineReference<'a> {
     }
 }
 
-/// Drafts from the inputs in a file, and compares each step with what the authors' code made of them in f32.
-pub fn compare(spine: &SpineReference, path: &str) -> Result<()> {
+/// Drafts from the inputs in a file, and compares each step with what the authors' code made of them in f32: none may be
+/// further off than `most`.
+pub fn compare(path: &str, most: f32, draft: impl FnOnce(&Seen, &mut dyn FnMut(&str, &[f32])) -> Result<Vec<usize>>) -> Result<()> {
     let case = Tensors::open(path)?;
     let f = |name: &str| case.floats(name);
     let seen = Seen {
@@ -362,7 +359,7 @@ pub fn compare(spine: &SpineReference, path: &str) -> Result<()> {
         states: (0..STATES.len()).map(|s| Ok([f(&format!("in.state{s}"))?, f(&format!("in.before{s}"))?])).collect::<Result<_>>()?,
     };
     let mut steps = vec![];
-    let drafts = spine.draft(&seen, &mut |name, got| steps.push((name.to_string(), got.to_vec())))?;
+    let drafts = draft(&seen, &mut |name, got| steps.push((name.to_string(), got.to_vec())))?;
     let mut worst = (0.0, String::new());
     print!("{path}: {} keys;", seen.kv[0][0].len() / NKV / HD);
     for (name, got) in &steps {
@@ -376,6 +373,6 @@ pub fn compare(spine: &SpineReference, path: &str) -> Result<()> {
     }
     let want = case.numbers("out.tokens")?;
     println!("\n  drafts {drafts:?}, theirs {want:?}; worst step {} off by {:.1e}", worst.1, worst.0);
-    ensure!(drafts == want && worst.0 < 1e-4, "not the same as theirs");
+    ensure!(drafts == want && worst.0 < most, "not the same as theirs");
     Ok(())
 }

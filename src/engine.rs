@@ -752,6 +752,11 @@ impl<'a> Engine<'a> {
         unsafe { self.k.of(rows).dense_2048.launch(640, (256, 1), rows * N * 9 / 8, &[q.ptr, s.ptr, xq, xs, self.w.out.ptr, VOCAB as u64]) }
     }
 
+    /// The head's int8 rows and their scales.
+    pub fn head_rows(&self) -> &[Buffer; 2] {
+        &self.head.1
+    }
+
     pub fn taps_buffer(&self) -> &Buffer {
         &self.w.taps
     }

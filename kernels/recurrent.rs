@@ -41,7 +41,7 @@ fn four(at: usize) -> f32 {
 }
 
 #[inline(always)]
-fn keep_factor(x: f32, a: f32) -> f32 {
+pub fn keep_factor(x: f32, a: f32) -> f32 {
     // softplus
     let plus = if x > 20.0 { x } else { log2(1.0 + exp(x)) * core::f32::consts::LN_2 };
     exp(plus * a)
