@@ -279,8 +279,31 @@ us a launch in `raiko bench MODEL -k experts`, for 1 and 8 tokens:
 A pass: 7.67 -> 7.31 ms for 1 token, 18.88 -> 16.14 for 8. The same text to the last token.
 Writing: chat 199 -> 215 tok/s at temperature 0, 200 -> 210 at 1; agent prompts 209 -> 230; editing 287 -> 322.
 
-The hyper-connections, cut short after each part (8 tokens, us): inputs 6.5, down 13.6, sums and silu 16.7, all 29.8. The cut
-ones do not load up's weights, so the last part may be charged for those too. One token: 3.3, 7.1, 10.1, 14.8.
+### The hyper-connections
+
+`mix` cut short after each part, us until there. Every version loads all that the whole one does: without that, the last part got
+the blame for up's weights.
+
+| until | 1 token | 8 tokens |
+|---|---|---|
+| everything loaded | 9.2 | 9.1 |
+| inputs rounded | 9.9 | 12.7 |
+| down's products | 9.8 | 19.5 |
+| all blocks met | 10.8 | 21.2 |
+| sums and silu, met again | 12.9 | 25.6 |
+| low vectors copied | 14.0 | 25.1 |
+| up's products | 15.0 | 31.4 |
+| streams and output | 15.9 | 30.2 |
+
+A warp fetched its inputs from shared memory once for each of its two rows. ms a pass in `raiko passes`, for 1, 2, 4, 8 tokens:
+
+| | mix | the pass |
+|---|---|---|
+| before | 1.42, 1.66, 2.01, 2.63 | 7.28, 8.75, 11.34, 16.11 |
+| inputs once for both rows, the inject row out of the registers | 1.43, 1.55, 1.93, 2.45 | 7.32, 8.43, 11.18, 15.87 |
+| streams written after the first meeting: 5 registers less | 1.40, 1.55, 1.83, 2.26 | 7.27, 8.40, 11.04, 15.67 |
+
+Writing: chat 215 -> 222 tok/s at temperature 0, 210 -> 217 at 1, agent prompts 230 -> 237. The same text.
 
 ## How far off is far off?
 

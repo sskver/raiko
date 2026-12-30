@@ -133,7 +133,7 @@ pub fn run(gpu: &Gpu, m: &Model, ours: &Module, other: Option<&Module>) -> Resul
             let [dq, dd, uq, ud] = &w[l].planes;
             let args = [&rb, &lb, &ib, &w[l].norm, dq, dd, uq, ud, &mixed, &mixed_q, &mixed_s, &out_i, &parts, &counter].map(|b| b.ptr);
             // SAFETY: mix.rs's parameters, all buffers for MAXT tokens
-            unsafe { k.launch(64, (1024, 1), t.next_multiple_of(2) * 2304, &args) }
+            unsafe { k.launch(64, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args) }
         };
         rb.write(0, &streams)?;
         run(0)?;

@@ -509,7 +509,7 @@ impl<'a> Engine<'a> {
         let (last, inject) = if fresh { (&s.nothing, &s.nothing) } else { (&s.last, &s.inject) };
         let args = [&s.streams, last, inject, norm, dq, ds, uq, us, &s.x, &s.xq, &s.xs, &s.inject, &s.parts, &s.counter].map(|b| b.ptr);
         // SAFETY: mix.rs's parameters, for at most MAXT tokens
-        unsafe { self.k.sized[t - 1].mix.launch(64, (1024, 1), t.next_multiple_of(2) * 2304, &args) }
+        unsafe { self.k.sized[t - 1].mix.launch(64, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args) }
     }
 
     fn mixer(&self, t: usize, l: usize) -> Result<()> {

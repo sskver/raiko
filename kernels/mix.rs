@@ -46,6 +46,7 @@ pub struct Args {
     counter: *mut u32,     // grid_barrier's
 }
 
+/// P: twice as many as T, or as the next power of two: a warp has two rows at a time for all tokens.
 #[inline(always)]
 unsafe fn mix<const T: usize, const P: usize>(a: Args) {
     unsafe {
@@ -61,18 +62,21 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         let ls = lq + 2 * T * LR; // [T][LR / 32]
         let gate = ls + T * LR / 8; // [T][HC][COLS]
         let gain = gate + T * HC * COLS * 4; // [T][HC]: how much of the last output each stream takes
+        let extra = gain + T * HC * 4; // the inject row: bytes [SLICE], scales [SLICE / 32]
         let sums = a.parts.add(SLICES * T * ROWS);
         let low_s = sums.add(T * SLICES);
         let low_q = low_s.add(T * LR / 32) as *mut i8;
 
-        // all weights: two rows a warp of this block's down rows and an inject row, then four half-chunk rows of up
+        // all weights: two rows a warp of this block's down rows, then four half-chunk rows of up. An inject row for the
+        // block, which one warp keeps out of the registers
         let (slice, group) = (b / GROUPS, b % GROUPS);
         let stream = slice / HC;
-        let row = |l: usize| if l < 2 { group * (LR / GROUPS) + l * 32 + warp } else { LR + group };
-        let (mut dw, mut ds) = ([[0u32; 4]; 3], [0f32; 3]);
+        let row = |l: usize| group * (LR / GROUPS) + l * 32 + warp;
+        let place = |row: usize| row * D + slice * SLICE + lane * 16;
+        let (mut dw, mut ds) = ([[0u32; 4]; 2], [0f32; 2]);
         let mut l = 0;
-        while l < 3 {
-            let at = row(l) * D + slice * SLICE + lane * 16;
+        while l < 2 {
+            let at = place(row(l));
             dw[l] = load4(a.down.byte_add(at));
             ds[l] = load_half(a.down_scale.add(at / 32));
             l += 1;
@@ -91,15 +95,20 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
 
         // the streams and norms of this block's columns, a warp a token
         let (token, live, col) = (warp % T, warp < T, b * COLS + lane);
-        let last = load_f32(a.last.add(token * N + col));
-        let (mut old, mut norm) = ([0f32; HC], [0f32; HC]);
+        let new = load_f32(a.last.add(token * N + col));
+        let (mut streams, mut norm) = ([0f32; HC], [0f32; HC]);
         let mut c = 0;
         while c < HC {
-            old[c] = read(a.r.add(token * D + c * N + col));
+            streams[c] = read(a.r.add(token * D + c * N + col));
             norm[c] = load_f32(a.norm.add(c * N + col));
             c += 1;
         }
 
+        if hidden(warp) == 0 {
+            let at = place(LR + group);
+            put4(extra + lane * 16, load4(a.down.byte_add(at)));
+            put_f32(extra + SLICE + lane / 2 * 4, load_half(a.down_scale.add(at / 32)));
+        }
         if hidden(t) < T * HC {
             put_f32(gain + t * 4, 2.0 * sigmoid(load_f32(a.last_inject.add(t)) * (1.0 / HC as f32)));
         }
@@ -118,6 +127,11 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         }
         let slice_norm = load_f32(a.norm.add(slice * SLICE + t % SLICE));
         barrier();
+        let mut c = 0;
+        while c < HC {
+            streams[c] = fma(new, get_f32(gain + (token * HC + c) * 4), streams[c]);
+            c += 1;
+        }
         let mut p = 0;
         while p < even / 2 {
             let e = p * THREADS + t;
@@ -140,24 +154,43 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
             store_if(t < T && group == 0, sums.add(k * SLICES + slice), s);
         }
 
-        // down. Only one warp has an inject row
-        let dots = |l: usize| {
+        // down. The inputs are what shared memory is busiest with: both rows use them while they are here
+        let input = |k: usize| {
+            let at = k * SLICE + lane * 16;
+            (get4(xq + at), get4(xq + even * SLICE + at), get_f32(xs + at / 32 * 4))
+        };
+        let mut v = [0f32; P];
+        let mut k = 0;
+        while k < T {
+            let (high, low, s) = input(k);
+            v[k] = ds[0] * s * dot16(dw[0], high, low);
+            v[P / 2 + k] = ds[1] * s * dot16(dw[1], high, low);
+            k += 1;
+        }
+        let (i, sum) = lane_sums(v, lane, 32);
+        let (l, k) = (i / (P / 2), i % (P / 2));
+        store_if(k < T && lane.is_multiple_of(32 / P), a.parts.add((slice * T + k) * ROWS + row(l)), sum);
+        if hidden(warp) == 0 {
+            let (w, scale) = (get4(extra + lane * 16), get_f32(extra + SLICE + lane / 2 * 4));
             let mut v = [0f32; P];
             let mut k = 0;
             while k < T {
-                let at = k * SLICE + lane * 16;
-                v[k] = ds[l] * get_f32(xs + at / 32 * 4) * dot16(dw[l], get4(xq + at), get4(xq + even * SLICE + at));
+                let (high, low, s) = input(k);
+                v[k] = scale * s * dot16(w, high, low);
                 k += 1;
             }
-            let (k, v) = lane_sums(v, lane, 32);
-            store_if(k < T && lane.is_multiple_of(32 / P), a.parts.add((slice * T + k) * ROWS + row(l)), v);
-        };
-        dots(0);
-        dots(1);
-        if hidden(warp) == 0 {
-            dots(2);
+            let (k, sum) = lane_sums(v, lane, 32);
+            store_if(k < T && lane.is_multiple_of(32 / P), a.parts.add((slice * T + k) * ROWS + LR + group), sum);
         }
         grid_barrier(a.counter);
+
+        // now everybody has read the old streams. What stays in registers are the normed ones
+        let mut c = 0;
+        while c < HC {
+            store_if(live, a.r.add(token * D + c * N + col), streams[c]);
+            streams[c] *= norm[c];
+            c += 1;
+        }
 
         // every block needs these, and one slice of the L2 cache has them: each number is asked for once a block
         if hidden(t) < T * HC {
@@ -206,26 +239,23 @@ unsafe fn mix<const T: usize, const P: usize>(a: Args) {
         barrier();
 
         // up
-        let mut l = 0;
-        while l < 2 {
-            let mut v = [0f32; P];
-            let mut k = 0;
-            while k < T {
-                let at = k * LR + lane % 16 * 16;
-                v[k] = us[l] * get_f32(ls + at / 32 * 4) * dot16(uw[l], get4(lq + at), get4(lq + T * LR + at));
-                k += 1;
-            }
-            let (k, v) = lane_sums(v, lane, 16);
-            put_f32_if(k < T, gate + (k * HC * COLS + ups(l)) * 4, v);
-            l += 1;
+        let mut v = [0f32; P];
+        let mut k = 0;
+        while k < T {
+            let at = k * LR + lane % 16 * 16;
+            let (high, low, s) = (get4(lq + at), get4(lq + T * LR + at), get_f32(ls + at / 32 * 4));
+            v[k] = us[0] * s * dot16(uw[0], high, low);
+            v[P / 2 + k] = us[1] * s * dot16(uw[1], high, low);
+            k += 1;
         }
+        let (i, sum) = lane_sums(v, lane, 16);
+        let (l, k) = (i / (P / 2), i % (P / 2));
+        put_f32_if(k < T, gate + (k * HC * COLS + ups(l)) * 4, sum);
         barrier();
 
         let (mut sum, mut c) = (0.0, 0);
         while c < HC {
-            let r = fma(last, get_f32(gain + (token * HC + c) * 4), old[c]);
-            store_if(live, a.r.add(token * D + c * N + col), r);
-            let xn = r * norm[c] * get_f32(rs + (token * HC + c) * 4);
+            let xn = streams[c] * get_f32(rs + (token * HC + c) * 4);
             sum = fma(xn, sigmoid(get_f32(gate + ((token * HC + c) * COLS + lane) * 4)), sum);
             c += 1;
         }
@@ -246,7 +276,7 @@ macro_rules! mix {
             mixed: *mut f32, mixed_q: *mut i8, mixed_scale: *mut f32, inject: *mut f32, parts: *mut f32, counter: *mut u32,
         ) {
             unsafe {
-                mix::<$t, { usize::next_power_of_two($t) }>(Args {
+                mix::<$t, { 2 * usize::next_power_of_two($t) }>(Args {
                     r, last, last_inject, norm, down, down_scale, up, up_scale, mixed, mixed_q, mixed_scale, inject, parts, counter,
                 })
             }
