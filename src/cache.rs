@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::engine::{Engine, fit};
 use crate::gpu::{Gpu, Place, Store};
@@ -201,15 +201,24 @@ impl Cache {
 
 /// The shortest way between two snapshots that is worth one.
 const NEAR: usize = 32;
-/// Tokens between two on the way through a long prompt. Each costs about 100 ms.
-const FAR: usize = 15000;
+/// Tokens between two on the way through a long prompt: one after every full pass, so that a change in an old message
+/// costs no more than a pass. The states take about 7 ms, the keys and values are only saved once.
+const FAR: usize = read::MOST;
 
 /// Reads what the GPU does not know yet of a prompt, and leaves the logits after it on the GPU. Says how many tokens it
 /// knew. `marks`: places where other prompts may part from this one, in order; snapshots are taken there, or a few
 /// tokens before, where a long pass can end. `slow`: in short passes, as text is written.
 pub fn read_prompt(
-    e: &mut Engine, mut cache: Option<&mut Cache>, prompt: &[usize], marks: &[usize], slow: bool,
+    e: &mut Engine, cache: Option<&mut Cache>, prompt: &[usize], marks: &[usize], slow: bool,
 ) -> Result<usize> {
+    read_while(e, cache, prompt, marks, slow, &mut |_| true)?.context("stopped")
+}
+
+/// The same for as long as `go_on` says so. It is asked before every pass, and told how many tokens were known. If it says
+/// no, there are no logits, but what was read is kept.
+pub fn read_while(
+    e: &mut Engine, mut cache: Option<&mut Cache>, prompt: &[usize], marks: &[usize], slow: bool, go_on: &mut dyn FnMut(usize) -> bool,
+) -> Result<Option<usize>> {
     let known = match &mut cache {
         Some(cache) => cache.resume(e, prompt)?,
         None => {
@@ -219,12 +228,18 @@ pub fn read_prompt(
     };
     let (mut at, mut last) = (known, known);
     while at < prompt.len() {
+        if !go_on(known) {
+            if let Some(cache) = cache.filter(|_| at > last) {
+                cache.save(e, true)?;
+            }
+            return Ok(None);
+        }
         let mark = marks.iter().copied().find(|m| cache.is_some() && *m > last + NEAR && *m >= at && *m < prompt.len());
         let left = mark.unwrap_or(prompt.len()) - at;
         let n = if slow { 0 } else { read::pass(left, e.long.1.most) };
         let taken = if n > 0 { n } else { fit(left) };
         let there = mark.is_some() && left - taken < if n > 0 { NEAR } else { 1 };
-        let save = cache.is_some() && (there || n > 0 && at + n - last > FAR);
+        let save = cache.is_some() && (there || n > 0 && at + n - last >= FAR);
         let tokens = &prompt[at..at + taken];
         if n > 0 { e.read(tokens, None)? } else { e.forward(tokens, 1, None, None)? }
         at += taken;
@@ -233,5 +248,5 @@ pub fn read_prompt(
             last = at;
         }
     }
-    Ok(known)
+    Ok(Some(known))
 }

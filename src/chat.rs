@@ -3,7 +3,9 @@
 //! The format is that of `encoding_qwen4.py`, which comes with the model. Where a text ends and the next begins matters:
 //! each is made into tokens by itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -42,6 +44,8 @@ pub struct Request {
     /// what each tool takes, also of those that the prompt does not show
     pub inputs: HashMap<String, Value>,
     pub effort: &'static str,
+    /// the effort in the client's words, if it thinks at all
+    pub asked: Option<String>,
     pub model: String,
     pub stream: bool,
     pub most: Option<usize>,
@@ -52,10 +56,12 @@ pub struct Request {
     pub images: usize,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Hash)]
 pub enum Part {
     Control(&'static str),
     Text(String),
+    /// an answer, in the tokens that the model chose for it
+    Written(Arc<Vec<usize>>),
 }
 use Part::Control;
 
@@ -125,6 +131,7 @@ impl Request {
             tools: vec![],
             inputs: HashMap::new(),
             effort: effort(r)?,
+            asked: r["output_config"]["effort"].as_str().filter(|_| effort(r).is_ok_and(|e| e != "off")).map(String::from),
             model: r["model"].as_str().unwrap_or("raiko").to_string(),
             stream: r["stream"].as_bool().unwrap_or(false),
             most: number("max_tokens")?.map(|n| n as usize),
@@ -222,7 +229,7 @@ impl Request {
     }
 
     /// The prompt, up to where the answer starts.
-    pub fn parts(&self) -> Vec<Part> {
+    pub fn parts(&self, memory: &Memory) -> Vec<Part> {
         let mut out = vec![Control("<|im_start|>"), text("system\n"), text(format!("Reasoning effort is set to {}.", self.effort))];
         if !self.tools.is_empty() {
             out.push(text("\n\n"));
@@ -241,21 +248,17 @@ impl Request {
         for m in &self.messages {
             out.extend([Control("<|im_start|>"), text(format!("{}\n", m.role))]);
             if m.role == "assistant" {
-                out.extend([Control("<think>"), text(m.thoughts.trim()), Control("</think>")]);
-                out.extend(trimmed(&m.texts).into_iter().map(text));
-                for c in &m.calls {
-                    let mut body = format!("<function={}>\n", c.name);
-                    for (name, value) in &c.input {
-                        body += &format!("<parameter={name}>\n{}\n</parameter>\n", plain(value));
-                    }
-                    body += "</function>\n";
-                    out.extend([Control("<tool_call>"), text("\n"), text(body), Control("</tool_call>")]);
+                let body = m.body();
+                match memory.get(&body) {
+                    Some(tokens) => out.push(Part::Written(tokens)),
+                    None => out.extend(body),
                 }
-            } else {
-                out.extend(m.texts.iter().map(text));
-                if m.role == "tool" {
-                    out.push(text("\n"));
-                }
+                out.push(text("\n"));
+                continue;
+            }
+            out.extend(m.texts.iter().map(text));
+            if m.role == "tool" {
+                out.push(text("\n"));
             }
             out.extend([Control("<|im_end|>"), text("\n")]);
         }
@@ -266,13 +269,80 @@ impl Request {
         out
     }
 
-    pub fn tokens(&self, t: &Tokens) -> Result<Vec<usize>> {
-        let parts = self.parts();
+    pub fn tokens(&self, t: &Tokens, memory: &Memory) -> Result<Vec<usize>> {
+        tokens(t, &self.parts(memory))
+    }
+}
+
+fn tokens(t: &Tokens, parts: &[Part]) -> Result<Vec<usize>> {
         let each = parts.par_iter().map(|p| match p {
             Control(name) => Ok(vec![t.control(name)?]),
             Part::Text(s) => Ok(t.encode(s)),
+            Part::Written(tokens) => Ok(tokens.to_vec()),
         });
-        Ok(each.collect::<Result<Vec<_>>>()?.concat())
+    Ok(each.collect::<Result<Vec<_>>>()?.concat())
+}
+
+impl Message {
+    /// An answer from its thoughts to its end, as the model's own encoder writes it.
+    fn body(&self) -> Vec<Part> {
+        let mut out = vec![Control("<think>"), text(self.thoughts.trim()), Control("</think>")];
+        out.extend(trimmed(&self.texts).into_iter().filter(|t| !t.is_empty()).map(text));
+        for c in &self.calls {
+            let mut body = format!("<function={}>\n", c.name);
+            for (name, value) in &c.input {
+                body += &format!("<parameter={name}>\n{}\n</parameter>\n", plain(value));
+            }
+            body += "</function>\n";
+            out.extend([Control("<tool_call>"), text("\n"), text(body), Control("</tool_call>")]);
+        }
+        out.push(Control("<|im_end|>"));
+        out
+    }
+
+    /// What a client sends back of an answer.
+    fn answer(events: &[Event]) -> Self {
+        let mut m = Self { role: "assistant", ..Default::default() };
+        for e in events {
+            match e {
+                Event::Thoughts(s) => m.thoughts += s,
+                Event::Text(s) | Event::Broken(s) => m.texts.push(s.clone()),
+                Event::Call(c) => m.calls.push(c.clone()),
+                Event::Begin { .. } | Event::Piece(_) => {}
+            }
+        }
+        m
+    }
+}
+
+/// Answers in the tokens that the model wrote. The same text can be other tokens, and JSON has other spaces, when it comes
+/// back from a client. The cache would then not know the answer, and all of it would be read again.
+#[derive(Default)]
+pub struct Memory {
+    answers: HashMap<u64, Arc<Vec<usize>>>,
+    order: VecDeque<u64>,
+}
+
+impl Memory {
+    /// More than a long day of work. An answer is a few KB.
+    const MOST: usize = 20000;
+
+    fn key(body: &[Part]) -> u64 {
+        let mut h = DefaultHasher::new();
+        body.hash(&mut h);
+        h.finish()
+    }
+    fn get(&self, body: &[Part]) -> Option<Arc<Vec<usize>>> {
+        self.answers.get(&Self::key(body)).cloned()
+    }
+    pub fn learn(&mut self, events: &[Event], tokens: Vec<usize>) {
+        let key = Self::key(&Message::answer(events).body());
+        if self.answers.insert(key, tokens.into()).is_none() {
+            self.order.push_back(key);
+        }
+        if self.order.len() > Self::MOST && let Some(old) = self.order.pop_front() {
+            self.answers.remove(&old);
+        }
     }
 }
 
@@ -321,11 +391,17 @@ fn sort_results(messages: &mut [Message]) {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Thoughts(String),
     Text(String),
+    /// a call starts, and more of its input as JSON, for clients that want it as it is written
+    Begin { id: String, name: String },
+    Piece(String),
+    /// a whole call. Begin and all pieces came before
     Call(Call),
+    /// a call that is none, as text. It may have begun like one
+    Broken(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -342,8 +418,9 @@ pub struct Answer<'a> {
     controls: [usize; 5],
     state: State,
     decoder: Decoder,
-    /// spaces that may be the last ones, the start of what may be a stop sequence, or a call that is not complete
+    /// spaces that may be the last ones, or the start of what may be a stop sequence
     held: String,
+    call: Reader,
     /// nothing but spaces came so far
     fresh: bool,
     inputs: HashMap<String, Value>,
@@ -355,17 +432,25 @@ pub struct Answer<'a> {
     pub ended: bool,
     /// makes ids of calls differ between answers
     name: String,
+    /// tokens that were thoughts
+    pub thoughts: usize,
+    /// all tokens of the answer, with those that the prompt began it with
+    pub wrote: Vec<usize>,
 }
 
 impl<'a> Answer<'a> {
     pub fn new(t: &'a Tokens, r: &Request, name: &str) -> Result<Self> {
         let c = |name: &str| t.control(name);
+        let off = r.effort == "off";
         Ok(Self {
             t,
+            wrote: if off { vec![c("<think>")?, c("</think>")?] } else { vec![c("<think>")?] },
+            thoughts: 0,
             controls: [c("<think>")?, c("</think>")?, c("<tool_call>")?, c("</tool_call>")?, c("<|im_end|>")?],
-            state: if r.effort == "off" { State::Text } else { State::Thoughts },
+            state: if off { State::Text } else { State::Thoughts },
             decoder: Decoder::default(),
             held: String::new(),
+            call: Reader::default(),
             fresh: true,
             inputs: r.inputs.clone(),
             stop: r.stop.clone(),
@@ -382,22 +467,26 @@ impl<'a> Answer<'a> {
     }
 
     pub fn push(&mut self, token: usize) -> Vec<Event> {
-        let mut out = vec![];
         if self.over() {
-            return out;
+            return vec![];
         }
+        self.wrote.push(token);
+        self.thoughts += (self.state == State::Thoughts) as usize;
         let Some(control) = self.controls.iter().position(|c| *c == token) else {
             let new = self.decoder.push(self.t.bytes(token));
-            out.extend(self.add(&new));
-            return out;
+            return self.add(&new);
         };
-        out.extend(self.finish());
+        let out = self.finish();
         if self.stopped.is_some() {
             return out;
         }
         match control {
             0 => self.state = State::Thoughts,
-            2 => self.state = State::Call,
+            2 => {
+                self.state = State::Call;
+                self.calls += 1;
+                self.call = Reader { id: format!("toolu_{}_{}", self.name, self.calls), ..Default::default() };
+            }
             4 => self.ended = true,
             _ => self.state = State::Text,
         }
@@ -409,11 +498,11 @@ impl<'a> Answer<'a> {
         (!s.is_empty()).then_some(if self.state == State::Thoughts { Event::Thoughts(s) } else { Event::Text(s) })
     }
 
-    fn add(&mut self, new: &str) -> Option<Event> {
-        self.held += new;
+    fn add(&mut self, new: &str) -> Vec<Event> {
         if self.state == State::Call {
-            return None;
+            return self.call.push(new, &self.inputs);
         }
+        self.held += new;
         if self.fresh {
             self.held = self.held.trim_start().to_string();
             self.fresh = self.held.is_empty();
@@ -424,67 +513,166 @@ impl<'a> Answer<'a> {
                 self.stopped = Some(stop.clone());
                 self.held.truncate(at);
                 let last = std::mem::take(&mut self.held);
-                return self.event(last);
+                return self.event(last).into_iter().collect();
             }
             let begun = |s: &String| s.char_indices().map(|(i, _)| i).skip(1).filter(|i| self.held.ends_with(&s[..*i])).max().unwrap_or(0);
             keep = keep.min(self.held.len() - self.stop.iter().map(begun).max().unwrap_or(0));
         }
         let rest = self.held.split_off(keep);
         let out = std::mem::replace(&mut self.held, rest);
-        self.event(out)
+        self.event(out).into_iter().collect()
     }
 
     /// Ends the thoughts, the text or the call that is being written.
-    pub fn finish(&mut self) -> Option<Event> {
+    pub fn finish(&mut self) -> Vec<Event> {
         let rest = self.decoder.end();
-        let more = self.add(&rest);
-        let held = std::mem::take(&mut self.held);
-        if self.stopped.is_some() {
-            return more;
-        }
-        if self.state != State::Call {
-            let more = match more {
-                Some(Event::Text(s) | Event::Thoughts(s)) => s,
-                _ => String::new(),
-            };
-            return self.event(more + held.trim_end());
-        }
-        self.state = State::Text;
-        match read_call(&held, &self.inputs) {
-            Some((name, input)) => {
-                self.calls += 1;
-                Some(Event::Call(Call { id: format!("toolu_{}_{}", self.name, self.calls), name, input }))
+        let mut out = self.add(&rest);
+        if self.state == State::Call {
+            self.state = State::Text;
+            out.extend(std::mem::take(&mut self.call).end());
+            if matches!(out.last(), Some(Event::Broken(_))) {
+                self.calls -= 1;
             }
-            // the client shows it, and the model sees what it did
-            None => Some(Event::Text(format!("<tool_call>{held}</tool_call>"))),
+            return out;
         }
+        let held = std::mem::take(&mut self.held);
+        if self.stopped.is_none() {
+            out.extend(self.event(held.trim_end().to_string()));
+        }
+        out
     }
 
-    /// The answer was cut off: what is left of it, but no half of a call.
-    pub fn cut(&mut self) -> Option<Event> {
-        if self.state == State::Call { None } else { self.finish() }
+    /// The answer was cut off: what is left of it. A call stays the half that it is, so that nobody runs it.
+    pub fn cut(&mut self) -> Vec<Event> {
+        if self.state == State::Call { vec![] } else { self.finish() }
     }
 }
 
-fn read_call(s: &str, inputs: &HashMap<String, Value>) -> Option<(String, Map<String, Value>)> {
-    let (name, body) = s.trim_start().strip_prefix("<function=")?.split_once(">\n")?;
-    let mut body = body.trim_end().strip_suffix("</function>")?;
-    const END: &str = "\n</parameter>\n";
-    let mut out = Map::new();
-    while !body.trim().is_empty() {
-        let (key, rest) = body.trim_start().strip_prefix("<parameter=")?.split_once(">\n")?;
-        let (value, after) = if let Some(after) = rest.strip_prefix(&END[1..]) {
-            ("", after)
-        } else {
-            // a value may have such an end in itself: the true one has the next value after it, or nothing
-            let last = |rest: &str| rest.trim_start().is_empty() || rest.starts_with("<parameter=");
-            let end = rest.match_indices(END).map(|m| m.0).find(|i| last(&rest[i + END.len()..]))?;
-            (&rest[..end], &rest[end + END.len()..])
-        };
-        out.insert(key.to_string(), typed(value, inputs.get(name).map_or(&Value::Null, |i| &i["properties"][key])));
-        body = after;
+const END: &str = "\n</parameter>\n";
+const NEXT: &str = "<parameter=";
+const LAST: &str = "</function>";
+
+/// Reads a call while it is written, and makes JSON of it.
+#[derive(Default)]
+struct Reader {
+    id: String,
+    /// all of it, and what is not yet clear
+    all: String,
+    held: String,
+    name: Option<String>,
+    input: Map<String, Value>,
+    value: Option<Written>,
+    broken: bool,
+}
+/// A value that is being written.
+struct Written {
+    key: String,
+    text: String,
+    schema: Value,
+    /// it can only be a text, so it goes out as it comes
+    flows: bool,
+}
+
+impl Reader {
+    fn push(&mut self, new: &str, inputs: &HashMap<String, Value>) -> Vec<Event> {
+        self.all += new;
+        self.held += new;
+        let (mut out, mut json) = (vec![], String::new());
+        while !self.broken && self.step(inputs, &mut out, &mut json) {}
+        if !json.is_empty() {
+            out.push(Event::Piece(json));
+        }
+        out
     }
-    Some((name.to_string(), out))
+
+    /// Reads one thing. False if it takes more text to know what comes.
+    fn step(&mut self, inputs: &HashMap<String, Value>, out: &mut Vec<Event>, json: &mut String) -> bool {
+        if let Some(v) = &mut self.value {
+            // an empty value may have no line of its own
+            let bare = v.text.is_empty() && (self.held.starts_with(&END[1..]) || END[1..].starts_with(&self.held));
+            let end = if bare { &END[1..] } else { END };
+            let Some(at) = self.held.find(end) else {
+                // the end may have begun
+                let keep = if bare { self.held.len() } else { (1..end.len()).rev().find(|n| self.held.ends_with(&end[..*n])).unwrap_or(0) };
+                let sure = self.held.len() - keep;
+                v.add(self.held.drain(..sure).as_str(), json);
+                return false;
+            };
+            // a value may have such an end in itself: after the true one comes the next value, or the call is over
+            let rest = &self.held[at + end.len()..];
+            let over = rest.strip_prefix(LAST).is_some_and(|r| r.trim().is_empty());
+            if over || NEXT.starts_with(rest) || LAST.starts_with(rest) {
+                v.add(self.held.drain(..at).as_str(), json);
+                return false;
+            }
+            if !rest.starts_with(NEXT) {
+                v.add(self.held.drain(..at + 1).as_str(), json);
+                return true;
+            }
+            v.add(&self.held[..at], json);
+            self.held.drain(..at + end.len());
+            self.close(json);
+            return true;
+        }
+        let start = self.held.trim_start();
+        let want = if self.name.is_none() { "<function=" } else { NEXT };
+        let Some(rest) = start.strip_prefix(want) else {
+            // only the end may come instead
+            self.broken = !(want.starts_with(start) || self.name.is_some() && (LAST.starts_with(start) || start.trim_end() == LAST));
+            return false;
+        };
+        let Some((name, rest)) = rest.split_once(">\n") else { return false };
+        let (name, rest) = (name.to_string(), rest.to_string());
+        self.held = rest;
+        let Some(tool) = &self.name else {
+            out.push(Event::Begin { id: self.id.clone(), name: name.clone() });
+            self.name = Some(name);
+            return true;
+        };
+        let schema = inputs.get(tool).map_or(Value::Null, |i| i["properties"][&name].clone());
+        let flows = types(&schema).is_some_and(|t| t.len() == 1 && t.contains("string"));
+        *json += &format!("{}{}:{}", if self.input.is_empty() { "{" } else { "," }, Value::from(name.clone()), if flows { "\"" } else { "" });
+        self.value = Some(Written { key: name, text: String::new(), schema, flows });
+        true
+    }
+
+    /// The value is complete.
+    fn close(&mut self, json: &mut String) {
+        let Some(v) = self.value.take() else { return };
+        let value = typed(&v.text, &v.schema);
+        *json += &if v.flows { "\"".to_string() } else { value.to_string() };
+        self.input.insert(v.key, value);
+    }
+
+    fn end(mut self) -> Vec<Event> {
+        let mut json = String::new();
+        if self.value.is_some() {
+            let rest = self.held.strip_prefix(END).or(self.held.strip_prefix(&END[1..])).map(str::to_string);
+            match rest {
+                Some(rest) => self.held = rest,
+                None => self.broken = true,
+            }
+        }
+        match self.name.take().filter(|_| !self.broken && self.held.trim() == LAST) {
+            Some(name) => {
+                self.close(&mut json);
+                json += if self.input.is_empty() { "{}" } else { "}" };
+                vec![Event::Piece(json), Event::Call(Call { id: self.id, name, input: self.input })]
+            }
+            // the client shows it, and the model sees what it did
+            None => vec![Event::Broken(format!("<tool_call>{}</tool_call>", self.all))],
+        }
+    }
+}
+
+impl Written {
+    fn add(&mut self, new: &str, json: &mut String) {
+        self.text += new;
+        if self.flows {
+            let quoted = Value::from(new).to_string();
+            *json += &quoted[1..quoted.len() - 1];
+        }
+    }
 }
 
 /// The types that a schema allows. None if it does not say.
@@ -539,7 +727,22 @@ mod tests {
         r.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         Request::new(&r).unwrap()
     }
-    /// An answer to `r` in tokens, as events with neighbours of a kind put together.
+    /// Puts neighbours of a kind together, and checks that the pieces of a call make its input.
+    fn join(out: &mut Vec<Event>, new: Vec<Event>) {
+        for e in new {
+            match (out.last_mut(), e) {
+                (Some(Event::Text(a)), Event::Text(b)) | (Some(Event::Thoughts(a)), Event::Thoughts(b)) | (Some(Event::Piece(a)), Event::Piece(b)) => *a += &b,
+                (_, Event::Call(c)) => {
+                    let Some(Event::Piece(p)) = out.pop() else { panic!("a call without pieces") };
+                    assert_eq!(serde_json::from_str::<Value>(&p).unwrap(), Value::from(c.input.clone()));
+                    assert_eq!(out.pop(), Some(Event::Begin { id: c.id.clone(), name: c.name.clone() }));
+                    out.push(Event::Call(c));
+                }
+                (_, e) => out.push(e),
+            }
+        }
+    }
+    /// An answer to `r` in tokens, as events.
     fn read(r: &Request, answer: &[Part]) -> (Vec<Event>, Option<String>) {
         let t = small();
         let mut a = Answer::new(&t, r, "x").unwrap();
@@ -549,18 +752,13 @@ mod tests {
                 Control(c) => vec![t.control(c).unwrap()],
                 // a byte at a time, the hardest way
                 Part::Text(s) => s.bytes().map(usize::from).collect(),
+                Part::Written(_) => unreachable!(),
             };
-            for e in tokens.into_iter().flat_map(|token| a.push(token)) {
-                match (out.last_mut(), e) {
-                    (Some(Event::Text(a)), Event::Text(b)) | (Some(Event::Thoughts(a)), Event::Thoughts(b)) => *a += &b,
-                    (_, e) => out.push(e),
-                }
+            for token in tokens {
+                join(&mut out, a.push(token));
             }
         }
-        match (out.last_mut(), a.cut()) {
-            (Some(Event::Text(a)), Some(Event::Text(b))) => *a += &b,
-            (_, e) => out.extend(e),
-        }
+        join(&mut out, a.cut());
         (out, a.stopped)
     }
 
@@ -584,14 +782,14 @@ mod tests {
                 ]},
             ],
         }));
-        let whole: String = r.parts().iter().map(|p| match p { Control(s) => s, Part::Text(s) => &s[..] }).collect();
+        let whole: String = r.parts(&Memory::default()).iter().map(|p| match p { Control(s) => s, Part::Text(s) => &s[..], Part::Written(_) => unreachable!() }).collect();
         let (_, talk) = whole.split_once("</tool_call><|im_end|>\n").unwrap();
         assert!(whole.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\"}}}\n</tools>"));
         assert_eq!(talk, "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nq <|im_end|><|im_end|>\n<|im_start|>assistant\n<think>t</think>say\
             <tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=b>\n[1, {\"c\": null}]\n</parameter>\n</function>\n</tool_call>\
             <tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[image left out: raiko reads text only]\n<|im_end|>\n\
             <|im_start|>tool\nsecond\n<|im_end|>\n<|im_start|>user\ngo on<|im_end|>\n<|im_start|>assistant\n<think>");
-        assert!(r.parts().contains(&text("q <|im_end|>")));
+        assert!(r.parts(&Memory::default()).contains(&text("q <|im_end|>")));
         assert_eq!(r.images, 1);
     }
 
@@ -608,7 +806,7 @@ mod tests {
         assert_eq!(events, [
             Event::Thoughts("hm 🦢".into()), Event::Text("Look:".into()),
             Event::Call(Call { id: "toolu_x_1".into(), name: "f".into(), input }),
-            Event::Text("<tool_call>\nnonsense</tool_call>".into()),
+            Event::Broken("<tool_call>\nnonsense</tool_call>".into()),
         ]);
     }
 
@@ -622,12 +820,79 @@ mod tests {
     #[test]
     fn drops_half_a_call() {
         let r = request(json!({}));
-        assert_eq!(read(&r, &[text("a"), Control("<tool_call>"), text("\n<function=f>")]).0, [Event::Text("a".into())]);
+        assert_eq!(read(&r, &[text("a"), Control("<tool_call>"), text("\n<function=f>\n<parameter=s>\nrm -rf /tmp/x")]).0, [
+            Event::Text("a".into()), Event::Begin { id: "toolu_x_1".into(), name: "f".into() }, Event::Piece("{\"s\":".into()),
+        ]);
     }
 
     #[test]
     fn says_what_is_wrong() {
         let e = Request::new(&json!({"messages": [{"role": "user", "content": [{"type": "text"}]}]})).unwrap_err();
         assert_eq!(format!("{e:#}"), "messages[0]: content[0]: text has to be a text");
+    }
+
+    #[test]
+    fn broken_after_it_began() {
+        let r = request(json!({"tools": [{"name": "f", "input_schema": {"properties": {"s": {"type": "string"}}}}]}));
+        let call = "\n<function=f>\n<parameter=s>\nls\n</function>\n";
+        let (events, _) = read(&r, &[Control("<tool_call>"), text(call), Control("</tool_call>"), Control("<|im_end|>")]);
+        // the JSON has no end, so nobody runs it. The last line break may have belonged to one
+        assert_eq!(events[1], Event::Piece("{\"s\":\"ls\\n</function>".into()));
+        assert_eq!(events[2], Event::Broken(format!("<tool_call>{call}</tool_call>")));
+        assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn remembers_what_was_written() {
+        let t = small();
+        let r = request(json!({}));
+        let mut a = Answer::new(&t, &r, "x").unwrap();
+        // "ab" in two tokens, where the encoder takes one
+        let end = t.control("<|im_end|>").unwrap();
+        let mut events = vec![];
+        for token in ["\n".as_bytes()[0] as usize, 97, 98, end] {
+            join(&mut events, a.push(token));
+        }
+        let mut memory = Memory::default();
+        memory.learn(&events, a.wrote);
+        let next = request(json!({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ab"}, {"role": "user", "content": "x"}]}));
+        let has = |m: &Memory, want: &[usize]| next.tokens(&t, m).unwrap().windows(want.len()).any(|w| w == want);
+        assert!(has(&memory, &[10, 97, 98, end]) && !has(&Memory::default(), &[97, 98]));
+    }
+
+    /// RAIKO_MODEL=GGUF RAIKO_REQUESTS=FOLDER cargo test --release -- --ignored: answers of real conversations, read and
+    /// put into the next prompt again. Prints numbers only.
+    #[test]
+    #[ignore = "needs a model file and recorded requests"]
+    fn answers_come_back() {
+        let var = |name: &str| std::env::var(name).unwrap();
+        let t = Tokens::new(&crate::gguf::Gguf::open(&var("RAIKO_MODEL")).unwrap()).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(var("RAIKO_REQUESTS")).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+        files.sort();
+        let mut seen = HashSet::new();
+        let (mut all, mut calls, mut other, mut size, mut lost) = (0, 0, 0, 0, 0);
+        for file in files {
+            let r = Request::new(&serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()).unwrap();
+            let new: Vec<_> = r.messages.iter().filter(|m| m.role == "assistant" && seen.insert(Memory::key(&m.body()))).collect();
+            let each: Vec<_> = new.par_iter().map(|m| {
+                let want = tokens(&t, &m.body()).unwrap();
+                let mut a = Answer::new(&t, &r, "x").unwrap();
+                a.state = State::Thoughts;
+                let mut events = vec![];
+                for token in &want[1..] {
+                    join(&mut events, a.push(*token));
+                }
+                join(&mut events, a.cut());
+                (m.calls.len(), want.len(), tokens(&t, &Message::answer(&events).body()).unwrap() == want)
+            }).collect();
+            for (n, len, same) in each {
+                (all, calls, size) = (all + 1, calls + n, size + len);
+                if !same {
+                    (other, lost) = (other + 1, lost + len);
+                }
+            }
+        }
+        println!("{all} answers with {calls} calls, {size} tokens; {other} come back different, of {lost} tokens");
+        assert!(all > 0 && other * 1000 <= all);
     }
 }

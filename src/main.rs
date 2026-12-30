@@ -10,6 +10,7 @@ mod gguf;
 mod gpu;
 mod http;
 mod lab;
+mod look;
 mod mock;
 mod model;
 mod pack;
@@ -33,12 +34,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 
 use cache::Cache;
-use copy::Copies;
 use engine::Engine;
 use gpu::{Gpu, Place};
 use model::Model;
 use sample::Sampler;
 use spine::{How, Spine};
+use write::{Options, Round, generate};
 use reference::Reference;
 
 const USAGE: &str = "\
@@ -53,9 +54,13 @@ all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
-raiko serve MODEL --mock yes [-c CONTEXT] [--host 127.0.0.1] [--port 8090] [--key-file FILE] [--reads N] [--writes N]
-                                      Anthropic's API. Only with a pretend model so far, that reads and writes N
-                                      tokens a second. Others than this machine need the key in FILE
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+               [--medium low|high|xhigh] [--stats yes] [--mock yes] [--reads N] [--writes N]
+                                      Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
+                                      of RAM if not told otherwise. --medium: the effort to
+                                      take for `medium`, high if not told. --stats: passes, drafts
+                                      and the cache for each answer. --mock: a pretend model that needs no GPU, and reads
+                                      and writes N tokens a second
 raiko prompt MODEL REQUEST...         the tokens that requests of Anthropic's API (JSON files) become, a line each
 raiko test MODEL [-d DRAFTER] [--truth FILE] [-g GPU]
                                       all of the checks below, about two minutes; for after every change
@@ -203,14 +208,14 @@ fn main() -> Result<()> {
                 return check::undo(&mut e, ids);
             }
             if cmd == "work" {
-                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy, watch: false };
+                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy, watch: false, marks: vec![] };
                 return work(&mut e, &m, &prompts, &mut o, spine.as_ref());
             }
             if cmd == "run" {
-                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy, watch: false };
+                let mut o = Options { n, sampler, sure, likeliest, endless, slow, copy, watch: false, marks: vec![] };
                 let (mut tokens, mut time) = (0, 0.0);
                 for prompt in &prompts {
-                    let w = generate(&mut e, &m, prompt, &mut o, spine.as_ref(), &mut cache)?;
+                    let w = generate(&mut e, &m, prompt, &mut o, spine.as_ref(), &mut cache, &mut |_| true)?.context("stopped")?;
                     println!("{}", w.text.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
                     tokens += w.tokens;
                     time += w.time;
@@ -223,6 +228,8 @@ fn main() -> Result<()> {
         ["serve", path, ref rest @ ..] => {
             let (mut host, mut port, mut key, mut mock, mut context) = ("127.0.0.1", 8090u16, None, false, 131072);
             let (mut reads, mut writes) = (4500.0, 240.0);
+            let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
+            let (mut stats, mut medium) = (false, "high");
             for o in rest.chunks(2) {
                 match o {
                     ["--host", v] => host = v,
@@ -230,29 +237,57 @@ fn main() -> Result<()> {
                     ["--key-file", v] => key = Some(std::fs::read_to_string(v).with_context(|| v.to_string())?.trim().to_string()),
                     ["--mock", v] => mock = *v == "yes",
                     ["-c", v] => context = v.parse().context("-c")?,
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-d", v] => drafter = Some(*v),
+                    ["-s", v] => sure = Some(v.parse().context("-s")?),
+                    ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
+                    ["--medium", v] => medium = ["low", "high", "xhigh"].into_iter().find(|e| e == v).context("--medium low, high or xhigh")?,
+                    ["--stats", v] => stats = *v == "yes",
                     ["--reads", v] => reads = v.parse().context("--reads")?,
                     ["--writes", v] => writes = v.parse().context("--writes")?,
                     _ => bail!("{USAGE}"),
                 }
             }
-            ensure!(mock, "the server does not have the real model yet: --mock yes");
             ensure!(reads > 0.0 && writes > 0.0, "--reads and --writes have to be more than 0");
             ensure!(key.as_ref().is_none_or(|k| !k.is_empty()), "the key file is empty");
             let listener = std::net::TcpListener::bind((host, port)).with_context(|| format!("cannot listen on {host}:{port}"))?;
             let at = listener.local_addr()?;
             ensure!(key.is_some() || at.ip().is_loopback(), "{host} can be reached from other machines: --key-file FILE");
-            let g = gguf::Gguf::open(path)?;
-            let t = std::sync::Arc::new(tokens::Tokens::new(&g)?);
-            let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
-            let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize };
-            eprintln!("mock model, {context} tokens, listening on http://{at}");
-            serve::serve(&mut mock::Mock { t: t.clone(), context, reads, writes, seen: vec![] }, &t, &listener, o)
+            look::start(stats);
+            let options = |g: &gguf::Gguf| {
+                let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
+                let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, medium };
+                look::say("server", &format!("unless a request says otherwise: temperature {}, top_p {}, top_k {}", o.temperature, o.top_p, o.top_k));
+                o
+            };
+            if mock {
+                let g = gguf::Gguf::open(path)?;
+                let t = std::sync::Arc::new(tokens::Tokens::new(&g)?);
+                look::say("engine", &format!("a mock model, no GPU, with room for {context} tokens"));
+                let o = options(&g);
+                look::ready(&format!("listening on http://{at}"));
+                return serve::serve(&mut mock::Mock { t: t.clone(), context, reads, writes, seen: vec![] }, &t, &listener, o);
+            }
+            let m = Model::open(path)?;
+            let t = tokens::Tokens::new(&m.gguf)?;
+            let start = Instant::now();
+            let gpu = Gpu::open(gpu)?;
+            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
+            let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
+            let cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
+            look::say("engine", &format!("loaded in {:.1} s, room for {context} tokens", start.elapsed().as_secs_f32()));
+            if room > 0.0 {
+                look::say("cache", &format!("up to {room} GB of RAM for conversations"));
+            }
+            let o = options(&m.gguf);
+            look::ready(&format!("listening on http://{at}"));
+            serve::serve(&mut write::Raiko { e, m: &m, spine, cache, sure }, &t, &listener, o)
         }
         ["prompt", path, ref files @ ..] => {
             let t = tokens::Tokens::new(&gguf::Gguf::open(path)?)?;
             for file in files {
                 let r = serde_json::from_slice(&std::fs::read(file).with_context(|| file.to_string())?)?;
-                let ids = chat::Request::new(&r).and_then(|r| r.tokens(&t)).with_context(|| file.to_string())?;
+                let ids = chat::Request::new(&r).and_then(|r| r.tokens(&t, &chat::Memory::default())).with_context(|| file.to_string())?;
                 println!("{}", ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
             }
             Ok(())
@@ -346,29 +381,6 @@ fn numbers(s: &str) -> Result<Vec<usize>> {
     s.split(',').map(|t| t.trim().parse().with_context(|| format!("not a number: {t:?}"))).collect()
 }
 
-/// Tokens at the end of a prompt that start the answer. Clients may leave out what the answer began with (its thoughts), so
-/// the next prompt may only be the same up to here.
-const ANSWER: usize = 5;
-
-/// Drafts end where all of them together are kept less often. Between 0.2 and 0.4 it hardly matters.
-const LEAST: f32 = 0.3;
-
-struct Written {
-    text: Vec<usize>,
-    /// the first one is from reading
-    tokens: usize,
-    time: f64,
-    rounds: Vec<Round>,
-}
-struct Round {
-    /// tokens in the pass
-    size: usize,
-    /// drafting, launching the pass, waiting for its logits, and choosing
-    ms: [f64; 4],
-    /// the GPU, from the first to the last thing of the drafts and of the pass
-    busy: [f64; 2],
-}
-
 /// The benchmark. A prompt is read once and written after three times, and once more to ask the GPU.
 fn work(e: &mut Engine, m: &Model, prompts: &[Vec<usize>], o: &mut Options, spine: Option<&Spine>) -> Result<()> {
     const RUNS: usize = 3;
@@ -380,7 +392,7 @@ fn work(e: &mut Engine, m: &Model, prompts: &[Vec<usize>], o: &mut Options, spin
         let mut runs = vec![];
         for run in 0..=RUNS {
             (o.watch, o.sampler.seed) = (run == RUNS, seed);
-            runs.push(generate(e, m, prompt, o, spine, &mut cache)?);
+            runs.push(generate(e, m, prompt, o, spine, &mut cache, &mut |_| true)?.context("stopped")?);
         }
         ensure!(runs.iter().all(|r| r.text == runs[0].text), "the runs differ in their texts");
         watched.extend(runs.pop().unwrap().rounds);
@@ -409,133 +421,6 @@ fn work(e: &mut Engine, m: &Model, prompts: &[Vec<usize>], o: &mut Options, spin
     let (d, p) = (mean(&watched, &|r| r.busy[0]), mean(&watched, &|r| r.busy[1]));
     println!("the GPU, from first to last: drafts {d:.3} ms, pass {p:.3}");
     Ok(())
-}
-
-struct Options {
-    n: usize,
-    sampler: Sampler,
-    /// how likely all drafts up to one must be right for it to be tried
-    sure: Option<f32>,
-    /// draft the likeliest tokens instead of drawing them
-    likeliest: bool,
-    /// go on after the end of the text
-    endless: bool,
-    /// ask the GPU how long it was busy
-    watch: bool,
-    /// read the prompt in short passes, as text is written
-    slow: bool,
-    /// draft what came after the same words before
-    copy: bool,
-}
-
-fn generate(e: &mut Engine, m: &Model, prompt: &[usize], o: &mut Options, spine: Option<&Spine>, cache: &mut Option<Cache>) -> Result<Written> {
-    let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
-    let picks = o.sampler.top_k.max(1);
-    let start = Instant::now();
-    let marks = [prompt.len().saturating_sub(ANSWER)];
-    let known = cache::read_prompt(e, cache.as_mut(), prompt, &marks, o.slow)?;
-    if let Some(laps) = &e.laps {
-        let (_, mut sums) = laps.take();
-        sums.sort_by(|a, b| b.1.total_cmp(&a.1));
-        sums.iter().filter(|s| !s.0.is_empty()).for_each(|(name, time)| eprintln!("  {:>7.1} us a token  {name}", time * 1e6 / (prompt.len() - known) as f64));
-    }
-    let first = o.sampler.target(&e.top(1, picks)?[0]);
-    let mut out = vec![o.sampler.draw(&first)];
-    let read = start.elapsed().as_secs_f64();
-
-    let start = Instant::now();
-    let (mut kept, mut drafting, mut drafted) = (vec![0; shape::WIDE], 0.0, 0);
-    // copied drafts, and how many of the drafter's are kept in a pass of late
-    let mut copies = o.copy.then(|| {
-        let mut c = Copies::new();
-        c.extend(prompt);
-        c.extend(&out);
-        c
-    });
-    // passes with the drafter's and copied drafts after them, and how many of the latter were kept
-    let (mut extended, mut further) = (0, 0);
-    let mut copied = (0, 0, 0);
-    let gpu = e.gpu.clone();
-    let watched = |f: &mut dyn FnMut() -> Result<()>| if o.watch { gpu.time(f) } else { f().map(|_| 0.0) };
-    let mut rounds = vec![];
-    while out.len() < o.n && (o.endless || !out.contains(&end)) {
-        let pass = Instant::now();
-        let anchor = out[out.len() - 1];
-        let mut drafts = copies.as_ref().map_or(vec![], |c| c.draft(spine.is_some()));
-        let copy = !drafts.is_empty();
-        let mut busy = [0.0; 2];
-        let mut laps = vec![pass.elapsed()];
-        if let Some(s) = spine.filter(|_| !copy) {
-            let least = o.sure.unwrap_or(LEAST);
-            let (sampler, likeliest) = (&mut o.sampler, o.likeliest);
-            busy[0] = watched(&mut || {
-                drafts = s.drafts(e, anchor, How { sampler: &mut *sampler, likeliest, least, told: &[] })?;
-                Ok(())
-            })?;
-            drafting += pass.elapsed().as_secs_f64();
-            let more = copies.as_ref().filter(|_| drafts.len() == shape::SPINE_ROWS).map_or(vec![], |c| c.further(&drafts));
-            extended += !more.is_empty() as usize;
-            drafts.extend(more);
-        }
-        let tokens: Vec<usize> = std::iter::once(anchor).chain(drafts.iter().map(|d| d.token)).collect();
-        let mut best = vec![];
-        busy[1] = watched(&mut || {
-            laps.push(pass.elapsed());
-            e.forward(&tokens, tokens.len(), None, None)?;
-            laps.push(pass.elapsed());
-            best = e.top(tokens.len(), picks)?;
-            laps.push(pass.elapsed());
-            Ok(())
-        })?;
-        let rows: Vec<_> = best.iter().map(|best| o.sampler.target(best)).collect();
-        let mut new = o.sampler.verify(&drafts, &rows);
-        if let Some(i) = new.iter().position(|t| *t == end).filter(|_| !o.endless) {
-            // what was drafted after the end is not part of the conversation
-            new.truncate(i + 1);
-        }
-        e.keep(new.len());
-        let right = new.iter().zip(&drafts).take_while(|(a, b)| **a == b.token).count();
-        if copy {
-            copied = (copied.0 + 1, copied.1 + drafts.len(), copied.2 + right);
-        } else if spine.is_some() {
-            further += right.saturating_sub(shape::SPINE_ROWS);
-        }
-        if let Some(c) = &mut copies {
-            c.learn(drafts.len(), right);
-            c.extend(&new);
-        }
-        drafted += drafts.len();
-        kept[new.len() - 1] += 1;
-        out.extend(new);
-        laps.push(pass.elapsed());
-        let ms = |i: usize| laps[i].as_secs_f64() * 1e3;
-        rounds.push(Round { size: tokens.len(), ms: [ms(1), ms(2) - ms(1), ms(3) - ms(2), ms(4) - ms(3)], busy: busy.map(f64::from) });
-    }
-    let wrote = start.elapsed().as_secs_f64();
-    let mut kept_note = String::new();
-    if let Some(cache) = cache {
-        let start = Instant::now();
-        cache.save(e, false)?;
-        let (n, size, ms) = (cache.snapshots(), cache.taken as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);
-        kept_note = format!("; knew {known}; cache: {n} snapshots, {size:.2} GB, {ms:.1} ms for the last");
-    }
-    let (n, passes) = (out.len() - 1, kept.iter().sum::<usize>());
-    if !o.endless {
-        out.truncate(out.iter().position(|t| *t == end).map_or(out.len(), |i| i + 1));
-    }
-    let new = prompt.len() - known;
-    eprintln!("read {new} at {:.0} tok/s, {:.0} ms; wrote {n} at {:.1} tok/s{kept_note}", new as f64 / read, read * 1e3, n as f64 / wrote);
-    eprintln!(
-        "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
-        wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
-    );
-    if extended > 0 {
-        eprintln!("  copied after the drafter's in {extended} passes: {further} kept");
-    }
-    if copied.0 > 0 {
-        eprintln!("  copied in {} passes: {} drafts, {} kept", copied.0, copied.1, copied.2);
-    }
-    Ok(Written { text: out, tokens: n, time: wrote, rounds })
 }
 
 fn argmax(v: &[f32]) -> usize {

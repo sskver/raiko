@@ -12,11 +12,12 @@ use crate::write::{Ask, News, Writer};
 const THOUGHTS: &str = "They want to see whether the server works. I only play a text.";
 
 /// Names, and what the answer is after the thoughts.
-const PLAYS: [(&str, &str); 8] = [
+const PLAYS: [(&str, &str); 9] = [
     ("hello", "Hello from raiko's mock model. No GPU was used for this."),
     ("tool", "I run a command.<tool_call>\n<function=Bash>\n<parameter=command>\necho hello from the mock\n</parameter>\n<parameter=description>\nSay hello\n</parameter>\n</function>\n</tool_call>"),
     ("tools", "<tool_call>\n<function=Bash>\n<parameter=command>\necho one\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=Bash>\n<parameter=command>\necho two\n</parameter>\n</function>\n</tool_call>"),
     ("broken", "This call has no end.<tool_call>\n<function=Bash>\n<parameter=command>\necho\n</function>\n</tool_call>"),
+    ("half", "A call that breaks off.<tool_call>\n<function=Bash>\n<parameter=description>\nx\n</parameter>\nnonsense\n</function>\n</tool_call>"),
     ("emoji", "\n\n🦢 👩‍💻 é ő 漢字 🇭🇺\n\n"),
     ("quote", "A prompt ends with `im_end`, and `</b>` ends bold text."),
     ("done", "The tool has answered. That is all."),

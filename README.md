@@ -1,0 +1,72 @@
+<p align="center"><img src="logo.svg" alt="raiko" width="560"></p>
+
+an inference engine in rust for one model on one card: Qwen4-35B-A3B on a Tesla V100 with 32 GB. the GPU kernels are rust too, and it
+serves anthropic's API, so claude code can use it.
+
+one model and one card means that every kernel is written for exactly these sizes. nothing else will run.
+
+## features
+
+- 4 to 8 bit weights from a GGUF, all of them on the card
+- drafts from DSpine 2, and copies of earlier text, that do not change what the model would write
+- conversations stay in RAM: coming back to one, or changing an old message, only reads what is new
+- anthropic's messages API with streaming, thinking and tools. tool calls arrive while they are written
+- the tokenizer and the prompt format are checked against the model's own code
+
+on real steps of an agent it writes some 280 tokens a second, and it reads a prompt of 60K tokens at some 5,100. [LAB.md](LAB.md) has all
+measurements, and what did not work.
+
+## build
+
+```bash
+nix develop --command cargo build --release
+```
+
+there is no need for the CUDA toolkit: rustc makes the PTX, and the driver does the rest. on nixos the driver is found with
+`LD_LIBRARY_PATH=/run/opengl-driver/lib`.
+
+## serve
+
+```bash
+raiko serve model.gguf -d DSpine2/model.safetensors
+```
+
+the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8). without `-d` it works too, only slower.
+
+| option | | default |
+|---|---|---|
+| `-c` | tokens there is room for, prompt and answer together | 131072 |
+| `--cache` | GB of RAM for conversations | 8 |
+| `--host`, `--port` | where it listens | 127.0.0.1, 8090 |
+| `--key-file` | a file with the API key. needed if others than this machine can reach it | |
+| `--medium` | the effort for requests that ask for `medium`, which the model does not have: `low`, `high` or `xhigh` | high |
+| `--stats yes` | passes, drafts and the cache, for each answer | |
+| `--mock yes` | a pretend model, to try the server without a GPU | |
+
+then, for claude code:
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN=key CLAUDE_CODE_MAX_CONTEXT_TOKENS=131000 claude --model raiko
+```
+
+or anything else that speaks the API:
+
+```bash
+curl -N http://127.0.0.1:8090/v1/messages -d '{"max_tokens": 200, "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+good to know:
+
+- one answer is written at a time, others wait for it
+- images are left out, with a note in the prompt that says so
+- the model thinks at effort `low`, `high` or `xhigh`. `medium` becomes what `--medium` says, `max` becomes `xhigh`
+
+`raiko` alone lists the other commands: checks against a slow reference on the CPU, benchmarks, and experiments.
+
+## thanks
+
+to the projects whose ideas are in here, all named in [NOTICE](NOTICE).
+
+## license
+
+MIT

@@ -3,7 +3,7 @@
 
 use std::io::Result as Sent;
 use std::net::TcpListener;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::chat::{Answer, Event, Request};
+use crate::chat::{Answer, Event, Memory, Request};
 use crate::http::{self, Call, Reply};
+use crate::look;
 use crate::sample::Sampler;
 use crate::tokens::Tokens;
 use crate::write::{Ask, News, Writer};
@@ -27,6 +28,8 @@ pub struct Options {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    /// the effort to use for "medium", which the model does not have
+    pub medium: &'static str,
 }
 
 struct Job {
@@ -40,6 +43,7 @@ struct Server<'a> {
     o: Options,
     context: usize,
     jobs: Mutex<Sender<Job>>,
+    memory: Mutex<Memory>,
     count: AtomicU64,
     start: u64,
 }
@@ -48,13 +52,13 @@ struct Server<'a> {
 pub fn serve(writer: &mut dyn Writer, t: &Tokens, listener: &TcpListener, o: Options) -> Result<()> {
     let (jobs, queue) = channel::<Job>();
     let start = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let s = Server { t, o, context: writer.context(), jobs: jobs.into(), count: 0.into(), start };
+    let s = Server { t, o, context: writer.context(), jobs: jobs.into(), memory: Mutex::default(), count: 0.into(), start };
     std::thread::scope(|threads| {
         threads.spawn(|| http::listen(listener, &|call, reply| s.answer(&call, reply), &|e| error("invalid_request_error", e)));
         for job in queue {
             let news = job.news;
             if let Err(e) = writer.write(job.ask, &mut |n| news.send(Ok(n)).is_ok()) {
-                eprintln!("failed: {e:#}");
+                look::say("engine", &format!("failed: {e:#}"));
                 let _ = news.send(Err(e));
             }
         }
@@ -72,6 +76,8 @@ struct End {
     sequence: Option<String>,
     known: usize,
     wrote: usize,
+    thoughts: usize,
+    events: Vec<Event>,
 }
 
 impl End {
@@ -101,8 +107,13 @@ impl Server<'_> {
                 reply.json(200, &json!({"data": [model], "has_more": false, "first_id": "raiko", "last_id": "raiko"}))
             }
             ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
-                let read = serde_json::from_slice(&call.body).context("the request is not JSON").and_then(|v| Request::new(&v));
-                let (r, prompt) = match read.and_then(|r| r.tokens(self.t).map(|p| (r, p))) {
+                let read = serde_json::from_slice(&call.body).context("the request is not JSON").and_then(|v| Request::new(&v)).map(|mut r| {
+                    if r.asked.as_deref() == Some("medium") {
+                        r.effort = self.o.medium;
+                    }
+                    r
+                });
+                let (r, prompt) = match read.and_then(|r| r.tokens(self.t, &self.memory()).map(|p| (r, p))) {
                     Ok(r) => r,
                     Err(e) => return reply.json(400, &error("invalid_request_error", &format!("{e:#}"))),
                 };
@@ -115,6 +126,10 @@ impl Server<'_> {
         }
     }
 
+    fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn message(&self, r: &Request, prompt: Vec<usize>, reply: &mut Reply) -> Sent<()> {
         let size = prompt.len();
         if size >= self.context {
@@ -125,7 +140,11 @@ impl Server<'_> {
             return reply.json(400, &error("invalid_request_error", "max_tokens: has to be at least 1"));
         }
         if r.images > 0 {
-            eprintln!("left out {} images: raiko reads text only", r.images);
+            look::say("server", &format!("left out {} images: raiko reads text only", r.images));
+        }
+        if let Some(asked) = r.asked.as_ref().filter(|a| *a != r.effort) {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| look::say("server", &format!("the model has no effort {asked:?}, {:?} is used", r.effort)));
         }
         let start = Instant::now();
         let number = self.count.fetch_add(1, Ordering::Relaxed);
@@ -137,7 +156,8 @@ impl Server<'_> {
         let sampler = Sampler {
             temperature: r.temperature.unwrap_or(self.o.temperature),
             top_p: r.top_p.unwrap_or(self.o.top_p),
-            top_k: r.top_k.unwrap_or(self.o.top_k),
+            // 0 is what some clients say for "all"
+            top_k: r.top_k.filter(|k| *k > 0).unwrap_or(self.o.top_k),
             seed: self.start.wrapping_add(number),
         };
         let (news, hears) = channel();
@@ -152,22 +172,16 @@ impl Server<'_> {
         });
         let end = if r.stream {
             reply.events()?;
-            stream(&message, size, answer, hears, reply)?
+            self.stream(&message, size, answer, hears, reply)?
         } else {
-            let mut content = vec![];
-            let end = follow(answer, hears, &mut |step| {
-                if let Step::Events(events) = step {
-                    content.extend(events);
-                }
-                if reply.gone() { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
-            })?;
+            let end = self.follow(answer, hears, size, &mut |_| if reply.gone() { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Ok(()) })?;
             match end {
                 Err(e) => {
                     reply.json(500, &error("api_error", &e))?;
                     None
                 }
                 Ok(end) => {
-                    message["content"] = together(content).into_iter().map(|e| whole(&e)).collect();
+                    message["content"] = end.events.iter().filter_map(block).collect();
                     message["stop_reason"] = end.reason.into();
                     message["stop_sequence"] = json!(end.sequence);
                     message["usage"] = end.usage(size);
@@ -177,9 +191,146 @@ impl Server<'_> {
             }
         };
         if let Some(e) = end {
-            eprintln!("read {} and knew {}, wrote {}: {}, {:.1} s", size - e.known, e.known, e.wrote, e.reason, start.elapsed().as_secs_f32());
+            look::bar(false, |b| b.answers += 1);
+            look::say("server", &format!("read {} and knew {}, wrote {} ({} of them thoughts): {}, {:.1} s", size - e.known, e.known, e.wrote, e.thoughts, e.reason, start.elapsed().as_secs_f32()));
         }
         Ok(())
+    }
+
+    /// Hands on what the model writes until the answer ends. The outer error: the client is gone. The inner: the model failed.
+    fn follow(&self, mut a: Answer, hears: Receiver<Result<News>>, size: usize, step: &mut dyn FnMut(Step) -> Sent<()>) -> Sent<Result<End, String>> {
+        let (mut known, mut wrote) = (0, 0);
+        // the first token still belongs to reading
+        let mut first = None;
+        let mut all = vec![];
+        loop {
+            match hears.recv_timeout(LOOK) {
+                Err(RecvTimeoutError::Timeout) => step(Step::Quiet)?,
+                Ok(Ok(News::Reads { known: k })) => {
+                    known = k;
+                    step(Step::Quiet)?;
+                }
+                Ok(Ok(News::Wrote(tokens))) => {
+                    let mut events = vec![];
+                    for t in tokens {
+                        wrote += 1;
+                        join(&mut events, a.push(t));
+                        if a.over() {
+                            break;
+                        }
+                    }
+                    join(&mut all, events.clone());
+                    step(Step::Events(events))?;
+                    let (from, before) = *first.get_or_insert((Instant::now(), wrote));
+                    look::bar(false, |b| {
+                        if wrote > before {
+                            b.speed = (wrote - before) as f64 / from.elapsed().as_secs_f64();
+                        }
+                        b.full = (size + wrote) as f64 / self.context as f64 * 1e2;
+                    });
+                }
+                Ok(Err(e)) => return Ok(Err(format!("{e:#}"))),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if a.over() {
+                break;
+            }
+        }
+        let rest = a.cut();
+        join(&mut all, rest.clone());
+        step(Step::Events(rest))?;
+        if a.ended {
+            self.memory().learn(&all, std::mem::take(&mut a.wrote));
+        }
+        let reason = match () {
+            _ if a.stopped.is_some() => "stop_sequence",
+            _ if !a.ended => "max_tokens",
+            _ if a.calls > 0 => "tool_use",
+            _ => "end_turn",
+        };
+        Ok(Ok(End { reason, sequence: a.stopped, known, wrote, thoughts: a.thoughts, events: all }))
+    }
+
+    /// Sends an answer as Anthropic's events.
+    fn stream(&self, message: &Value, size: usize, a: Answer, hears: Receiver<Result<News>>, reply: &mut Reply) -> Sent<Option<End>> {
+        // the name of an event is also its type
+        let put = |out: &mut String, v: Value| *out += &format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default());
+        let mut out = String::new();
+        put(&mut out, json!({"type": "message_start", "message": message}));
+        reply.send(&out)?;
+        let (mut index, mut open, mut sent) = (0, None, Instant::now());
+        // a call that is being sent, and whether one ended as none
+        let (mut begun, mut broken) = (false, false);
+        let end = self.follow(a, hears, size, &mut |step| {
+            let mut out = String::new();
+            let Step::Events(events) = step else {
+                if reply.gone() {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                if sent.elapsed() > QUIET {
+                    put(&mut out, json!({"type": "ping"}));
+                    reply.send(&out)?;
+                    sent = Instant::now();
+                }
+                return Ok(());
+            };
+            for e in events {
+                let (kind, block, delta) = match &e {
+                    Event::Thoughts(s) => ("thinking", block(&Event::Thoughts(String::new())), json!({"type": "thinking_delta", "thinking": s})),
+                    // half of this call was sent already: its JSON has no end, and the client tells the model
+                    Event::Broken(_) if begun => {
+                        broken = true;
+                        continue;
+                    }
+                    Event::Text(s) | Event::Broken(s) => ("text", block(&Event::Text(String::new())), json!({"type": "text_delta", "text": s})),
+                    Event::Begin { id, name } => {
+                        begun = true;
+                        ("tool_use", Some(json!({"type": "tool_use", "id": id, "name": name, "input": {}})), Value::Null)
+                    }
+                    Event::Piece(s) => ("tool_use", None, json!({"type": "input_json_delta", "partial_json": s})),
+                    Event::Call(_) => {
+                        begun = false;
+                        continue;
+                    }
+                };
+                if let Some(block) = block.filter(|_| open != Some(kind) || kind == "tool_use") {
+                    if open.is_some() {
+                        put(&mut out, json!({"type": "content_block_stop", "index": index}));
+                        index += 1;
+                    }
+                    open = Some(kind);
+                    put(&mut out, json!({"type": "content_block_start", "index": index, "content_block": block}));
+                }
+                if !delta.is_null() {
+                    put(&mut out, json!({"type": "content_block_delta", "index": index, "delta": delta}));
+                }
+            }
+            if !out.is_empty() {
+                reply.send(&out)?;
+                sent = Instant::now();
+            }
+            Ok(())
+        })?;
+        let mut out = String::new();
+        let end = match end {
+            Err(e) => {
+                put(&mut out, error("api_error", &e));
+                None
+            }
+            Ok(mut end) => {
+                if broken && end.reason == "end_turn" {
+                    end.reason = "tool_use";
+                }
+                if open.is_some() {
+                    put(&mut out, json!({"type": "content_block_stop", "index": index}));
+                }
+                put(&mut out, json!({"type": "message_delta", "delta": {"stop_reason": end.reason, "stop_sequence": end.sequence}, "usage": end.usage(size)}));
+                put(&mut out, json!({"type": "message_stop"}));
+                Some(end)
+            }
+        };
+        reply.send(&out)?;
+        Ok(end)
     }
 }
 
@@ -188,126 +339,22 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
 }
 
-/// Puts neighbours of a kind together.
-fn together(events: Vec<Event>) -> Vec<Event> {
-    let mut out: Vec<Event> = vec![];
-    for e in events {
+/// Adds events, and puts neighbours of a kind together.
+fn join(out: &mut Vec<Event>, new: Vec<Event>) {
+    for e in new {
         match (out.last_mut(), e) {
-            (Some(Event::Text(a)), Event::Text(b)) | (Some(Event::Thoughts(a)), Event::Thoughts(b)) => *a += &b,
+            (Some(Event::Text(a)), Event::Text(b)) | (Some(Event::Thoughts(a)), Event::Thoughts(b)) | (Some(Event::Piece(a)), Event::Piece(b)) => *a += &b,
             (_, e) => out.push(e),
         }
     }
-    out
 }
 
-fn whole(e: &Event) -> Value {
-    match e {
+/// A block of an answer that is sent as a whole.
+fn block(e: &Event) -> Option<Value> {
+    Some(match e {
         Event::Thoughts(s) => json!({"type": "thinking", "thinking": s, "signature": ""}),
-        Event::Text(s) => json!({"type": "text", "text": s}),
+        Event::Text(s) | Event::Broken(s) => json!({"type": "text", "text": s}),
         Event::Call(c) => json!({"type": "tool_use", "id": c.id, "name": c.name, "input": c.input}),
-    }
-}
-
-/// Hands on what the model writes until the answer ends. The outer error: the client is gone. The inner: the model failed.
-fn follow(mut a: Answer, hears: Receiver<Result<News>>, step: &mut dyn FnMut(Step) -> Sent<()>) -> Sent<Result<End, String>> {
-    let (mut known, mut wrote) = (0, 0);
-    loop {
-        match hears.recv_timeout(LOOK) {
-            Err(RecvTimeoutError::Timeout) => step(Step::Quiet)?,
-            Ok(Ok(News::Reads { known: k })) => {
-                known = k;
-                step(Step::Quiet)?;
-            }
-            Ok(Ok(News::Wrote(tokens))) => {
-                let mut events = vec![];
-                for t in tokens {
-                    wrote += 1;
-                    events.extend(a.push(t));
-                    if a.over() {
-                        break;
-                    }
-                }
-                step(Step::Events(together(events)))?;
-            }
-            Ok(Err(e)) => return Ok(Err(format!("{e:#}"))),
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        if a.over() {
-            break;
-        }
-    }
-    step(Step::Events(a.cut().into_iter().collect()))?;
-    let reason = match () {
-        _ if a.stopped.is_some() => "stop_sequence",
-        _ if !a.ended => "max_tokens",
-        _ if a.calls > 0 => "tool_use",
-        _ => "end_turn",
-    };
-    Ok(Ok(End { reason, sequence: a.stopped, known, wrote }))
-}
-
-/// Sends an answer as Anthropic's events.
-fn stream(message: &Value, size: usize, a: Answer, hears: Receiver<Result<News>>, reply: &mut Reply) -> Sent<Option<End>> {
-    // the name of an event is also its type
-    let put = |out: &mut String, v: Value| *out += &format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default());
-    let mut out = String::new();
-    put(&mut out, json!({"type": "message_start", "message": message}));
-    reply.send(&out)?;
-    let (mut index, mut open, mut sent) = (0, None, Instant::now());
-    let end = follow(a, hears, &mut |step| {
-        let mut out = String::new();
-        let Step::Events(events) = step else {
-            if reply.gone() {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            if sent.elapsed() > QUIET {
-                put(&mut out, json!({"type": "ping"}));
-                reply.send(&out)?;
-                sent = Instant::now();
-            }
-            return Ok(());
-        };
-        for e in events {
-            let (kind, empty, delta) = match &e {
-                Event::Thoughts(s) => ("thinking", whole(&Event::Thoughts(String::new())), json!({"type": "thinking_delta", "thinking": s})),
-                Event::Text(s) => ("text", whole(&Event::Text(String::new())), json!({"type": "text_delta", "text": s})),
-                Event::Call(c) => {
-                    let mut empty = whole(&e);
-                    empty["input"] = json!({});
-                    ("tool_use", empty, json!({"type": "input_json_delta", "partial_json": Value::from(c.input.clone()).to_string()}))
-                }
-            };
-            if open != Some(kind) || kind == "tool_use" {
-                if open.is_some() {
-                    put(&mut out, json!({"type": "content_block_stop", "index": index}));
-                    index += 1;
-                }
-                open = Some(kind);
-                put(&mut out, json!({"type": "content_block_start", "index": index, "content_block": empty}));
-            }
-            put(&mut out, json!({"type": "content_block_delta", "index": index, "delta": delta}));
-        }
-        if !out.is_empty() {
-            reply.send(&out)?;
-            sent = Instant::now();
-        }
-        Ok(())
-    })?;
-    let mut out = String::new();
-    let end = match end {
-        Err(e) => {
-            put(&mut out, error("api_error", &e));
-            None
-        }
-        Ok(end) => {
-            if open.is_some() {
-                put(&mut out, json!({"type": "content_block_stop", "index": index}));
-            }
-            put(&mut out, json!({"type": "message_delta", "delta": {"stop_reason": end.reason, "stop_sequence": end.sequence}, "usage": end.usage(size)}));
-            put(&mut out, json!({"type": "message_stop"}));
-            Some(end)
-        }
-    };
-    reply.send(&out)?;
-    Ok(end)
+        Event::Begin { .. } | Event::Piece(_) => return None,
+    })
 }
