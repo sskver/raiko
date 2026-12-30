@@ -466,3 +466,15 @@ pub unsafe fn get2(at: usize) -> [u32; 2] {
 pub unsafe fn store2(p: *mut u32, v: [u32; 2]) {
     unsafe { asm!("st.global.v2.u32 [{}], {{{}, {}}};", in(reg64) p, in(reg32) v[0], in(reg32) v[1], options(nostack)) }
 }
+/// As f16 to shared memory.
+#[inline(always)]
+pub unsafe fn put_half(at: usize, v: f32) {
+    unsafe { asm!("{{", ".reg .b16 h;", "cvt.rn.f16.f32 h, {};", "st.shared.b16 [{}], h;", "}}", in(reg32) v, in(reg32) at as u32, options(nostack)) }
+}
+#[inline(always)]
+pub unsafe fn put_half_if(yes: bool, at: usize, v: f32) {
+    unsafe {
+        asm!("{{", ".reg .pred yes;", ".reg .b16 h;", "cvt.rn.f16.f32 h, {};", "setp.ne.s32 yes, {}, 0;", "@yes st.shared.b16 [{}], h;", "}}",
+            in(reg32) v, in(reg32) yes as u32, in(reg32) at as u32, options(nostack));
+    }
+}

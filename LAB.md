@@ -176,11 +176,30 @@ Writing 190.3 -> 200.9 tok/s, reading 60K 4,301 -> 4,380, the text the same. Wha
 - **The up matrix leaves f16**: up 9.1 -> 7.7 us, gates 6.8 -> 5.1. With the first point 4,706 -> 4,766. Against the CPU no worse: the
   likeliest next token is the same for 96 of 101, before 94.
 - The recurrent state, twice nothing: two tokens a step, so that half as much waits for each other (21.7 -> 21.2 us), and
-  the decay collected for 4 tokens, a quarter of the products less (21.4). So it is neither waiting nor products. Unsolved.
+  the decay collected for 4 tokens, a quarter of the products less (21.4). What helped is the next part.
 
 NInfer Volta (github.com/azg-dev/ninfer-volta, Apache 2.0) runs this model on this card, and says 5,332 tok/s at 16K and
 5,078 at 60K, with its memory at 1053 MHz, not 877, and weights in NVFP4. Its recurrent state takes 1.45 ms for 4096
 tokens, half of ours: 64 tokens at a time on the tensor cores. Nothing of it was measured here.
+
+## The recurrent state, 64 tokens at a time (kernels/chunks.rs)
+
+Token after token, each needs the state that the one before leaves. Written out for 64 tokens, the state before them is all
+they need, and the rest is products of matrices, for the tensor cores. The idea is from NInfer Volta.
+
+| us a token at 60K | |
+|---|---|
+| token after token, f32 | 21.7 |
+| in chunks: triangles for both value heads one after the other 7.4, state 8.0 (spills 120 bytes) | 15.4 |
+| triangles for both at once, they need the same products: 5.7 | 13.7 |
+| **no spills** (`hidden`, or the compiler keeps every address in a register): 7.6 | **13.3** |
+
+- Values are small enough for f16 as they are: the largest in any state after 60K tokens is 4.4, in v 4.5.
+- Against f64 over 8,200 tokens: 2e-4 off in the middle, 7e-4 at worst, and no more at the end than at the start. Token after
+  token it was 4e-6. f16 inputs cost that much everywhere else too, and against the CPU nothing changes: 94 tokens of 3,003
+  off by more than 50%, 15 by more than 100%. Noise of 0.1% makes it 90 and 13.
+- Passes may now have any length: the three rows of history that the next pass needs are copied aside. 7680 tokens a pass.
+- Short prompts did not gain: 35 tokens 106 ms (114 before), 86 tokens 143 ms, 200 tokens 169 ms, 1012 tokens 316 ms.
 
 ## Drafts copied from the context
 
@@ -213,11 +232,11 @@ Reading, with the drafter, tok/s. All three prompts have a fact hidden in them, 
 
 | tokens | Strata | raiko, before the lab | first night | now | |
 |---|---|---|---|---|---|
-| 16K | 3,112 | 3,626 | 4,568 | **4,926** | +58% over Strata |
-| 60K | 3,286 | 3,525 | 4,314 | **4,738** | +44% |
-| 120K | 3,155 | 3,400 | 3,980 | **4,532** | +44% |
+| 16K | 3,112 | 3,626 | 4,568 | **5,148** | +65% over Strata |
+| 60K | 3,286 | 3,525 | 4,314 | **5,160** | +57% |
+| 120K | 3,155 | 3,400 | 3,980 | **4,900** | +55% |
 
-Writing: 201 tok/s at temperature 0 (190 before "Waiting for the processor").
+Writing: 202 tok/s at temperature 0, up to 407 where it copies.
 
 Checks of this version: pairs against single tokens over 16,085 tokens, middle 9.5e-5, worst 3.3e-4. Taking tokens back is
 exact to the last bit. Against the CPU (173 tokens, 8 blocks kept) the same as before the lab. Writing: 190 tok/s.
@@ -236,4 +255,5 @@ sides, and `raiko pairs` fails if any token is off by more than 1%.
 
 1. Attention with fewer barriers, or two chunks in flight in shared memory.
 2. Experts with few tokens (12 T/s, against 21 with many): several experts in a GPU block, or longer passes.
-3. The recurrent state (22 us) on tensor cores.
+3. Attention: sort what a pair looks at into only the first's, both's and only the second's, and skip half the products in the
+   first and last part. NInfer Volta does so for groups of 4.

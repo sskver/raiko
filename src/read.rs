@@ -11,8 +11,8 @@ use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 
 /// Tokens of a long pass. They fill 40 tiles: with the 2 tiles of rows of the hyper-connection's down matrix that is a
-/// GPU block for each of the 80 cores, and one tile more would take twice as long. 3 less than that, for `pass`.
-pub const MOST: usize = 40 * TILE - 3;
+/// GPU block for each of the 80 cores, and one tile more would take twice as long.
+pub const MOST: usize = 40 * TILE;
 /// Tokens the n-gram layer and the raw index keys take at once: they go through rings of 2048 rows.
 const RINGED: usize = 1528;
 /// Shared memory of a block of kernels/tile.rs: two stages.
@@ -37,6 +37,8 @@ pub struct Kernels {
     pick: Kernel,
     recurrent_prepare: Kernel,
     recurrent: Kernel,
+    chunk_solve: Kernel,
+    chunk_run: Kernel,
     recurrent_out: Kernel,
     attend: Kernel,
     attend_pair: Kernel,
@@ -69,6 +71,8 @@ pub struct Work {
     weight: Buffer,
     /// rows for each pick, then for each token's shared expert
     made: Buffer,
+    /// a recurrent layer's history as the pass before left it
+    old: Buffer,
     place: Buffer,
     /// 0, 1, 2, ..: the tokens in their own order
     order: Buffer,
@@ -103,6 +107,8 @@ impl Kernels {
             pick: k("read_pick")?,
             recurrent_prepare: k("recurrent_prepare")?,
             recurrent: k("recurrent_read")?,
+            chunk_solve: k("chunk_solve")?,
+            chunk_run: k("chunk_run")?,
             recurrent_out: k("recurrent_out")?,
             attend: k("attention_attend_read")?,
             attend_pair: k("attention_pair")?,
@@ -142,6 +148,7 @@ impl Work {
             ids: floats(TOPK)?,
             weight: floats(PICKS)?,
             made: floats(PICKS * N)?,
+            old: gpu.zeros(HISTORY * NCH * 4)?,
             place: floats(PICKS * 2)?,
             order: gpu.upload(&(0..(most * TOPK) as u32).collect::<Vec<_>>())?,
             most,
@@ -196,14 +203,7 @@ pub fn pass(left: usize, most: usize) -> usize {
     if left < 32 {
         return 0;
     }
-    // recurrent_read keeps the last three tokens' inputs in a ring of 16 rows, and they must not land on the three of
-    // the pass before, which another block may still be reading
-    let n = left.min(most);
-    match n % 16 {
-        0..3 => n - n % 16 - 3,
-        r @ 14.. => n - (r - 13),
-        _ => n,
-    }
+    left.min(most)
 }
 
 impl Engine<'_> {
@@ -250,15 +250,35 @@ impl Engine<'_> {
                 let [gq, gs, conv, a, dt, norm] = rest;
                 self.tile(&[gq.ptr, 0, gs.ptr, 0], 8, N, GATE_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.low.ptr)?;
                 // `made` is free until the experts
-                let mut prepare = [&s.rows, &s.low, conv, a, dt, history, &s.made].map(|b| b.ptr).to_vec();
+                s.old.copy(0, history, history.bytes)?;
+                let mut prepare = [&s.rows, &s.low, conv, a, dt, history, &s.old, &s.made].map(|b| b.ptr).to_vec();
                 prepare.extend([pos as u64, t as u64]);
                 let args = [s.made.ptr, state.ptr, s.q.ptr, log.ptr, self.logged as u64, t as u64];
                 // SAFETY: recurrent.rs's parameters
                 unsafe {
                     k.recurrent_prepare.launch(4 * t.div_ceil(32), (256, 1), 0, &prepare)?;
                     self.lap("recurrent prepare")?;
-                    k.recurrent.launch(NVH * 2, (512, 1), 0, &args)?;
+                    if self.chunks {
+                        // `made` has room for three times as much
+                        let (chunks, at) = (t.div_ceil(CHUNK), s.made.ptr + (t * (NCH + 128) * 4).next_multiple_of(256) as u64);
+                        let solve = at + (chunks * NKH * 2 * CHUNK * HS * 2) as u64;
+                        let decay = solve + (chunks * NVH * 2 * CHUNK * CHUNK * 2) as u64;
+                        ensure!(decay + (chunks * NVH * 2 * CHUNK * 4) as u64 <= s.made.ptr + s.made.bytes as u64, "no room for {chunks} chunks");
+                        // four of f16 [CHUNK][CHUNK + 8], 32 pieces, and two of beta and keep
+                        let shared = 4 * CHUNK * (CHUNK + 8) * 2 + 32 * 1280 + 4 * CHUNK * 4;
+                        k.chunk_solve.launch(chunks * NKH, (256, 1), shared, &[s.made.ptr, at, solve, decay, t as u64])?;
+                        self.lap("recurrent solve")?;
+                        let shared = CHUNK * (HS + 8) * 2 + 2 * CHUNK * (CHUNK + 8) * 2 + HS * 40 * 2;
+                        let args = [s.made.ptr, at, solve, decay, state.ptr, s.q.ptr, log.ptr, self.logged as u64, t as u64];
+                        k.chunk_run.launch(NVH * 4, (256, 1), shared, &args)?;
+                    } else {
+                        k.recurrent.launch(NVH * 2, (512, 1), 0, &args)?;
+                    }
                     self.lap("recurrent state")?;
+                    if let Some((_, seen)) = self.spy.as_ref().filter(|s| s.0 == l) {
+                        self.gpu.sync()?;
+                        seen.borrow_mut().extend([s.made.read_f32(t * (NCH + 128))?, s.q.read_f32(t * NVH * HS)?]);
+                    }
                     k.recurrent_out.launch(t * NVH / 2, (256, 1), 32, &[&s.q, &s.rows, norm, &s.h].map(|b| b.ptr))?
                 };
                 self.lap("recurrent out")?;

@@ -27,14 +27,16 @@ macro_rules! load_piece {
 load_piece!(load_inputs, "a.sync.aligned.row");
 load_piece!(load_weights, "b.sync.aligned.col");
 load_piece!(load_values, "b.sync.aligned.row");
+// the first matrix by its columns: what lies in shared memory is turned
+load_piece!(load_turned, "a.sync.aligned.col");
 
 macro_rules! multiply {
-    ($name:ident, $layout:literal) => {
+    ($name:ident, $first:literal, $layout:literal) => {
 #[inline(always)]
 pub fn $name(a: Piece, b: Piece, s: &mut Sums) {
     unsafe {
         asm!(
-            concat!("wmma.mma.sync.aligned.row.", $layout, ".m16n16k16.f32.f32 {{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}}}, \
+            concat!("wmma.mma.sync.aligned.", $first, ".", $layout, ".m16n16k16.f32.f32 {{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}}}, \
              {{{8}, {9}, {10}, {11}, {12}, {13}, {14}, {15}}}, {{{16}, {17}, {18}, {19}, {20}, {21}, {22}, {23}}}, \
              {{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}}};"),
             inout(reg32) s[0], inout(reg32) s[1], inout(reg32) s[2], inout(reg32) s[3],
@@ -47,8 +49,9 @@ pub fn $name(a: Piece, b: Piece, s: &mut Sums) {
 }
     };
 }
-multiply!(multiply, "col");
-multiply!(multiply_values, "row");
+multiply!(multiply, "row", "col");
+multiply!(multiply_values, "row", "row");
+multiply!(multiply_turned, "col", "row");
 /// A lane's share of a 16 x 16 matrix of f32, as `multiply` lays out its sums. In shared memory: rows of 20, of which 16
 /// count.
 #[inline(always)]

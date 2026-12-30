@@ -5,6 +5,7 @@
 
 mod attention;
 mod choose;
+mod chunks;
 mod dense;
 mod draft;
 mod experts;

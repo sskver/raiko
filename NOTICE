@@ -12,3 +12,6 @@ DFlash 2: src/dflash.rs follows the authors' reference code, github.com/z-lab/df
 
 kernels/tile.rs follows the schedule of skver's grouped tensor-core kernel for Strata (iq_hmma_grouped.cuh): warps that
 unpack weights beside warps that multiply, with two stages of shared memory between them.
+
+kernels/chunks.rs uses an idea of NInfer Volta (https://github.com/azg-dev/ninfer-volta, Apache License 2.0): taking the
+recurrent state through 64 tokens at a time on the tensor cores. None of its code is here.

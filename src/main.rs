@@ -57,6 +57,8 @@ raiko truth MODEL IDS FILE [-n TOKENS] [-k BLOCKS] [--noise PART]
                                       the CPU's results for `judge`, about 3 tokens a second; with --noise 0.001 every
                                       layer is wrong by a thousandth, to see what that grows into
 raiko undo MODEL IDS [-g GPU]         takes back wrong tokens and expects no trace of them
+raiko pairs MODEL IDS, raiko chunks MODEL IDS
+                                      compare the kernels for many tokens with those for one, and with f64
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
                                       leaves conversations, comes back, and expects the same to the last bit
 raiko lab [-g GPU] [-k limits|tile|attention|small|copy]        experiments that need no model, see LAB.md
@@ -78,7 +80,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 8], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (0.35, false, false);
@@ -126,6 +128,9 @@ fn main() -> Result<()> {
             }
             if cmd == "read" {
                 return prompts.iter().try_for_each(|p| check::read(&mut e, p));
+            }
+            if cmd == "chunks" {
+                return check::chunks(&mut e, ids);
             }
             if cmd == "pairs" {
                 return check::pairs(&mut e, ids);

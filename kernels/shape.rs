@@ -76,6 +76,8 @@ pub const RING: usize = 2048;
 pub const HISTORY: usize = 16;
 /// What a token does to a recurrent head's state: its key, delta for every column, and the factor.
 pub const LOG: usize = 2 * HS + 4;
+/// Tokens that `chunk_run` takes at once.
+pub const CHUNK: usize = 64;
 /// GPU blocks that share the cells of a token and a key/value head: 32 with cells, and one for the newest.
 pub const SHARES: usize = 33;
 /// The same for a pair of tokens (`attention_pair`), 64 cells after 64 in turn. Each leaves only one result, for what a
@@ -105,5 +107,6 @@ const _: () = {
     assert!(NQH == 8 * NKV && HD == 256, "8 query heads of two tokens fill the tensor cores' 16 rows");
     assert!(IXH == 4 && IXD == 128, "kernels/choose.rs puts 4 heads into a matrix");
     assert!(NEXP <= 256 && TOPK == 8, "an expert's number is a byte, and a lane has a pick");
-    assert!(HISTORY == 16 && RING.is_multiple_of(HISTORY), "read::pass relies on 16 rows");
+    assert!(HISTORY >= MAXT + 3 && CHUNK == 64, "three rows of history before a short pass; 8 warps in kernels/chunks.rs");
+    assert!(NVH == 2 * NKH, "chunk_solve does two value heads at once");
 };

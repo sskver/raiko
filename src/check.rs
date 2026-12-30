@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::io::Write;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 
 use crate::cache::{Cache, read_prompt};
 use crate::dflash::{DraftModel, DraftReference};
@@ -362,6 +363,77 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize], known: Option<&st
     Ok(())
 }
 
+/// The recurrent layers' states after a prompt in long passes, 64 tokens at a time and each alone, against the same in f64.
+pub fn chunks(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
+    let which: Vec<usize> = engine.m.layers.iter().enumerate().filter(|(_, k)| **k == Kind::Recurrent).map(|(l, _)| l).collect();
+    let mut bad = 0;
+    for l in [which[0], which[which.len() / 2], which[which.len() - 1]] {
+        // the exact states, and how far off each way is: the state, and what comes out of it, tokens' worst
+        let mut line = vec![];
+        for chunks in [false, true] {
+            engine.reset()?;
+            engine.chunks = chunks;
+            let mut exact = vec![0f64; NVH * HS * HS];
+            let (mut left, mut worst, mut all) = (prompt, (0f64, 0), vec![]);
+            loop {
+                let n = crate::read::pass(left.len(), engine.long.1.most);
+                if n == 0 {
+                    break;
+                }
+                let at = prompt.len() - left.len();
+                engine.spy = Some((l, RefCell::new(vec![])));
+                engine.read(&left[..n], None)?;
+                let (_, seen) = engine.spy.take().context("no spy")?;
+                let seen = seen.into_inner();
+                let [ready, y] = &seen[..] else { bail!("layer {l} shows nothing") };
+                let wide = NCH + 128;
+                let want: Vec<Vec<f64>> = exact
+                    .par_chunks_exact_mut(HS * HS)
+                    .enumerate()
+                    .map(|(h, s)| {
+                        let mut out = vec![0f64; n * HS];
+                        for (row, out) in ready.chunks_exact(wide).zip(out.chunks_exact_mut(HS)) {
+                            let (q, k) = (&row[h % NKH * HS..][..HS], &row[(NKH + h % NKH) * HS..][..HS]);
+                            let v = &row[(2 * NKH + h) * HS..][..HS];
+                            let (beta, keep) = (row[NCH + NKH + h] as f64, row[NCH + NKH + NVH + h] as f64);
+                            for ((s, v), out) in s.chunks_exact_mut(HS).zip(v).zip(out) {
+                                let ks: f64 = s.iter().zip(k).map(|(s, k)| s * *k as f64).sum();
+                                let d = beta * (*v as f64 - keep * ks);
+                                s.iter_mut().zip(k).for_each(|(s, k)| *s = *s * keep + *k as f64 * d);
+                                *out = s.iter().zip(q).map(|(s, q)| s * *q as f64).sum();
+                            }
+                        }
+                        out
+                    })
+                    .collect();
+                for t in 0..n {
+                    let (mut off, mut size) = (0.0, 0.0);
+                    for (h, want) in want.iter().enumerate() {
+                        for (a, b) in y[(t * NVH + h) * HS..][..HS].iter().zip(&want[t * HS..][..HS]) {
+                            off += (*a as f64 - b).powi(2);
+                            size += b * b;
+                        }
+                    }
+                    let e = (off / size).sqrt();
+                    all.push(e);
+                    if e.is_nan() || e > worst.0 {
+                        worst = (e, at + t);
+                    }
+                }
+                left = &left[n..];
+            }
+            all.sort_by(f64::total_cmp);
+            line.push(format!("{} middle {:.1e} worst {:.1e} at {}", if chunks { "in chunks" } else { "each alone" }, all[all.len() / 2], worst.0, worst.1));
+            // a hundredth is what other roundings cost
+            bad += all.iter().filter(|e| e.is_nan() || **e > 1e-2).count();
+        }
+        println!("layer {l} against f64: {}", line.join("; "));
+    }
+    engine.chunks = true;
+    ensure!(bad == 0, "{bad} tokens are wrong");
+    Ok(())
+}
+
 /// The first attention layer with tokens in pairs and alone: the same numbers go in, so the same must come out.
 pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     let Some(first) = engine.m.layers.iter().position(|k| *k == Kind::Attention) else {
@@ -509,6 +581,7 @@ pub fn all(e: &mut Engine, m: &Model, d: &mut Option<Drafter>, file: Option<&Dra
     }
     report("long passes against short ones", read(e, &prompt[..3003]));
     report("tokens in pairs against alone", pairs(e, &prompt));
+    report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));
     let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];
     report("coming back to conversations", cache(e, d, &two, Place::Ram));
     match known {

@@ -160,6 +160,10 @@ pub struct Engine<'a> {
     /// index blocks attention looks at; the model wants KEEP, tests want few
     pub keep: usize,
     pub pairs: bool,
+    /// long passes take the recurrent states through 64 tokens at a time, and not each; only checks want that
+    pub chunks: bool,
+    /// for checks: the layer whose recurrent kernels' input and output long passes leave here
+    pub spy: Option<(usize, RefCell<Vec<Vec<f32>>>)>,
     /// what long passes spend their time on, if anyone asks: that takes waiting for the GPU after each part
     pub laps: Option<RefCell<Laps>>,
     /// tokens of the last pass that stay
@@ -412,7 +416,7 @@ impl<'a> Engine<'a> {
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * MAXT * 4)?),
             taps: floats(TAPS.len() * N)?,
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, laps: None })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.

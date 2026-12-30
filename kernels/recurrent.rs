@@ -154,6 +154,7 @@ pub unsafe extern "ptx-kernel" fn recurrent_prepare(
     input: *const f32, // [tokens][INPUT]
     gates: *const f32, // [tokens][128]: beta, alpha, nothing
     conv: *const f32, a: *const f32, dt: *const f32, history: *mut f32,
+    old: *const f32, // a copy of the history: the last tokens may write where the first ones still read
     ready: *mut f32, // [tokens][READY]
     position: u32, tokens: u32,
 ) {
@@ -168,7 +169,7 @@ pub unsafe extern "ptx-kernel" fn recurrent_prepare(
         let channel = [from[0] * S + lane * 4, from[1] * S + lane * 4];
         // a token's 4 values of a row; those before this pass are in the ring
         let row = |token: usize, back: usize, r: usize| {
-            let old = history.add((position + RING + token - back) % RING * CHANNELS + channel[r]) as *const f32;
+            let old = old.add((position + RING + token - back) % RING * CHANNELS + channel[r]);
             let new = input.wrapping_add(token.wrapping_sub(back).wrapping_mul(INPUT).wrapping_add(channel[r]));
             read4(if token >= back { new } else { old })
         };
