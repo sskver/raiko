@@ -17,11 +17,14 @@ pub struct Job {
     pub ask: Ask,
     /// when the other end is gone, the answer is not wanted any more
     pub news: Sender<Result<News>>,
+    /// tokens it may have in all its turns together
+    pub whole: usize,
     /// what was known of the prompt when it was first read
     pub known: Option<usize>,
+    /// how many thoughts were written, for as long as they go on
+    pub thoughts: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
 pub struct Rules {
     /// how long a turn is. 0: each answer is written to its end
     pub turn: Duration,
@@ -29,10 +32,23 @@ pub struct Rules {
     pub parallel: usize,
     /// the token that ends an answer
     pub end: usize,
+    /// tokens that thoughts may take. 0: as many as they want
+    pub thoughts: usize,
+    /// what ends them: the model's own ways, and what is written when they get too long
+    pub ends: [usize; 2],
+    pub closing: Vec<usize>,
+}
+
+impl Rules {
+    /// The most thoughts of an answer of up to `most` tokens. A quarter is left for the answer itself, or there may be none
+    /// at all. If that is only a few words, it is not worth stopping for.
+    fn thoughts(&self, most: usize) -> usize {
+        if self.thoughts == 0 || most / 4 <= 4 * self.closing.len() { usize::MAX } else { self.thoughts.min(most - most / 4) }
+    }
 }
 
 /// Writes answers until nobody can ask for more.
-pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: Rules) {
+pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
     // those that had no turn yet, and those that had
     let (mut fresh, mut open) = (VecDeque::<Job>::new(), VecDeque::<Job>::new());
     let mut was_fresh = false;
@@ -48,7 +64,8 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: Rules) {
         was_fresh = new;
 
         let start = Instant::now();
-        let (mut wrote, mut moved, mut paused) = (Vec::<usize>::new(), false, false);
+        let (mut wrote, mut moved, mut paused, mut closed) = (Vec::<usize>::new(), false, false, false);
+        let limit = rules.thoughts(job.whole);
         let result = writer.write(job.ask.clone(), &mut |news| {
             fresh.extend(queue.try_iter());
             let (news, may_wait) = match news {
@@ -57,6 +74,8 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: Rules) {
                 News::Wrote(new) => {
                     wrote.extend(&new);
                     let over = new.contains(&rules.end) || wrote.len() >= job.ask.most;
+                    job.thoughts = job.thoughts.filter(|_| !new.iter().any(|t| rules.ends.contains(t))).map(|n| n + new.len());
+                    closed = !over && job.thoughts.is_some_and(|n| n >= limit);
                     (News::Wrote(new), !over)
                 }
             };
@@ -65,18 +84,27 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: Rules) {
             }
             let others = !open.is_empty() || !fresh.is_empty() && rules.parallel > 1;
             paused = may_wait && others && !rules.turn.is_zero() && start.elapsed() >= rules.turn;
-            !paused
+            !paused && !closed
         });
         if let Err(e) = result {
             look::say("engine", &format!("failed: {e:#}"));
             // if the client is gone, nobody needs to know
             let _ = job.news.send(Err(e));
-        } else if paused {
+        } else if paused || closed {
+            if closed {
+                look::say("server", &format!("ended thoughts after {} tokens", job.thoughts.take().unwrap_or(0)));
+                wrote.extend(&rules.closing);
+                if job.news.send(Ok(News::Wrote(rules.closing.clone()))).is_err() {
+                    continue;
+                }
+            }
             job.ask.most -= wrote.len();
             // other chances than those it had
             job.ask.sampler.seed = job.ask.sampler.seed.wrapping_add(1 + wrote.len() as u64);
             job.ask.prompt.extend(wrote);
-            open.push_back(job);
+            // one whose thoughts were ended goes on, unless its turn is over too
+            if paused { open.push_back(job) } else { open.push_front(job) }
+            was_fresh |= !paused;
         }
     }
 }
@@ -89,6 +117,8 @@ mod tests {
     use crate::sample::Sampler;
 
     const END: usize = 0;
+    const ANSWER: usize = 5;
+    const CLOSING: [usize; 2] = [900, ANSWER];
 
     /// Reads 10 tokens a pass, and writes the numbers after the last token of the prompt, two a pass, down to END. Every
     /// pass takes a millisecond. Notes whose passes they were: a prompt starts with its name.
@@ -141,16 +171,20 @@ mod tests {
 
     /// The answers to prompts that all come at once, what was known of each, and whose passes were done.
     fn all(prompts: &[(Vec<usize>, usize)], turn: u64, parallel: usize) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+        thinking(prompts, turn, parallel, 0)
+    }
+    /// The same if thoughts, that go on until ANSWER, may take `thoughts` tokens.
+    fn thinking(prompts: &[(Vec<usize>, usize)], turn: u64, parallel: usize, thoughts: usize) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
         let (jobs, queue) = channel();
         let hear: Vec<_> = prompts.iter().map(|(prompt, most)| {
             let (news, hears) = channel();
             let sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 };
-            jobs.send(Job { ask: Ask { prompt: prompt.clone(), most: *most, sampler }, news, known: None }).unwrap();
+            jobs.send(Job { ask: Ask { prompt: prompt.clone(), most: *most, sampler }, news, whole: *most, known: None, thoughts: Some(0) }).unwrap();
             hears
         }).collect();
         drop(jobs);
         let mut writer = Counter::default();
-        run(&mut writer, &queue, Rules { turn: Duration::from_millis(turn), parallel, end: END });
+        run(&mut writer, &queue, &Rules { turn: Duration::from_millis(turn), parallel, end: END, thoughts, ends: [ANSWER, 901], closing: CLOSING.to_vec() });
         let mut known = vec![];
         let texts = hear.iter().map(|h| {
             let mut text = vec![];
@@ -185,6 +219,25 @@ mod tests {
                 assert!(got == want && known == [0; 4], "turns of {turn} ms, {parallel} at once");
             }
         }
+    }
+
+    #[test]
+    fn thoughts_end() {
+        // too long, short enough, a call instead of an answer, and cut off right after its thoughts
+        let prompts = [(vec![100, 60], 999), (vec![200, 12], 999), (vec![300, 904], 999), (vec![400, 60], 40)];
+        let down = |from: usize, to: usize| (to..from).rev().collect::<Vec<_>>();
+        for (turn, parallel) in [(0, 1), (1, 4), (3, 2)] {
+            let (got, _, _) = thinking(&prompts, turn, parallel, 20);
+            assert_eq!(got[0], [down(60, 40), CLOSING.to_vec(), down(5, 0)].concat());
+            assert_eq!(got[1], down(12, 0));
+            assert_eq!(got[2], down(904, 0));
+            assert_eq!(got[3], [down(60, 40), CLOSING.to_vec(), down(5, 0)].concat());
+        }
+        // over with the token that reaches the limit, and never came to an answer: nothing to add
+        assert_eq!(thinking(&[(vec![500, 4], 999)], 0, 1, 4).0[0], down(4, 0));
+        let rules = |thoughts: usize| Rules { turn: Duration::ZERO, parallel: 1, end: END, thoughts, ends: [ANSWER; 2], closing: vec![1; 15] };
+        // the limit, the room for an answer, too little to divide, and no limit
+        assert_eq!([(28000, 64000), (28000, 32000), (28000, 200), (0, 32000)].map(|(n, most)| rules(n).thoughts(most)), [28000, 24000, usize::MAX, usize::MAX]);
     }
 
     #[test]

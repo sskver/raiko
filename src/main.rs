@@ -57,12 +57,14 @@ blocks attention looks at (512; fewer only for tests), [--cache GB], room for co
 [--cache-in ram|vram], where that is
 raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--medium low|high|xhigh] [--stats yes]
-               [--turn SECONDS] [--parallel N] [--mock yes] [--reads N] [--writes N]
+               [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
                                       of RAM if not told otherwise. --medium: the effort to
                                       take for `medium`, high if not told. --turn: with several
                                       requests at once each is written for so long, then the next, N of them at the most (4);
-                                      0, if not told, writes each to its end. --stats: passes, drafts
+                                      0, if not told, writes each to its end. --thoughts:
+                                      ends thoughts after N tokens (28000), or three quarters of max_tokens, so that there is
+                                      an answer; 0 never does. --stats: passes, drafts
                                       and the cache for each answer. --mock: a pretend model that needs no GPU, and reads
                                       and writes N tokens a second
 raiko prompt MODEL REQUEST...         the tokens that requests of Anthropic's API (JSON files) become, a line each
@@ -234,7 +236,7 @@ fn main() -> Result<()> {
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
             let (mut stats, mut medium) = (false, "high");
-            let (mut turn, mut parallel) = (0.0, 4);
+            let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
             for o in rest.chunks(2) {
                 match o {
                     ["--host", v] => host = v,
@@ -249,6 +251,7 @@ fn main() -> Result<()> {
                     ["--medium", v] => medium = ["low", "high", "xhigh"].into_iter().find(|e| e == v).context("--medium low, high or xhigh")?,
                     ["--turn", v] => turn = v.parse::<f64>().context("--turn")?,
                     ["--parallel", v] => parallel = v.parse::<usize>().context("--parallel")?,
+                    ["--thoughts", v] => thoughts = v.parse::<usize>().context("--thoughts")?,
                     ["--stats", v] => stats = *v == "yes",
                     ["--reads", v] => reads = v.parse().context("--reads")?,
                     ["--writes", v] => writes = v.parse().context("--writes")?,
@@ -262,7 +265,12 @@ fn main() -> Result<()> {
             let at = listener.local_addr()?;
             ensure!(key.is_some() || at.ip().is_loopback(), "{host} can be reached from other machines: --key-file FILE");
             look::start(stats);
-            let rules = |t: &tokens::Tokens| anyhow::Ok(turns::Rules { turn: std::time::Duration::from_secs_f64(turn), parallel, end: t.control("<|im_end|>")? });
+            let rules = |t: &tokens::Tokens| {
+                let [end, answer, call] = ["<|im_end|>", "</think>", "<tool_call>"].map(|n| t.control(n));
+                let (end, answer) = (end?, answer?);
+                let closing = [t.encode("\n\nI have thought about this long enough; time to give my answer."), vec![answer]].concat();
+                anyhow::Ok(turns::Rules { turn: std::time::Duration::from_secs_f64(turn), parallel, end, thoughts, ends: [answer, call?], closing })
+            };
             let options = |g: &gguf::Gguf| {
                 let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
                 let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, medium };

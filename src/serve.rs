@@ -50,7 +50,7 @@ pub fn serve(writer: &mut dyn Writer, t: &Tokens, listener: &TcpListener, o: Opt
     let s = Server { t, o, context: writer.context(), jobs: jobs.into(), memory: Mutex::default(), count: 0.into(), start };
     std::thread::scope(|threads| {
         threads.spawn(|| http::listen(listener, &|call, reply| s.answer(&call, reply), &|e| error("invalid_request_error", e)));
-        turns::run(writer, &queue, rules);
+        turns::run(writer, &queue, &rules);
     });
     Ok(())
 }
@@ -151,7 +151,7 @@ impl Server<'_> {
         };
         let (news, hears) = channel();
         let most = r.most.unwrap_or(usize::MAX).min(self.context - size);
-        let job = Job { ask: Ask { prompt, most, sampler }, news, known: None };
+        let job = Job { ask: Ask { prompt, most, sampler }, news, whole: most, known: None, thoughts: (r.effort != "off").then_some(0) };
         // the other end is there as long as the program runs, and nobody panics with the lock
         self.jobs.lock().map_err(|_| std::io::ErrorKind::Other)?.send(job).map_err(|_| std::io::ErrorKind::Other)?;
 

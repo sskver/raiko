@@ -96,11 +96,19 @@ impl Writer for Mock {
             text.extend(self.t.encode(THOUGHTS));
             text.push(answer);
         }
-        let endless = name == "endless";
+        // thinks until somebody ends it
+        let ponders = name == "ponder" && prompt.last() != Some(&answer);
+        let ended = done.iter().position(|t| *t == answer);
+        let endless = name == "endless" || ponders && ended.is_none();
+        if let Some(at) = ended.filter(|_| ponders) {
+            text = [&done[..=at], &self.t.encode("So this is my answer.")].concat();
+        } else if ponders {
+            text.pop();
+        }
         match PLAYS.iter().find(|p| p.0 == name) {
             Some(("fail", _)) => bail!("the mock was asked to fail"),
             Some((_, play)) => text.extend(self.tokens(play)?),
-            None if endless => {}
+            None if endless || ponders => {}
             None if name == "settings" => {
                 let s = &ask.sampler;
                 text.extend(self.t.encode(&format!("{} {} {} {}", s.temperature, s.top_p, s.top_k, ask.most)));
