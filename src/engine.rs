@@ -1020,17 +1020,22 @@ impl<'a> Engine<'a> {
         let mut landing = self.w.landing.borrow_mut();
         let all = landing.start::<f32>(&self.w.top, rows * 5 * LANES)?.wait()?;
         all.chunks_exact(5 * LANES).enumerate().map(|(row, v)| {
-            let best = best_of([0, 2].map(|at| v[at * LANES..][..2 * LANES].split_at(LANES)), k);
-            let third = largest(&v[4 * LANES..]);
-            if best.len() < k || best[k - 1].1 < third {
+            let Some(best) = best_of_lanes(v, k) else {
                 // a lane had three of them (or some are NaN)
                 let all = self.w.out.read_f32((row + 1) * VOCAB)?;
                 let all = &all[row * VOCAB..];
                 return Ok(crate::reference::top(all, k).into_iter().map(|i| (i, all[i])).collect());
-            }
+            };
             Ok(best)
         }).collect()
     }
+}
+
+/// The `k` best of what top.rs leaves of a row, unless a lane had three that may belong to them. Of equal ones the lower number.
+pub fn best_of_lanes(v: &[f32], k: usize) -> Option<Vec<(usize, f32)>> {
+    let best = best_of([0, 2].map(|at| v[at * LANES..][..2 * LANES].split_at(LANES)), k);
+    let third = largest(&v[4 * LANES..]);
+    (best.len() == k && best[k - 1].1 > third).then_some(best)
 }
 
 /// The largest value. NaN counts for nothing.

@@ -128,7 +128,7 @@ impl Far {
             self.saved = done;
         }
         self.top = self.top.max((len + t).div_ceil(POOL));
-        ensure!(self.top <= self.saved + self.ring || self.top <= self.slots + self.ring, "blocks would leave the ring before they are in RAM");
+        ensure!(self.top < self.saved + self.ring || self.top <= self.slots + self.ring, "blocks would leave the ring before they are in RAM");
         Ok(())
     }
 

@@ -399,6 +399,17 @@ Is it worth it? Taking turns in one go, 8 of the steps, tok/s: with 299.1, 298.4
 Both together: `raiko test` with the same errors as before, 10 texts at temperature 0 and at 1 the same as before token for token. `raiko
 work`, 5,749 tokens: a round 15.04 -> 14.76 ms, 284.2 -> **289.6 tok/s**.
 
+### Ties
+
+The first draft after a long prompt was sometimes as sure as before but for the last bits, with and without RAM. `spine_guess` takes 16 of 8,192 tokens,
+and of two with the same logit whichever thread was first came first, so that a sum was added up in another order. The tokens were the
+same; above temperature 0 the odds decide too, so a seed could in rare cases have written another text. Before the fix 6 of 8 runs differed from the
+first, after it none of 9.
+
+The rule everywhere: of equal ones the lowest number. Experts, blocks and the 4-bit head had it. The 20 best tokens had not where the last of them had the
+same logit as the third of a lane, which top.rs leaves out. The drafter's last draw goes by the candidate's place, always the same one.
+`raiko lab -k ties` makes ties up, 20 launches of each kernel, and finds both mistakes when they are put back. `raiko test` does the same run ten times.
+
 ### Against the original model
 
 The 106 GB of bf16 in transformers' own layers, f32, one layer at a time; block selection written again in pieces and equal to the original

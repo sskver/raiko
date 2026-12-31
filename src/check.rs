@@ -1028,6 +1028,32 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
     e.reset()
 }
 
+/// Ten times the same: reading, drafts with how sure they are, and logits. One run does not show what depends on which thread is first.
+pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> {
+    const START: usize = 2700;
+    let mut first: Option<Vec<Vec<u32>>> = None;
+    for run in 0..10 {
+        e.reset()?;
+        crate::cache::read_prompt(e, None, &text[..START], &[], false)?;
+        let mut seen = vec![];
+        for (i, size) in [1, 8, 3, 16, 5, 2, 7, 4, 6, 8].into_iter().cycle().take(20).enumerate() {
+            let n = e.tokens.len();
+            if let Some(spine) = spine {
+                // the likeliest, and drawn ones
+                let mut sampler = Sampler { temperature: (i % 2) as f32, top_p: 0.95, top_k: 20, seed: 1 };
+                let how = How { sampler: &mut sampler, likeliest: i % 2 == 0, least: 0.0, told: &[] };
+                let bits = |d: &crate::sample::Draft| [vec![d.token as u32, d.sure.to_bits()], d.odds.iter().flat_map(|o| [o.0 as u32, o.1.to_bits()]).collect()].concat();
+                seen.push(spine.drafts(e, text[n], how)?.iter().flat_map(bits).collect());
+            }
+            e.forward(&text[n..n + size], size, None, None)?;
+            seen.push(e.top(size, 20)?.iter().flatten().flat_map(|b| [b.0 as u32, b.1.to_bits()]).collect());
+        }
+        let same = first.get_or_insert_with(|| seen.clone()).iter().zip(&seen).take_while(|(a, b)| a == b).count();
+        ensure!(same == seen.len(), "run {run}: result {same} of {} is another", seen.len());
+    }
+    Ok(())
+}
+
 /// Does the quick head find the same best tokens as the whole one, for the `last` tokens of each of these texts?
 pub fn heads(e: &mut Engine, texts: &[Vec<usize>], last: usize) -> Result<()> {
     ensure!(e.quick.is_some(), "this needs -d DRAFTER");
@@ -1205,6 +1231,7 @@ pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>
     if spine.is_some() {
         report("the quick head against the whole one", heads(e, &[prompt[..3003].to_vec()], 3003));
     }
+    report("ten times the same", steady(e, spine, &prompt));
     report("old keys and values in RAM", far(e, spine, &prompt[..11_500]));
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));

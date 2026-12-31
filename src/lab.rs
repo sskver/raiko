@@ -4,7 +4,10 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 
+use crate::engine::best_of_lanes;
 use crate::gpu::{Buffer, Gpu, Place, Store};
+use crate::reference::top;
+use crate::shape::{LANES, N, NEXP, POOL, SPINE_CORE as CORE, SPINE_PICKS, SPINE_ROWS as ROWS, TOPK, VOCAB};
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/lab.ptx"));
 
@@ -37,6 +40,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     }
     if only.is_none_or(|o| o == "slots") {
         slots(gpu)?;
+    }
+    if only.is_none_or(|o| o == "ties") {
+        ties(gpu)?;
     }
     Ok(())
 }
@@ -95,6 +101,88 @@ fn ram(gpu: &Gpu) -> Result<()> {
             let middle = each[TIMES / 2];
             println!("  {n:>6} {middle:>15.1} / {:<12.1} {:>7.1} {row:>17.1} {:>16.1}", each[TIMES - 1], speed(middle), speed(row));
         }
+    }
+    Ok(())
+}
+
+/// Of equal ones the lowest number has to win wherever something is picked, and every time. Real texts hardly ever have equal ones, so these
+/// are made up: few different values, with many equal ones right where the last is taken.
+fn ties(gpu: &Gpu) -> Result<()> {
+    const TIMES: usize = 20;
+    let module = gpu.module(PTX, Some(128))?;
+    let mut x = 1u32;
+    let mut below = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as usize % n
+    };
+    let bits = |b: &Buffer| -> Result<Vec<u32>> { Ok(b.read_f32(b.bytes / 4)?.iter().map(|v| v.to_bits()).collect()) };
+    // the same out of every launch
+    let steady = |what: &str, out: &[&Buffer], launch: &dyn Fn() -> Result<()>| -> Result<()> {
+        let mut first = None;
+        for i in 0..TIMES {
+            out.iter().try_for_each(|b| b.clear())?;
+            launch()?;
+            let now = out.iter().map(|b| bits(b)).collect::<Result<Vec<_>>>()?;
+            ensure!(first.get_or_insert_with(|| now.clone()) == &now, "{what}: launch {i} picks others");
+        }
+        Ok(())
+    };
+    for levels in [2, 5, 40, 700, 60_000] {
+        let mut some = |n: usize| -> Vec<f32> { (0..n).map(|_| below(levels) as f32 * (20.0 / levels as f32)).collect() };
+
+        let logits = some(8 * (NEXP + 1));
+        let (from, ids, weight) = (gpu.upload(&logits)?, gpu.zeros(8 * TOPK * 4)?, gpu.zeros(8 * (TOPK + 1) * 4)?);
+        let kernel = module.kernel("read_pick")?;
+        // SAFETY: here and below the kernels' parameters, with room for all they write
+        steady("experts", &[&ids, &weight], &|| unsafe { kernel.launch(1, (256, 1), 0, &[from.ptr, (NEXP + 1) as u64, ids.ptr, weight.ptr, 8]) })?;
+        for (row, got) in logits.chunks_exact(NEXP + 1).zip(bits(&ids)?.chunks_exact(TOPK)) {
+            ensure!(top(&row[..NEXP], TOPK).iter().map(|i| *i as u32).eq(got.iter().copied()), "experts: {got:?} with {levels} values");
+        }
+
+        const KEEP: usize = 512;
+        let scores = some(3000);
+        let (from, list) = (gpu.upload(&scores)?, gpu.zeros(KEEP * 4)?);
+        let kernel = module.kernel("choose_best")?;
+        steady("blocks", &[&list], &|| unsafe { kernel.launch(1, (256, 1), 1024 + 64 + 16, &[from.ptr, 3000, list.ptr, KEEP as u64, 3000 * POOL as u64 - 1]) })?;
+        let (mut want, mut got) = (top(&scores, KEEP), bits(&list)?);
+        want.sort_unstable();
+        got.sort_unstable();
+        ensure!(want.iter().map(|i| *i as u32).eq(got), "other blocks with {levels} values");
+
+        let mut logits = some(VOCAB);
+        if levels == 2 {
+            // a lane of top.rs keeps two of the first three, and the fourth must not take the place of the third
+            logits.fill(0.0);
+            for i in [5, 5 + LANES, 5 + 2 * LANES, 10 + 2 * LANES] {
+                logits[i] = 1.0;
+            }
+        }
+        let (from, out) = (gpu.upload(&logits)?, gpu.zeros(5 * LANES * 4)?);
+        let kernel = module.kernel("top")?;
+        steady("tokens", &[&out], &|| unsafe { kernel.launch(LANES / 256, (256, 1), 0, &[from.ptr, out.ptr]) })?;
+        let sure = (1..=20).filter(|k| {
+            let best = best_of_lanes(&out.read_f32(5 * LANES).unwrap(), *k);
+            assert!(best.as_ref().is_none_or(|b| b.iter().map(|b| b.0).eq(top(&logits, *k))), "the {k} best tokens of {levels} values are others");
+            best.is_some()
+        });
+        let sure = sure.count();
+
+        let (logits, embeds) = (some((ROWS - 1) * CORE), some(CORE * N));
+        let half: Vec<u16> = embeds.iter().map(|v| half::bf16::from_f32(v + 0.1).to_bits()).collect();
+        let (from, embed, told) = (gpu.upload(&logits)?, gpu.upload(&half)?, gpu.zeros((ROWS - 1) * N * 4)?);
+        let (kernel, sharp) = (module.kernel("spine_guess")?, 0.7f32);
+        steady("the drafter's guesses", &[&told], &|| unsafe { kernel.launch(ROWS - 1, (256, 1), 160, &[from.ptr, embed.ptr, told.ptr, sharp.to_bits() as u64]) })?;
+        for (row, got) in logits.chunks_exact(CORE).zip(told.read_f32((ROWS - 1) * N)?.chunks_exact(N)) {
+            let picks = top(row, SPINE_PICKS);
+            let p: Vec<f32> = picks.iter().map(|i| ((row[*i] - row[picks[0]]) * sharp).exp()).collect();
+            for (c, got) in got.iter().enumerate() {
+                let want = picks.iter().zip(&p).map(|(i, p)| p * half::bf16::from_bits(half[i * N + c]).to_f32()).sum::<f32>() / p.iter().sum::<f32>();
+                ensure!((want - got).abs() <= 1e-4 * want.abs() + 1e-5, "the drafter's guess with {levels} values: {got} and not {want}");
+            }
+        }
+        println!("{levels:>6} different values: the lowest number wins, {TIMES} times the same; the lanes were enough for {sure} of the 1 to 20 best tokens");
     }
     Ok(())
 }

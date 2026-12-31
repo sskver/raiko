@@ -186,13 +186,14 @@ pub unsafe extern "ptx-kernel" fn spine_guess(logits: *const f32, embed: *const 
                 i += 1;
             }
             let most = whole_block(small, lane_max(most), larger);
-            // the thread that has it says which it was; of equal ones any
-            let (mut id, mut i) = (CORE, 0);
+            // which it was, of equal ones the first: another order would add them up to other last bits
+            let (mut id, mut i) = (f32::NEG_INFINITY, 0);
             while i < EACH {
-                id = if v[i] == most { i * 256 + t } else { id };
+                id = larger(id, if v[i] == most { -((i * 256 + t) as u32 as f32) } else { f32::NEG_INFINITY });
                 i += 1;
             }
-            put_if(id < CORE, picks + n * 8 + 4, id as u32);
+            let id = whole_block(small, lane_max(id), larger);
+            put_if(t == 0, picks + n * 8 + 4, (-id) as u32);
             put_f32_if(t == 0, picks + n * 8, most);
             barrier();
             let id = get(picks + n * 8 + 4) as usize;
