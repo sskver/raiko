@@ -121,6 +121,14 @@ pub const LOW_ROWS: usize = LR.next_multiple_of(TILE_ROWS);
 pub const GATE_ROWS: usize = (2 * NVH).next_multiple_of(TILE_ROWS);
 pub const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);
 
+// the image part: its width, its heads and theirs, how much room a head's values get so that they fill tensor cores, and
+// the width in between, with the empty rows that fill a tile
+pub const EYE_W: usize = 1152;
+pub const EYE_HEADS: usize = 16;
+pub const EYE_HEAD: usize = EYE_W / EYE_HEADS;
+pub const EYE_ROOM: usize = EYE_HEAD.next_multiple_of(16);
+pub const EYE_FF: usize = 4304usize.next_multiple_of(TILE_ROWS);
+
 // What the kernels take for granted, and would silently get wrong with other sizes.
 #[cfg(not(feature = "flash"))]
 const _: () = {

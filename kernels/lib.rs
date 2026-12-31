@@ -16,6 +16,8 @@ mod dense;
 mod dspine;
 mod experts;
 #[cfg(not(feature = "flash"))]
+mod eye;
+#[cfg(not(feature = "flash"))]
 mod few;
 #[cfg(lab)]
 mod lab;

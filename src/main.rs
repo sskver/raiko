@@ -99,6 +99,7 @@ raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       a cache for keys and values from RAM would have to fetch
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
 raiko image MMPROJ CASES               compares the image part on the CPU with what its authors' code makes of saved images
+raiko eye MMPROJ CASES                 the same on the GPU, with the time it takes
 raiko pictures MODEL CASES             whole prompts with images, against the authors' code with the original weights
 raiko layers MODEL IDS [-n N] [-k BLOCKS] [-l LAYERS] [--truth FILE] [--slots N] [--from ram|file]  only with the feature flash: its
                                       layers, CPU and GPU
@@ -436,7 +437,25 @@ fn main() -> Result<()> {
         }
         ["image", path, ref cases @ ..] => {
             let eye = image::Eye::open(path)?;
-            cases.iter().try_for_each(|case| image::compare(&eye, case))
+            cases.iter().try_for_each(|case| image::compare(case, 1e-3, &mut |p, tap| eye.look(p, tap)))
+        }
+        ["eye", path, ref cases @ ..] => {
+            let mut eye = engine::eye::Eye::new(&Gpu::open(0)?, path, image::USUAL)?;
+            println!("{:.0} MB on the GPU", eye.bytes() as f64 / 1e6);
+            for case in cases {
+                image::compare(case, 0.05, &mut |p, tap| eye.look(p, Some(tap)))?;
+                // without anybody looking at the layers, twice: the time counts
+                image::compare(case, 0.05, &mut |p, tap| {
+                    let out = eye.look(p, None)?;
+                    let start = Instant::now();
+                    let again = eye.look(p, None)?;
+                    println!("  {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+                    ensure!(out == again, "another result the second time");
+                    tap("embeds", &out)?;
+                    Ok(out)
+                })?;
+            }
+            Ok(())
         }
         ["pictures", path, ref cases @ ..] => {
             let m = Model::open(path)?;

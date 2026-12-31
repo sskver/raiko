@@ -32,7 +32,7 @@ pub const FEWEST: usize = 64;
 pub const MOST: usize = 16384;
 pub const USUAL: usize = 2048;
 /// No picture is longer than so many times its other side: the model's own limit.
-const LONGEST: usize = 200;
+pub const LONGEST: usize = 200;
 
 /// A picture as the model gets it.
 pub struct Picture {
@@ -246,10 +246,11 @@ fn resize(rgb: &[u8], high: usize, wide: usize, h: usize, w: usize) -> Vec<u8> {
 }
 
 /// A matrix and what is added after it.
-struct Dense {
+#[derive(Default)]
+pub struct Dense {
     /// [outputs][inputs]
-    w: Vec<f32>,
-    b: Vec<f32>,
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
 }
 
 impl Dense {
@@ -268,9 +269,9 @@ impl Dense {
     }
 }
 
-struct Norm {
-    w: Vec<f32>,
-    b: Vec<f32>,
+pub struct Norm {
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
 }
 
 impl Norm {
@@ -286,21 +287,23 @@ impl Norm {
     }
 }
 
-struct Layer {
-    norms: [Norm; 2],
-    qkv: Dense,
-    out: Dense,
-    up: Dense,
-    down: Dense,
+pub struct Layer {
+    pub norms: [Norm; 2],
+    pub qkv: Dense,
+    pub out: Dense,
+    pub up: Dense,
+    pub down: Dense,
 }
 
 /// The image part's weights, as floats.
 pub struct Eye {
-    patch: Dense,
+    pub patch: Dense,
     positions: Vec<f32>,
-    layers: Vec<Layer>,
-    norm: Norm,
-    merge: [Dense; 2],
+    pub layers: Vec<Layer>,
+    pub norm: Norm,
+    pub merge: [Dense; 2],
+    /// the last matrix's bias once more
+    pub merged: Vec<f32>,
 }
 
 fn gelu_tanh(x: f32) -> f32 {
@@ -356,37 +359,35 @@ impl Eye {
             layers: layers.collect::<Result<_>>()?,
             norm: norm("v.post_ln")?,
             merge: [dense("mm.0", 4 * W, 4 * W)?, dense("mm.2", 4 * W, N)?],
+            merged: floats("mm.2.bias", &[N])?,
         })
     }
 
-    /// The embeddings of a picture's tokens. `tap` sees the patches, and what each layer makes of them.
-    pub fn look(&self, p: &Picture, tap: &mut dyn FnMut(&str, &[f32]) -> Result<()>) -> Result<Vec<f32>> {
-        let mut x = self.patch.run(&p.patches);
-        tap("patches", &x)?;
+    /// Adds what the model learnt for each patch's place.
+    pub fn stand(&self, p: &Picture, x: &mut [f32]) {
         // the learnt positions, stretched over the picture so that the corners meet
         let on = |at: usize, of: usize| {
             let at = if of > 1 { at as f32 * (GRID - 1) as f32 / (of - 1) as f32 } else { 0.0 };
             let first = (at as usize).min(GRID - 2);
             [(first, 1.0 - (at - first as f32)), (first + 1, at - first as f32)]
         };
-        for (x, (row, col)) in x.chunks_exact_mut(W).zip(places(p.high, p.wide)) {
+        let places: Vec<_> = places(p.high, p.wide).collect();
+        x.par_chunks_exact_mut(W).zip(places).for_each(|(x, (row, col))| {
             for (r, a) in on(row, p.high) {
                 for (c, b) in on(col, p.wide) {
                     let from = &self.positions[(r * GRID + c) * W..][..W];
                     x.iter_mut().zip(from).for_each(|(x, v)| *x += a * b * v);
                 }
             }
-        }
-        // the first half of a head's angles goes by the row, the second by the column
-        let turns: Vec<(f32, f32)> = places(p.high, p.wide)
-            .flat_map(|(row, col)| {
-                (0..HEAD / 2).map(move |i| {
-                    let (at, i) = if i < HEAD / 4 { (row, i) } else { (col, i - HEAD / 4) };
-                    let (sin, cos) = (at as f32 * 1e4f32.powf(-2.0 * i as f32 / (HEAD / 2) as f32)).sin_cos();
-                    (cos, sin)
-                })
-            })
-            .collect();
+        });
+    }
+
+    /// The embeddings of a picture's tokens. `tap` sees the patches, and what each layer makes of them.
+    pub fn look(&self, p: &Picture, tap: &mut Tap) -> Result<Vec<f32>> {
+        let mut x = self.patch.run(&p.patches);
+        tap("patches", &x)?;
+        self.stand(p, &mut x);
+        let turns = turns_2d(p);
         for (l, layer) in self.layers.iter().enumerate() {
             let y = layer.out.run(&attention(&layer.qkv.run(&layer.norms[0].run(&x)), &turns));
             x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
@@ -401,6 +402,20 @@ impl Eye {
         tap("embeds", &out)?;
         Ok(out)
     }
+}
+
+/// The cosine and sine that each pair of a head's values is turned by, for all patches.
+pub fn turns_2d(p: &Picture) -> Vec<(f32, f32)> {
+        // the first half of a head's angles goes by the row, the second by the column
+    places(p.high, p.wide)
+            .flat_map(|(row, col)| {
+                (0..HEAD / 2).map(move |i| {
+                    let (at, i) = if i < HEAD / 4 { (row, i) } else { (col, i - HEAD / 4) };
+                    let (sin, cos) = (at as f32 * 1e4f32.powf(-2.0 * i as f32 / (HEAD / 2) as f32)).sin_cos();
+                    (cos, sin)
+                })
+            })
+            .collect()
 }
 
 /// Every patch looks at every other. qkv: [patches][queries, keys, values].
@@ -438,10 +453,14 @@ fn off(ours: &[f32], right: &[f32]) -> f64 {
     sum(&mut ours.iter().zip(right).map(|(a, b)| (a - b) as f64)) / sum(&mut right.iter().map(|v| *v as f64))
 }
 
+/// Sees the patches, and what each layer makes of them.
+pub type Tap<'a> = dyn FnMut(&str, &[f32]) -> Result<()> + 'a;
+/// Makes embeddings of a picture.
+pub type Look<'a> = dyn FnMut(&Picture, &mut Tap) -> Result<Vec<f32>> + 'a;
+
 /// Compares with what the authors' code has made of DIR/NAME-0.png ..: `case` is DIR/NAME.safetensors.
-pub fn compare(eye: &Eye, case: &str) -> Result<()> {
+pub fn compare(case: &str, most_off: f64, look: &mut Look) -> Result<()> {
     const PIXELS: f64 = 0.004;
-    const LAYERS: f64 = 1e-3;
     let right = crate::model::tensors::Tensors::open(case)?;
     let stem = case.strip_suffix(".safetensors").context("a case is NAME.safetensors")?;
     let grid = right.numbers("grid")?;
@@ -461,7 +480,7 @@ pub fn compare(eye: &Eye, case: &str) -> Result<()> {
         p.patches = theirs;
         let start = std::time::Instant::now();
         let (mut worst, mut last) = ((0.0, String::new()), 0.0);
-        eye.look(&p, &mut |name, ours| {
+        look(&p, &mut |name, ours| {
             let width = ours.len() * if name == "embeds" { 4 } else { 1 } / count;
             let from = if name == "embeds" { at / 4 } else { at };
             let right = &right.floats(name)?[from * width..][..ours.len()];
@@ -469,7 +488,7 @@ pub fn compare(eye: &Eye, case: &str) -> Result<()> {
             if last > worst.0 {
                 worst = (last, name.to_string());
             }
-            ensure!(last < LAYERS, "{path}: {name} is {last:.5} off");
+            ensure!(last < most_off, "{path}: {name} is {last:.5} off");
             Ok(())
         })?;
         println!(
