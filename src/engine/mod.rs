@@ -94,6 +94,7 @@ pub struct Ngram {
 /// Kernels made for a number of tokens.
 pub struct Sized {
     dense_2048: Kernel,
+    choose_dense: Kernel,
     dense_4096: Kernel,
     exact: Kernel,
     coarse: Kernel,
@@ -107,6 +108,8 @@ pub struct Sized {
 pub struct Kernels {
     sized: Vec<Sized>,
     pub prepare: Kernel,
+    index: Kernel,
+    cells: Kernel,
     pub attend: Kernel,
     pub score: Kernel,
     pub score_read: Kernel,
@@ -230,6 +233,7 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
         let k = |name: &str| large.kernel(&format!("{name}_{t}"));
         let s = Sized {
             dense_2048: k("dense_2048")?,
+            choose_dense: k("choose_dense")?,
             dense_4096: k("dense_4096")?,
             exact: k("exact")?,
             coarse: k("coarse_2048")?,
@@ -246,6 +250,8 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
     let short = Kernels {
         sized: (1..=MAXT).chain([WIDE]).map(sized).collect::<Result<_>>()?,
         prepare: large.kernel(&kv("attention_prepare"))?,
+        index: large.kernel("attention_index")?,
+        cells: large.kernel(&kv("attention_cells"))?,
         attend: large.kernel(&kv("attention_attend"))?,
         score: large.kernel("choose_score")?,
         score_read: large.kernel("choose_score_read")?,
@@ -829,7 +835,10 @@ impl<'a> Engine<'a> {
                 output(o)
             }
             Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
-                input(i, ATTENTION_ROWS)?;
+                let chooses = (self.tokens.len() + t) / POOL > self.keep;
+                if !chooses {
+                    input(i, ATTENTION_ROWS)?;
+                }
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs's `exact` and of attention.rs
                 unsafe {
@@ -839,9 +848,17 @@ impl<'a> Engine<'a> {
                     args.push(pos);
                     let home = self.home(attention(l));
                     args.extend(home);
-                    self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
+                    let prepare = if chooses { (&self.k.index, IXH + 2) } else { (&self.k.prepare, NQH + NKV + IXH + 2) };
+                    prepare.0.launch(t * prepare.1, (256, 1), 32 + HD * 4, &args)?;
                     let notes = self.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
-                    let asked = self.choose(t, self.tokens.len(), s.iq.ptr, pooled, false, notes.map(|n| n.1))?;
+                    if chooses {
+                        // few cores can choose, so the others do the matrix meanwhile
+                        let scores = notes.map_or(&self.long.1.scores, |n| n.1);
+                        self.score(t, self.tokens.len(), s.iq.ptr, pooled, false, Some(scores))?;
+                        self.choose_beside(t, scores.ptr, i)?;
+                        self.k.cells.launch(t * (NQH + NKV), (256, 1), 32 + HD * 4, &args)?;
+                    }
+                    let asked = chooses;
                     if let Some((notes, _)) = notes {
                         notes.scored.set(asked);
                     }
@@ -895,16 +912,40 @@ impl<'a> Engine<'a> {
         }
         Ok(asked)
     }
+    /// How many GPU blocks look for a token's best index blocks.
+    fn choosers(&self, t: usize, position: usize, keep: usize) -> usize {
+        let blocks = (position + 1) / POOL;
+        // from `raiko lab -k choose`
+        let parts = match blocks { 0..8192 => 1, 8192..32768 => 4, 32768..98304 => 8, _ => CHOOSERS };
+        if blocks / parts <= keep || t * parts * keep * 8 > self.long.1.some.bytes { 1 } else { parts }
+    }
+    /// `choose_from` for a short pass at the end of the tokens, and an attention layer's first matrix.
+    fn choose_beside(&self, t: usize, scores: u64, w: &[Buffer; 2]) -> Result<()> {
+        let (s, long, position) = (&self.w, &self.long.1, self.tokens.len());
+        let parts = self.choosers(t, position, self.keep);
+        let to = if parts > 1 { &long.some } else { &long.list };
+        let [t64, keep, parts64] = [t, self.keep, parts].map(|n| n as u64);
+        let args = [
+            scores, (self.context / POOL) as u64, to.ptr, keep, position as u64, parts64,
+            w[0].ptr, w[1].ptr, s.xq.ptr, s.xs.ptr, s.rows.ptr, ATTENTION_ROWS as u64,
+        ];
+        // SAFETY: choose.rs's parameters
+        unsafe {
+            self.k.of(t).choose_dense.launch(t * parts + 480, (256, 1), t * N * 9 / 8, &args)?;
+            if parts > 1 {
+                self.k.choose_final.launch(t, (256, 1), 1024 + 64 + 16, &[long.some.ptr, long.list.ptr, t64, keep, parts64])?;
+            }
+        }
+        Ok(())
+    }
     /// The same from their scores. Among many blocks several GPU blocks look for a token, and then one among what they found.
     fn choose_from(&self, t: usize, position: usize, scores: u64, list: &Buffer, keep: usize) -> Result<()> {
         const SHARED: usize = 1024 + 64 + 16;
         let (stride, some) = ((self.context / POOL) as u64, &self.long.1.some);
-        let blocks = (position + 1) / POOL;
-        // from `raiko lab -k choose`
-        let parts = match blocks { 0..8192 => 1, 8192..32768 => 4, 32768..98304 => 8, _ => CHOOSERS };
+        let parts = self.choosers(t, position, keep);
         // SAFETY: choose.rs's parameters
         unsafe {
-            if parts == 1 || blocks / parts <= keep || t * parts * keep * 8 > some.bytes {
+            if parts == 1 {
                 return self.k.choose.launch(t, (256, 1), SHARED, &[scores, stride, list.ptr, keep as u64, position as u64]);
             }
             let [t64, keep, parts64] = [t, keep, parts].map(|n| n as u64);

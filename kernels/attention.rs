@@ -32,10 +32,12 @@ unsafe fn prepare<const INT8: bool>(
     own: u32,
     ring: u32,
     base: u32,
+    [first, roles]: [usize; 2], // the blocks of a token do `roles` of them from the first on
 ) {
     unsafe {
         let (t, sm) = (thread(), shared());
-        let (token, role) = (block() / ROLES, block() % ROLES);
+        core::hint::assert_unchecked(roles > 0);
+        let (token, role) = (block() / roles, first + block() % roles);
         let p = position + token;
         let cell = home(p / POOL, own, ring, base) * POOL + p % POOL;
         let input = input.add(token * INPUT);
@@ -584,20 +586,24 @@ unsafe fn gather<const HALF: bool>(part: *const f32, sums: *const f32, input: *c
 }
 
 macro_rules! prepare {
-    ($($name:ident: $int8:literal;)*) => {$(
+    ($($name:ident: $int8:literal, $first:expr, $roles:expr;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             input: *const f32, index: *const f32, q_norm: *const f32, k_norm: *const f32, iq_norm: *const f32, ik_norm: *const f32,
             rope: *const f32, q: *mut f32, k: *mut u16, v: *mut u16, iq: *mut f32, raw: *mut f32, pooled: *mut u16, position: u32,
             own: u32, ring: u32, base: u32,
         ) {
-            unsafe { prepare::<$int8>(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring, base) }
+            unsafe { prepare::<$int8>(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring, base, [$first, $roles]) }
         }
     )*};
 }
 prepare! {
-    attention_prepare: false;
-    attention_prepare_8: true;
+    attention_prepare: false, 0, ROLES;
+    attention_prepare_8: true, 0, ROLES;
+    // the same in two launches: what choosing the blocks needs, and the rest
+    attention_index: false, Q + KV, IQ + 2;
+    attention_cells: false, 0, Q + KV;
+    attention_cells_8: true, 0, Q + KV;
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {

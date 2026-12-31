@@ -12,9 +12,10 @@ use crate::volta::*;
 const CHUNK: usize = 512;
 
 /// P: R * T or the next power of two: so many sums over the lanes are made together.
-/// CHUNKS: the width in chunks. Width 256 is `half`: a warp takes two rows, 16 lanes each.
+/// This is block `at` of `of`. CHUNKS: the width in chunks. Width 256 is `half`: a warp takes two rows, 16 lanes each.
 #[inline(always)]
-unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P: usize>(
+pub unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P: usize>(
+    [at, of]: [usize; 2],
     half: bool,
     q: *const u32,
     d: *const u16,
@@ -44,7 +45,7 @@ unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P: us
         let lanes = 32 / per;
         // where this lane reads in a chunk: in `half` the chunk is two rows, and both read the same input
         let xl = lane % lanes;
-        let mut row = (block() * (threads() / 32) + warp) * R * per;
+        let mut row = (at * (threads() / 32) + warp) * R * per;
         while row < rows {
             let mut w = [[[0u32; 4]; CHUNKS]; R];
             let mut s = [[0f32; CHUNKS]; R];
@@ -80,7 +81,7 @@ unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P: us
             let (i, v) = lane_sums(acc, lane, lanes);
             let (r, k) = (i / T, i % T);
             store_if(i < R * T && xl.is_multiple_of(lanes / P), y.add(k * rows + row + r * per + lane / lanes), v);
-            row += blocks() * (threads() / 32) * R * per;
+            row += of * (threads() / 32) * R * per;
         }
     }
 }
@@ -89,7 +90,7 @@ macro_rules! dense {
     ($($name:ident: $chunks:literal, $r:literal, $t:literal, $half:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32) {
-            unsafe { dense::<$chunks, $r, $t, { usize::next_power_of_two($r * $t) }>($half, q, d, xq, xd, y, rows) }
+            unsafe { dense::<$chunks, $r, $t, { usize::next_power_of_two($r * $t) }>([block(), blocks()], $half, q, d, xq, xd, y, rows) }
         }
     )*};
 }
