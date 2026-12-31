@@ -45,14 +45,82 @@ unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLO
                 let unit = m + u * MAKERS;
                 ((matrix * rows + part * ROWS + unit / 2) * width / 32 + unit % 2, unit / 2 * PITCH + unit % 2 * 64)
             };
+            // Wrap `copy` into `INPUTS` (`AP == 1` has room for 16 tokens = 64 copies while `MAKERS` is 128)
+            // and point spare copies at row 0 so loads and stores need no `if` around barriers.
+            let all_copies = INPUTS / PITCH * 4;
             let mut from = [core::ptr::null::<u32>(); COPIES];
             let mut j = 0;
             while j < COPIES {
-                let copy = m + j * MAKERS;
-                if copy / 4 < count {
-                    from[j] = x.byte_add(load_u32(index.add(first + copy / 4)) as usize * x_width * 2 + copy % 4 * 32);
-                }
+                let copy = (m + j * MAKERS) % all_copies;
+                let row = if copy / 4 < count { copy / 4 } else { 0 };
+                from[j] = x.byte_add(load_u32(index.add(first + row)) as usize * x_width * 2 + copy % 4 * 32);
                 j += 1;
+            }
+            if BITS == SIX {
+                const { assert!(BITS != SIX || (GROUPS == 1 && SLOTS == 2)) };
+                // Pair even and odd 512-value halves in the exact same order as `tile_six`.
+                let mut stage = 0;
+                while stage < stages {
+                    let col_even = stage / 16 * 16 + stage / 2 % 8;
+                    let mut raw = [NONE; UNITS];
+                    let mut u = 0;
+                    while u < UNITS {
+                        raw[u] = load::<SIX>(w, group(u).0 + col_even * 2);
+                        u += 1;
+                    }
+                    let mut v = [[[0u32; 4]; 2]; COPIES];
+                    let mut j = 0;
+                    while j < COPIES {
+                        let p = from[j].byte_add(col_even * K * 2);
+                        v[j] = [load4(p), load4(p.add(4))];
+                        j += 1;
+                    }
+                    if stage >= 2 {
+                        sync(3, USERS + MAKERS);
+                    }
+                    let mut u = 0;
+                    while u < UNITS {
+                        unpack_six::<16, false>(raw[u], sm + INPUTS + group(u).1);
+                        u += 1;
+                    }
+                    let mut j = 0;
+                    while j < COPIES {
+                        let copy = (m + j * MAKERS) % all_copies;
+                        let to = sm + copy / 4 * PITCH + copy % 4 * 32;
+                        store::<16>(to, v[j][0]);
+                        store::<16>(to + 16, v[j][1]);
+                        j += 1;
+                    }
+                    arrive(1);
+
+                    let col_odd = col_even + 8;
+                    let mut v = [[[0u32; 4]; 2]; COPIES];
+                    let mut j = 0;
+                    while j < COPIES {
+                        let p = from[j].byte_add(col_odd * K * 2);
+                        v[j] = [load4(p), load4(p.add(4))];
+                        j += 1;
+                    }
+                    if stage >= 2 {
+                        sync(4, USERS + MAKERS);
+                    }
+                    let mut u = 0;
+                    while u < UNITS {
+                        unpack_six::<16, true>(raw[u], sm + size + INPUTS + group(u).1);
+                        u += 1;
+                    }
+                    let mut j = 0;
+                    while j < COPIES {
+                        let copy = (m + j * MAKERS) % all_copies;
+                        let to = sm + size + copy / 4 * PITCH + copy % 4 * 32;
+                        store::<16>(to, v[j][0]);
+                        store::<16>(to + 16, v[j][1]);
+                        j += 1;
+                    }
+                    arrive(2);
+                    stage += 2;
+                }
+                return;
             }
             let mut stage = own;
             while stage < stages {
@@ -65,10 +133,8 @@ unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLO
                 let mut v = [[[0u32; 4]; 2]; COPIES];
                 let mut j = 0;
                 while j < COPIES {
-                    if (m + j * MAKERS) / 4 < count {
-                        let p = from[j].byte_add(stage * K * 2);
-                        v[j] = [load4(p), load4(p.add(4))];
-                    }
+                    let p = from[j].byte_add(stage * K * 2);
+                    v[j] = [load4(p), load4(p.add(4))];
                     j += 1;
                 }
                 let slot = stage % SLOTS;
@@ -83,12 +149,10 @@ unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLO
                 }
                 let mut j = 0;
                 while j < COPIES {
-                    let copy = m + j * MAKERS;
-                    if copy / 4 < count {
-                        let to = at + copy / 4 * PITCH + copy % 4 * 32;
-                        store::<16>(to, v[j][0]);
-                        store::<16>(to + 16, v[j][1]);
-                    }
+                    let copy = (m + j * MAKERS) % all_copies;
+                    let to = at + copy / 4 * PITCH + copy % 4 * 32;
+                    store::<16>(to, v[j][0]);
+                    store::<16>(to + 16, v[j][1]);
                     j += 1;
                 }
                 arrive(1 + slot);
@@ -171,4 +235,6 @@ few! {
     few_8_32: 8, 2, 1, 2;
     few_16_16: 16, 1, 1, 2;
     few_16_32: 16, 2, 1, 2;
+    few_six_16: 60, 1, 1, 2;
+    few_six_32: 60, 2, 1, 2;
 }

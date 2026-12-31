@@ -224,4 +224,57 @@ mod tests {
             assert!((got - want).abs() < 0.03, "{i}: {got}, not {want}");
         }
     }
+
+    #[test]
+    fn six_bits_unpack_like_tile_and_few() {
+        const GAIN: f32 = crate::shape::TILE_GAIN;
+        for (rows, width) in [(4usize, 2048usize), (2, 4096)] {
+            let v: Vec<f32> = (0..rows * width).map(|i| ((i * 73 + 19) % 2003) as f32 / 1000.0 - 1.0).collect();
+            let mut want = v.clone();
+            through_q6(&mut want);
+            let [low, high, scales] = quantize_q6(&v);
+            let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at * 4..at * 4 + 4].try_into().unwrap());
+            let scale = |g: usize| half::f16::from_le_bytes([scales[g * 2], scales[g * 2 + 1]]).to_f32();
+            let stages = width / 64;
+            let mut seen = vec![false; rows * width];
+            for row in 0..rows {
+                for stage in (0..stages).step_by(2) {
+                    let col_even = stage / 16 * 16 + stage / 2 % 8;
+                    for half_in_stage in 0..2 {
+                        let group = row * (width / 32) + col_even * 2 + half_in_stage;
+                        let (pair, in_half) = (group / 32, group % 16);
+                        let raw_low: [u32; 8] = std::array::from_fn(|i| word(&low, pair * 128 + in_half * 8 + i));
+                        let raw_more: [u32; 4] = std::array::from_fn(|i| word(&high, pair * 64 + in_half * 4 + i));
+                        let s_even = half::f16::from_f32(scale(group) * (4.0 * GAIN)).to_f32();
+                        let s_odd = half::f16::from_f32(scale(group + 16) * (4.0 * GAIN)).to_f32();
+                        for (odd, col_stage, s_f16) in [(false, col_even, s_even), (true, col_even + 8, s_odd)] {
+                            let h_pair = if odd {
+                                [raw_more[1] ^ 0xaaaa_aaaa, raw_more[3] ^ 0xaaaa_aaaa]
+                            } else {
+                                [raw_more[0] ^ 0xaaaa_aaaa, raw_more[2] ^ 0xaaaa_aaaa]
+                            };
+                            for i in 0..8 {
+                                let lo = (if odd { raw_low[i] } else { raw_low[i] >> 4 }) & 0x0f0f_0f0f;
+                                let h = h_pair[i / 4];
+                                let hi = match i % 4 { 0 => h << 4, 1 => h << 2, 2 => h, _ => h >> 2 } & 0x3030_3030;
+                                let packed = lo | hi;
+                                for (b, byte) in packed.to_le_bytes().into_iter().enumerate() {
+                                    // exact `halves` math: f16(1024 + byte) - f16(1024 + 32) = q in -32..31
+                                    let q_f16 = half::f16::from_bits(0x6400 | byte as u16).to_f32() - half::f16::from_bits(0x6420).to_f32();
+                                    let got = half::f16::from_f32(q_f16 * s_f16).to_f32() / GAIN;
+                                    let col = col_stage * 64 + half_in_stage * 32 + i * 4 + b;
+                                    let idx = row * width + col;
+                                    assert!(!seen[idx], "visited ({row}, {col}) twice");
+                                    seen[idx] = true;
+                                    // f16 rounding of scale*4*GAIN is <= 1e-3 relative
+                                    assert!((got - want[idx]).abs() <= 1e-3 * want[idx].abs() + 1e-6, "({row}, {col}): {got} != {}", want[idx]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(seen.into_iter().all(|s| s), "missed a weight in {rows}x{width}");
+        }
+    }
 }

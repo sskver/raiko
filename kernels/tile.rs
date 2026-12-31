@@ -13,6 +13,8 @@ use crate::volta::*;
 const MAKERS: usize = 128; // threads, after the 256 that multiply
 const THREADS: usize = 256 + MAKERS;
 const INPUTS: usize = TOKENS * PITCH;
+/// `BITS` for the three planes of `quantize_q6` (src/model/pack.rs: low, high, scales).
+pub(crate) const SIX: usize = 60;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -48,6 +50,18 @@ pub(crate) unsafe fn load<const BITS: usize>(w: Matrices, group: usize) -> Raw {
             return r;
         }
         r.scale = load_u16(w.scale.add(group));
+        if BITS == SIX {
+            // `quantize_q6` packs two 512-value halves into 512 bytes of `low` and 256 bytes of `high`;
+            // load both halves' `low`, `high`, and scales together from the even half's `group`.
+            let (pair, in_half) = (group / 32, group % 16);
+            let at = w.low.add(pair * 128 + in_half * 8);
+            let (a, b) = (load4(at), load4(at.add(4)));
+            r.low = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+            let h = load4(w.high.add(pair * 64 + in_half * 4));
+            r.more = [h[0], h[1], h[2], h[3], 0, 0, 0, 0];
+            r.top = load_u16(w.scale.add(group + 16));
+            return r;
+        }
         let a = load4(w.low.add(group * if BITS == 8 { 8 } else { 4 }));
         let b = if BITS == 8 { load4(w.low.add(group * 8 + 4)) } else { [0; 4] };
         r.low = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
@@ -158,6 +172,38 @@ pub(crate) unsafe fn unpack<const BITS: usize, const STORE: usize>(r: Raw, to: u
     }
 }
 
+/// Unpacks one 32-weight half (`ODD == false`: even 512-value chunk, `ODD == true`: odd chunk) of `quantize_q6` planes
+/// loaded by `load::<SIX>` into 32 f16 values in shared memory.
+#[inline(always)]
+pub(crate) unsafe fn unpack_six<const STORE: usize, const ODD: bool>(r: Raw, to: usize) {
+    unsafe {
+        // f16 1024 + 32; flipping every odd bit of `high` turns signed 6-bit (-32..31) into unsigned 0..63 (q + 32)
+        const BIAS: u32 = 0x6420_6420;
+        let s = twice(half(if ODD { r.top } else { r.scale }) * (4.0 * GAIN));
+        let high = if ODD { [r.more[1] ^ 0xaaaa_aaaa, r.more[3] ^ 0xaaaa_aaaa] } else { [r.more[0] ^ 0xaaaa_aaaa, r.more[2] ^ 0xaaaa_aaaa] };
+        let mut i = 0;
+        while i < 8 {
+            let lo = (if ODD { r.low[i] } else { r.low[i] >> 4 }) & 0x0f0f_0f0f;
+            let h = high[i / 4];
+            let hi = match i % 4 {
+                0 => h << 4,
+                1 => h << 2,
+                2 => h,
+                _ => h >> 2,
+            } & 0x3030_3030;
+            let v = lo | hi;
+            let (a, b) = (halves(v, false, BIAS, s, 0), halves(v, true, BIAS, s, 0));
+            if STORE == 4 {
+                put(to + i * 8, a);
+                put(to + i * 8 + 4, b);
+            } else {
+                put2(to + i * 8, [a, b]);
+            }
+            i += 1;
+        }
+    }
+}
+
 /// Named barriers for all threads of the block: `sync` waits, `arrive` only counts.
 #[inline(always)]
 fn sync(id: usize, threads: usize) {
@@ -198,6 +244,83 @@ pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FU
                 let row = if copy / 4 < count { copy / 4 } else { 0 };
                 from[j] = x.byte_add(load_u32(index.add(first + row)) as usize * x_width * 2 + copy % 4 * 32);
                 j += 1;
+            }
+            if BITS == SIX {
+                // Pair even and odd 512-value halves so each byte of `low` and `high` is loaded once.
+                let mut stage = 0;
+                while stage < stages {
+                    if !MAKE {
+                        if stage >= 2 {
+                            sync(3, THREADS);
+                        }
+                        arrive(1);
+                        if stage >= 2 {
+                            sync(4, THREADS);
+                        }
+                        arrive(2);
+                        stage += 2;
+                        continue;
+                    }
+                    let col_even = stage / 16 * 16 + stage / 2 % 8;
+                    let mut raw = [NONE; UNITS];
+                    let mut u = 0;
+                    while u < UNITS {
+                        raw[u] = load::<SIX>(w, group(u).0 + col_even * 2);
+                        u += 1;
+                    }
+                    let mut v = [[[0u32; 4]; 2]; COPIES];
+                    let mut j = 0;
+                    while j < COPIES {
+                        let p = from[j].byte_add(col_even * K * 2);
+                        v[j] = [load4(p), load4(p.add(4))];
+                        j += 1;
+                    }
+                    if stage >= 2 {
+                        sync(3, THREADS);
+                    }
+                    let mut u = 0;
+                    while u < UNITS {
+                        unpack_six::<STORE, false>(raw[u], sm + INPUTS + group(u).1);
+                        u += 1;
+                    }
+                    let mut j = 0;
+                    while j < COPIES {
+                        let copy = m + j * MAKERS;
+                        let to = sm + copy / 4 * PITCH + copy % 4 * 32;
+                        store::<STORE>(to, v[j][0]);
+                        store::<STORE>(to + 16, v[j][1]);
+                        j += 1;
+                    }
+                    arrive(1);
+
+                    let col_odd = col_even + 8;
+                    let mut v = [[[0u32; 4]; 2]; COPIES];
+                    let mut j = 0;
+                    while j < COPIES {
+                        let p = from[j].byte_add(col_odd * K * 2);
+                        v[j] = [load4(p), load4(p.add(4))];
+                        j += 1;
+                    }
+                    if stage >= 2 {
+                        sync(4, THREADS);
+                    }
+                    let mut u = 0;
+                    while u < UNITS {
+                        unpack_six::<STORE, true>(raw[u], sm + STAGE + INPUTS + group(u).1);
+                        u += 1;
+                    }
+                    let mut j = 0;
+                    while j < COPIES {
+                        let copy = m + j * MAKERS;
+                        let to = sm + STAGE + copy / 4 * PITCH + copy % 4 * 32;
+                        store::<STORE>(to, v[j][0]);
+                        store::<STORE>(to + 16, v[j][1]);
+                        j += 1;
+                    }
+                    arrive(2);
+                    stage += 2;
+                }
+                return;
             }
             let mut stage = 0;
             while stage < stages {
@@ -359,4 +482,6 @@ tile! {
     tile_16: 16, 3, 4, true, false;
     // y as f16
     tile_8_half: 8, 3, 4, true, true;
+    // dense 6-bit mixers (`quantize_q6` planes)
+    tile_six: 60, 3, 4, true, false;
 }

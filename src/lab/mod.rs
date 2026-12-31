@@ -514,7 +514,13 @@ fn tile(gpu: &Gpu) -> Result<()> {
             .collect();
         let blocks = tasks.len() / 3 * rows / 128;
         let (index, tasks) = (gpu.upload(&index)?, gpu.upload(&tasks)?);
-        let names: &[&str] = if matrices > 1 { &["tile_5", "lab_tile_5_store_16", "lab_tile_5_store_8", "lab_tile_5_store_4"] } else { &["tile_8", "lab_tile_8_make_16", "lab_tile_8_make_8", "lab_tile_8_make_4", "lab_tile_8_store_16", "lab_tile_8_store_8", "lab_tile_8_store_4", "tile_16"] };
+        let names: &[&str] = if matrices > 1 {
+            &["tile_5", "lab_tile_5_store_16", "lab_tile_5_store_8", "lab_tile_5_store_4"]
+        } else if width.is_multiple_of(1024) {
+            &["tile_8", "tile_six", "lab_tile_8_make_16", "lab_tile_8_make_8", "lab_tile_8_make_4", "lab_tile_8_store_16", "lab_tile_8_store_8", "lab_tile_8_store_4", "tile_16"]
+        } else {
+            &["tile_8", "lab_tile_8_make_16", "lab_tile_8_make_8", "lab_tile_8_make_4", "lab_tile_8_store_16", "lab_tile_8_store_8", "lab_tile_8_store_4", "tile_16"]
+        };
         println!("{what}");
         for name in names {
             let kernel = module.kernel(name)?;
@@ -546,8 +552,10 @@ fn few(gpu: &Gpu) -> Result<()> {
         ("router 2048 -> 384", 16, 2048, 384, 1, &[128, 256, 512, 1536]),
         ("n-gram 2048 -> 10240", 16, 2048, 10240, 1, &[128, 256]),
         ("mix down 8192 -> 256", 8, 8192, 256, 1, &[128, 256, 512, 1536, 7680]),
-        ("mixer in 2048 -> 12288", 8, 2048, 12288, 1, &[128, 256, 512]),
-        ("mixer out 4096 -> 2048", 8, 4096, 2048, 1, &[128, 256, 512, 1536]),
+        ("mixer in 2048 -> 12288", 8, 2048, 12288, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512]),
+        ("mixer in 2048 -> 12288 (6 bits)", 60, 2048, 12288, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512]),
+        ("mixer out 4096 -> 2048", 8, 4096, 2048, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512, 1536]),
+        ("mixer out 4096 -> 2048 (6 bits)", 60, 4096, 2048, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512, 1536]),
         ("mix up 256 -> 8192", 8, 256, 8192, 1, &[128, 256, 512]),
         ("shared down 512 -> 2048", 8, 512, 2048, 1, &[128, 256, 512]),
     ] {
@@ -556,17 +564,18 @@ fn few(gpu: &Gpu) -> Result<()> {
             let most = (64 << 20) / width / 2;
             let index = gpu.upload(&(0..total).map(|i| (if matrices > 1 { i * 577 % 512 } else { i } % most) as u32).collect::<Vec<_>>())?;
             println!("{what}, {tokens} tokens each");
+            let tag = if bits == 60 { "six".to_string() } else { bits.to_string() };
             let mut want: Vec<u32> = vec![];
-            let mut all = vec![(format!("tile_{bits}"), 192, 384, 2 * (192 + 128) * 144)];
+            let mut all = vec![(format!("tile_{tag}"), 192, 384, 2 * (192 + 128) * 144)];
             if matrices == 1 {
-                all.extend([96, 48].map(|step| (format!("tile_{bits}"), step, 384, 2 * (192 + 128) * 144)));
+                all.extend([96, 48].map(|step| (format!("tile_{tag}"), step, 384, 2 * (192 + 128) * 144)));
             }
             let shared = |tokens: usize| 2 * (tokens + 128) * 144;
             if matrices == 1 {
-                all.extend([16, 32].map(|n| (format!("few_{bits}_{n}"), n, 256, shared(n))));
+                all.extend([16, 32].map(|n| (format!("few_{tag}_{n}"), n, 256, shared(n))));
             } else if tokens <= 32 {
-                all.push((format!("few_{bits}_long"), 32, 384, shared(32)));
-                all.push((format!("few_{bits}"), 32, 256, shared(32)));
+                all.push((format!("few_{tag}_long"), 32, 384, shared(32)));
+                all.push((format!("few_{tag}"), 32, 256, shared(32)));
             }
             for (name, step, threads, shared) in all {
                 let tasks: Vec<u32> = (0..matrices)

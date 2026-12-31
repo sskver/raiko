@@ -84,7 +84,7 @@ pub struct Reference<'a> {
     pub keep: usize,
     /// keys and values are rounded to int8, as kernels/cells.rs does
     pub small: bool,
-    /// the mixers' first and last matrices are taken in 6 bits, as Engine::use_six packs them. Those already made, by name
+    /// the mixers' first and last matrices are taken in 6 bits, as Engine::new packs them with `six`. Those already made, by name
     pub six: Option<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>>>,
     /// inputs of matrices, and the weights that src/engine/flash.rs packs anew, are rounded to int8 where the GPU does it: what is left of the
     /// difference is not from rounding

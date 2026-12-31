@@ -44,12 +44,29 @@ const MARGIN: f32 = 2.5;
 const FREE: usize = 16;
 const AHEAD: usize = 4 << 20;
 
+/// A mixer's first or last matrix: Q8_0 (`[q, scale]`) or 6-bit planes (`[low, high, scale]`, see `quantize_q6`).
+pub enum Dense {
+    Eight([Buffer; 2]),
+    Six([Buffer; 3]),
+}
+impl Dense {
+    fn slice(&self) -> &[Buffer] {
+        match self {
+            Self::Eight(b) => b,
+            Self::Six(b) => b,
+        }
+    }
+    fn first_two(&self) -> [&Buffer; 2] {
+        match self {
+            Self::Eight([a, b]) | Self::Six([a, b, _]) => [a, b],
+        }
+    }
+}
+
 pub enum Mixer {
     Recurrent {
-        input: [Buffer; 2],
-        output: [Buffer; 2],
-        /// both in 6 bits for short passes, see `use_six`
-        six: Option<[[Buffer; 3]; 2]>,
+        input: Dense,
+        output: Dense,
         /// beta and alpha rows (2), convolution, a, dt, norm
         rest: [Buffer; 6],
         history: Buffer,
@@ -57,9 +74,8 @@ pub enum Mixer {
         log: Buffer,
     },
     Attention {
-        six: Option<[[Buffer; 3]; 2]>,
-        input: [Buffer; 2],
-        output: [Buffer; 2],
+        input: Dense,
+        output: Dense,
         index: Buffer,
         /// the same as f16
         index_long: Buffer,
@@ -206,7 +222,7 @@ pub struct Engine<'a> {
     kv: Rc<Buffer>,
     /// are they int8? See kernels/cells.rs
     pub small: bool,
-    /// see `use_six`
+    /// are the mixers' first and last matrices in 6 bits?
     pub six: bool,
     /// old keys and values in RAM, if the context may get longer than the card has room for
     pub far: Option<Far>,
@@ -356,6 +372,7 @@ struct Loader<'a> {
     gpu: &'a Gpu,
     m: &'a Model,
     context: usize,
+    six: bool,
 }
 
 impl Loader<'_> {
@@ -377,6 +394,20 @@ impl Loader<'_> {
         q.resize(q.len() + zeros * ts[0].ne[0], 0);
         s.resize(s.len() + zeros * ts[0].ne[0] / 16, 0);
         Ok([self.gpu.upload(&q)?, self.gpu.upload(&s)?])
+    }
+    /// A mixer's first or last matrix: Q8_0, or packed directly into 6-bit planes without uploading the 8-bit copy.
+    fn mixer_matrix(&self, ts: &[&Tensor]) -> Result<Dense> {
+        if !self.six {
+            return Ok(Dense::Eight(self.q8(ts, 0)?));
+        }
+        let mut v = vec![];
+        for t in ts {
+            let mut rows = vec![0f32; t.ne[0] * t.rows()];
+            rows.par_chunks_exact_mut(t.ne[0]).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
+            v.extend(rows);
+        }
+        let [low, high, scales] = quantize_q6(&v);
+        Ok(Dense::Six([self.gpu.upload(&low)?, self.gpu.upload(&high)?, self.gpu.upload(&scales)?]))
     }
     /// Rows of several matrices as f16, for long passes: a tile of kernels/tile.rs after the other, and larger by its gain.
     fn halves(&self, ts: &[&Tensor]) -> Result<Buffer> {
@@ -437,9 +468,8 @@ impl Loader<'_> {
         };
         let mixer = if self.m.layers[l] == Kind::Attention {
             Mixer::Attention {
-                input: self.q8(&[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?], 0)?,
-                output: self.q8(&[t("attn_output.weight")?], 0)?,
-                six: None,
+                input: self.mixer_matrix(&[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?])?,
+                output: self.mixer_matrix(&[t("attn_output.weight")?])?,
                 index: self.bf16(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
                 index_long: self.halves(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
                 norms: [
@@ -457,9 +487,8 @@ impl Loader<'_> {
         } else {
             let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], GATE_ROWS - 2 * NVH)?;
             Mixer::Recurrent {
-                input: self.q8(&[t("attn_qkv_gate.weight")?], 0)?,
-                output: self.q8(&[t("ssm_out.weight")?], 0)?,
-                six: None,
+                input: self.mixer_matrix(&[t("attn_qkv_gate.weight")?])?,
+                output: self.mixer_matrix(&[t("ssm_out.weight")?])?,
                 rest: [
                     gq,
                     gs,
@@ -501,12 +530,13 @@ impl Loader<'_> {
 
 impl<'a> Engine<'a> {
     /// `small`: keys and values in int8, which take half the memory and round.
-    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize, small: bool) -> Result<Self> {
+    /// `six`: pack the mixers' first and last matrices directly into 6 bits without loading their 8-bit copy.
+    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize, small: bool, six: bool) -> Result<Self> {
         ensure!(!cfg!(feature = "flash"), "the kernels cannot run Qwen3.8-Flash-Next yet");
         let context = context.next_multiple_of(POOL);
         let (k, long) = kernels(&gpu, small)?;
         let long = (long, read::Work::new(&gpu, context, keep, most)?);
-        let load = Loader { gpu: &gpu, m, context };
+        let load = Loader { gpu: &gpu, m, context, six };
         let t = |name: &str| m.gguf.tensor(name);
         let ple = |name: &str| m.layer(m.ngram_layer, &format!("ple_{name}.weight"));
         let mut layers = vec![];
@@ -570,7 +600,7 @@ impl<'a> Engine<'a> {
         };
         // `lay_out` gives it memory
         let kv = gpu.alloc(4)?.into();
-        Ok(Self { kv, small, six: false, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { kv, small, six, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -691,29 +721,6 @@ impl<'a> Engine<'a> {
     /// Keys and values of each attention layer.
     pub fn attentions(&self) -> Vec<[&Buffer; 2]> {
         self.layers.iter().filter_map(|l| if let Mixer::Attention { k, v, .. } = &l.mixer { Some([k, v]) } else { None }).collect()
-    }
-    /// Short passes take the mixers' first and last matrices in 6 bits from now on, made from those in 8. Half a millisecond less a round,
-    /// and other logits. Long passes keep the 8 bits, so both are on the card. To be called before `use_ram` or `use_card`.
-    pub fn use_six(&mut self) -> Result<()> {
-        self.six = true;
-        for (l, layer) in self.layers.iter_mut().enumerate() {
-            let six = |names: &[&str]| -> Result<[Buffer; 3]> {
-                let mut v = vec![];
-                for name in names {
-                    let t = self.m.layer(l, name)?;
-                    let mut rows = vec![0f32; t.ne[0] * t.rows()];
-                    rows.par_chunks_exact_mut(t.ne[0]).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
-                    v.extend(rows);
-                }
-                let [low, high, scales] = quantize_q6(&v);
-                Ok([self.gpu.upload(&low)?, self.gpu.upload(&high)?, self.gpu.upload(&scales)?])
-            };
-            match &mut layer.mixer {
-                Mixer::Recurrent { six: to, .. } => *to = Some([six(&["attn_qkv_gate.weight"])?, six(&["ssm_out.weight"])?]),
-                Mixer::Attention { six: to, .. } => *to = Some([six(&["attn_q.weight", "attn_k.weight", "attn_v.weight"])?, six(&["attn_output.weight"])?]),
-            }
-        }
-        Ok(())
     }
 
     /// Keys and values in int8 from now on. To be called with no tokens in it, and before `use_ram` or `use_card`.
@@ -847,22 +854,21 @@ impl<'a> Engine<'a> {
     fn mixer(&self, t: usize, l: usize) -> Result<()> {
         let (s, k) = (&self.w, &self.k.of(t));
         let pos = self.tokens.len() as u64;
-        type Six = Option<[[Buffer; 3]; 2]>;
-        let input = |w: &[Buffer; 2], six: &Six, rows: usize| {
-            let (kernel, w) = six.as_ref().map_or((&k.dense_2048, &w[..]), |six| (&k.six_2048, &six[0][..]));
-            let args = [&pointers(w)[..], &[s.xq.ptr, s.xs.ptr, s.rows.ptr, rows as u64]].concat();
+        let input = |w: &Dense, rows: usize| {
+            let kernel = match w { Dense::Eight(_) => &k.dense_2048, Dense::Six(_) => &k.six_2048 };
+            let args = [&pointers(w.slice())[..], &[s.xq.ptr, s.xs.ptr, s.rows.ptr, rows as u64]].concat();
             // SAFETY: dense.rs's parameters
             unsafe { kernel.launch(480, (256, 1), t * N * 9 / 8, &args) }
         };
-        let output = |w: &[Buffer; 2], six: &Six| {
-            let (kernel, w) = six.as_ref().map_or((&k.dense_4096, &w[..]), |six| (&k.six_4096, &six[1][..]));
-            let args = [&pointers(w)[..], &[s.y.ptr, s.ys.ptr, s.last.ptr, N as u64]].concat();
+        let output = |w: &Dense| {
+            let kernel = match w { Dense::Eight(_) => &k.dense_4096, Dense::Six(_) => &k.six_4096 };
+            let args = [&pointers(w.slice())[..], &[s.y.ptr, s.ys.ptr, s.last.ptr, N as u64]].concat();
             // SAFETY: dense.rs's parameters
             unsafe { kernel.launch(if t > MAXT { 80 } else { 160 }, (256, 1), t * NVH * HS * 9 / 8, &args) }
         };
         match &self.layers[l].mixer {
-            Mixer::Recurrent { input: i, output: o, six, rest, history, state, log } => {
-                input(i, six, RECURRENT_ROWS)?;
+            Mixer::Recurrent { input: i, output: o, rest, history, state, log } => {
+                input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
                 for (first, t) in halves(t) {
                     let at = |b: &Buffer, bytes: usize| b.ptr + (first * bytes) as u64;
@@ -875,12 +881,12 @@ impl<'a> Engine<'a> {
                     // SAFETY: recurrent.rs's parameters
                     unsafe { self.k.of(t).recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
                 }
-                output(o, six)
+                output(o)
             }
-            Mixer::Attention { input: i, output: o, six, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
+            Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
                 let chooses = (self.tokens.len() + t) / POOL > self.keep;
                 if !chooses {
-                    input(i, six, ATTENTION_ROWS)?;
+                    input(i, ATTENTION_ROWS)?;
                 }
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs's `exact` and of attention.rs
@@ -898,7 +904,7 @@ impl<'a> Engine<'a> {
                         // few cores can choose, so the others do the matrix meanwhile
                         let scores = notes.map_or(&self.long.1.scores, |n| n.1);
                         self.score(t, self.tokens.len(), s.iq.ptr, pooled, false, Some(scores))?;
-                        self.choose_beside(t, scores.ptr, i, six.as_ref().map(|s| &s[0]))?;
+                        self.choose_beside(t, scores.ptr, i)?;
                         self.k.cells.launch(t * (NQH + NKV), (256, 1), 32 + HD * 4, &args)?;
                     }
                     let asked = chooses;
@@ -916,7 +922,7 @@ impl<'a> Engine<'a> {
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
                     self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;
                 }
-                output(o, six)
+                output(o)
             }
         }
     }
@@ -963,15 +969,15 @@ impl<'a> Engine<'a> {
         if blocks / parts <= keep || t * parts * keep * 8 > self.long.1.some.bytes { 1 } else { parts }
     }
     /// `choose_from` for a short pass at the end of the tokens, and an attention layer's first matrix.
-    fn choose_beside(&self, t: usize, scores: u64, w: &[Buffer; 2], six: Option<&[Buffer; 3]>) -> Result<()> {
+    fn choose_beside(&self, t: usize, scores: u64, w: &Dense) -> Result<()> {
         let (s, long, position) = (&self.w, &self.long.1, self.tokens.len());
         let parts = self.choosers(t, position, self.keep);
         let to = if parts > 1 { &long.some } else { &long.list };
         let [t64, keep, parts64] = [t, self.keep, parts].map(|n| n as u64);
         let k = self.k.of(t);
-        let (kernel, w) = six.map_or((&k.choose_dense, &w[..]), |six| (&k.choose_six, &six[..]));
+        let kernel = match w { Dense::Eight(_) => &k.choose_dense, Dense::Six(_) => &k.choose_six };
         let args = [
-            &[scores, (self.context / POOL) as u64, to.ptr, keep, position as u64, parts64], &pointers(w)[..],
+            &[scores, (self.context / POOL) as u64, to.ptr, keep, position as u64, parts64], &pointers(w.slice())[..],
             &[s.xq.ptr, s.xs.ptr, s.rows.ptr, ATTENTION_ROWS as u64],
         ].concat();
         // SAFETY: choose.rs's parameters
@@ -1024,10 +1030,10 @@ impl<'a> Engine<'a> {
         let len = self.tokens.len();
         match kernel {
             "head" => whole(&self.head.1),
-            "dense_2048" => mixers(&|m| match m { Mixer::Recurrent { input, .. } | Mixer::Attention { input, .. } => whole(input) }),
-            "dense_4096" => mixers(&|m| match m { Mixer::Recurrent { output, .. } | Mixer::Attention { output, .. } => whole(output) }),
-            "six_2048" => mixers(&|m| match m { Mixer::Recurrent { six, .. } | Mixer::Attention { six, .. } => six.as_ref().map_or(0, |s| whole(&s[0])) }),
-            "six_4096" => mixers(&|m| match m { Mixer::Recurrent { six, .. } | Mixer::Attention { six, .. } => six.as_ref().map_or(0, |s| whole(&s[1])) }),
+            "dense_2048" => mixers(&|m| match m { Mixer::Recurrent { input: Dense::Eight(b), .. } | Mixer::Attention { input: Dense::Eight(b), .. } => whole(b), _ => 0 }),
+            "dense_4096" => mixers(&|m| match m { Mixer::Recurrent { output: Dense::Eight(b), .. } | Mixer::Attention { output: Dense::Eight(b), .. } => whole(b), _ => 0 }),
+            "six_2048" => mixers(&|m| match m { Mixer::Recurrent { input: Dense::Six(b), .. } | Mixer::Attention { input: Dense::Six(b), .. } => whole(b), _ => 0 }),
+            "six_4096" => mixers(&|m| match m { Mixer::Recurrent { output: Dense::Six(b), .. } | Mixer::Attention { output: Dense::Six(b), .. } => whole(b), _ => 0 }),
             "exact" => self.ngram.input.bytes + mixers(&|m| if let Mixer::Attention { index, .. } = m { index.bytes } else { 0 }),
             // and the streams, which it also writes
             "mix" => (2 * self.layers.len() + 1) * (D * 4 * t * 2) + self.layers.iter().flat_map(|l| &l.mix).chain([&self.head.0]).map(|m| whole(&m.0[..5])).sum::<usize>(),
@@ -1122,9 +1128,8 @@ impl<'a> Engine<'a> {
                 self.add_ngram(t)?;
                 fresh = true;
             }
-            let (Mixer::Recurrent { input, six, .. } | Mixer::Attention { input, six, .. }) = &layer.mixer;
-            let next = six.as_ref().map_or([&input[0], &input[1]], |six| [&six[0][0], &six[0][1]]);
-            self.mix(t, &layer.mix[0], fresh, next)?;
+            let (Mixer::Recurrent { input, .. } | Mixer::Attention { input, .. }) = &layer.mixer;
+            self.mix(t, &layer.mix[0], fresh, input.first_two())?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
             self.note(l, false, &self.w.x, self.tokens.len(), t)?;
             self.mixer(t, l)?;

@@ -32,11 +32,11 @@ const fn few_shared(tokens: usize) -> usize {
 }
 
 pub struct Kernels {
-    tile: [Kernel; 6],
+    tile: [Kernel; 7],
     /// experts with few tokens, for 4, 5 and 6 bits: `gate` and `up`, then `down`
     few: [[Kernel; 3]; 2],
-    /// dense matrices for FEW and FEW / 2 tokens a block: Q8, then f16
-    thin: [[Kernel; 2]; 2],
+    /// dense matrices for FEW and FEW / 2 tokens a block: Q8, f16, then 6-bit mixers
+    thin: [[Kernel; 2]; 3],
     start: Kernel,
     streams: Kernel,
     low: Kernel,
@@ -108,9 +108,9 @@ impl Kernels {
         let tiles = gpu.module(PTX, Some(168))?;
         let k = |name: &str| large.kernel(name);
         let kernels = Self {
-            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?],
+            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?, tiles.kernel("tile_six")?],
             few: [[tiles.kernel("few_4_long")?, tiles.kernel("few_5_long")?, tiles.kernel("few_6_long")?], [tiles.kernel("few_4")?, tiles.kernel("few_5")?, tiles.kernel("few_6")?]],
-            thin: [[tiles.kernel("few_8_32")?, tiles.kernel("few_8_16")?], [tiles.kernel("few_16_32")?, tiles.kernel("few_16_16")?]],
+            thin: [[tiles.kernel("few_8_32")?, tiles.kernel("few_8_16")?], [tiles.kernel("few_16_32")?, tiles.kernel("few_16_16")?], [tiles.kernel("few_six_32")?, tiles.kernel("few_six_16")?]],
             start: k("read_start")?,
             streams: k("read_streams")?,
             low: k("read_low")?,
@@ -263,6 +263,25 @@ impl Engine<'_> {
     fn dense(&self, w: &[Buffer; 2], width: usize, rows: usize, t: usize, x: &Buffer, y: &Buffer) -> Result<()> {
         self.tile([&w[0], &w[1]], 8, width, rows, t, x.ptr, y.ptr)
     }
+    /// The same through a mixer matrix, in 8 bits or in `quantize_q6`'s 6-bit planes.
+    fn mixer_dense(&self, w: &Dense, width: usize, rows: usize, t: usize, x: &Buffer, y: &Buffer) -> Result<()> {
+        match w {
+            Dense::Eight(w) => self.dense(w, width, rows, t, x, y),
+            Dense::Six(w) => {
+                let (k, s) = &self.long;
+                let cut = best_cut(t, rows);
+                let (kernel, most) = match cut {
+                    0 => (&k.tile[6], TILE),
+                    _ => (&k.thin[2][cut - 1], FEW / cut),
+                };
+                let before: usize = [TILE, FEW][..cut].iter().map(|&most| t.div_ceil(most)).sum();
+                let args = [w[0].ptr, w[1].ptr, w[2].ptr, 0, width as u64, rows as u64, s.all.ptr + (before * 12) as u64, s.order.ptr, x.ptr, width as u64, y.ptr];
+                let (threads, shared) = if cut == 0 { (384, TILE_SHARED) } else { (256, few_shared(most)) };
+                // SAFETY: the parameters of tile.rs and few.rs
+                unsafe { kernel.launch(t.div_ceil(most) * rows / TILE_ROWS, (threads, 1), shared, &args) }
+            }
+        }
+    }
     /// The picks of `group` through their experts. `down` has short rows.
     fn picked(&self, w: &([Buffer; 4], usize), width: usize, rows: usize, tasks: [usize; 2], index: &Buffer, x: &Buffer, y: &Buffer) -> Result<()> {
         let (k, s) = &self.long;
@@ -306,8 +325,8 @@ impl Engine<'_> {
         let (k, s) = &self.long;
         let mut pos = self.tokens.len();
         match &self.layers[l].mixer {
-            Mixer::Recurrent { input, output, rest, history, state, log, .. } => {
-                self.dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
+            Mixer::Recurrent { input, output, rest, history, state, log } => {
+                self.mixer_dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("recurrent in")?;
                 let [gq, gs, conv, a, dt, norm] = rest;
                 self.tile([gq, gs], 8, N, GATE_ROWS, t, s.half_x.ptr, s.low.ptr)?;
@@ -344,10 +363,10 @@ impl Engine<'_> {
                     k.recurrent_out.launch(t * NVH / 2, (256, 1), 32, &[&s.q, &s.rows, norm, &s.h].map(|b| b.ptr))?
                 };
                 self.lap("recurrent out")?;
-                self.dense(output, NVH * HS, N, t, &s.h, &s.last)?;
+                self.mixer_dense(output, NVH * HS, N, t, &s.h, &s.last)?;
             }
-            Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled, .. } => {
-                self.dense(input, N, ATTENTION_ROWS, t, &s.half_x, &s.rows)?;
+            Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled } => {
+                self.mixer_dense(input, N, ATTENTION_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("attention in")?;
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs and attention.rs
@@ -427,7 +446,7 @@ impl Engine<'_> {
                     }
                 }
                 self.lap("attention")?;
-                self.dense(output, NQH * HD, N, t, &s.h, &s.last)?;
+                self.mixer_dense(output, NQH * HD, N, t, &s.h, &s.last)?;
             }
         }
         Ok(t)

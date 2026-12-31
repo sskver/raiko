@@ -166,10 +166,7 @@ fn main() -> Result<()> {
             let ids = &prompts[0];
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, context, keep, most, small)?;
-            if six {
-                e.use_six()?;
-            }
+            let mut e = Engine::new(gpu.clone(), &m, context, keep, most, small, six)?;
             if (cmd, sizes.first()) != ("far", Some(&0)) {
                 e.use_card()?;
             }
@@ -328,10 +325,7 @@ fn main() -> Result<()> {
             let attentions = m.layers.iter().filter(|k| **k == model::Kind::Attention).count();
             let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions, small == Some(true)).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
             ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
-            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true)).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
-            if six {
-                e.use_six()?;
-            }
+            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true), six).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             // blocks of keys and values that each attention layer has on the GPU, if not all
@@ -400,10 +394,7 @@ fn main() -> Result<()> {
             }
             let m = Model::open(path)?;
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST, small)?;
-            if six {
-                e.use_six()?;
-            }
+            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST, small, six)?;
             e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             check::all(&mut e, &m, known, spine.as_ref())
@@ -416,7 +407,7 @@ fn main() -> Result<()> {
             drop(slow);
             println!("the same on the GPU");
             let gpu = Gpu::open(0)?;
-            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST, false)?;
+            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST, false, false)?;
             e.use_card()?;
             let spine = spine::Spine::new(&gpu, &file, &m, false)?;
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
