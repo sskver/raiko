@@ -47,7 +47,7 @@ blocks attention looks at (512; fewer only for tests), [--cache GB], room for co
 [--embed-in ram|vram], where the drafter's 540 MB embedding table lives (vram, or auto for `serve`)
 raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--mixers-file FILE] [--embed-in auto|ram|vram] [--kv-vram GB] [--mmproj FILE] [--image-tokens N] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
-               [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
+               [--turn SECONDS] [--parallel N] [--thoughts N] [--loops yes|no] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
                                       of RAM if not told otherwise, and the context is what fits into half of that. If the
                                       GPU has no room for all of it, old keys and values are only in RAM: it has --kv-vram GB
@@ -56,7 +56,7 @@ raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--k
                                       requests at once each is written for so long, then the next, N of them at the most (4);
                                       0, if not told, writes each to its end. --thoughts:
                                       ends thoughts after N tokens (28000), or three quarters of max_tokens, so that there is
-                                      an answer; 0 never does. --stats: passes, drafts
+                                      an answer; 0 never does. --loops: ends thoughts that repeat themselves (yes). --stats: passes, drafts
                                       and the cache for each answer. --mock: a pretend model that needs no GPU, and reads
                                       and writes N tokens a second
 raiko prompt MODEL REQUEST...         the tokens that requests of Anthropic's API (JSON files) become, a line each
@@ -275,7 +275,7 @@ fn main() -> Result<()> {
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
             let (mut stats, mut effort, mut small, mut six, mut mixers_file, mut embed_in) = (false, "high", None, true, None, None);
-            let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
+            let (mut turn, mut parallel, mut thoughts, mut loops) = (0.0, 4, 28000, true);
             let (mut mmproj, mut image_tokens) = (None, image::USUAL);
             for o in rest.chunks(2) {
                 match o {
@@ -299,6 +299,7 @@ fn main() -> Result<()> {
                     ["--mmproj", v] => mmproj = Some(*v),
                     ["--image-tokens", v] => image_tokens = v.parse::<usize>().context("--image-tokens")?,
                     ["--thoughts", v] => thoughts = v.parse::<usize>().context("--thoughts")?,
+                    ["--loops", v @ ("yes" | "no")] => loops = *v == "yes",
                     ["--stats", v] => stats = *v == "yes",
                     ["--reads", v] => reads = v.parse().context("--reads")?,
                     ["--writes", v] => writes = v.parse().context("--writes")?,
@@ -317,7 +318,7 @@ fn main() -> Result<()> {
                 let [end, answer, call] = ["<|im_end|>", "</think>", "<tool_call>"].map(|n| t.control(n));
                 let (end, answer) = (end?, answer?);
                 let closing = [t.encode("\n\nI have thought about this long enough; time to give my answer."), vec![answer]].concat();
-                anyhow::Ok(turns::Rules { turn: std::time::Duration::from_secs_f64(turn), parallel, end, thoughts, ends: [answer, call?], closing })
+                anyhow::Ok(turns::Rules { turn: std::time::Duration::from_secs_f64(turn), parallel, end, thoughts, loops, ends: [answer, call?], closing })
             };
             let options = |g: &gguf::Gguf| {
                 let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);

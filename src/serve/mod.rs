@@ -179,7 +179,7 @@ impl Server<'_> {
         };
         let (news, hears) = channel();
         let most = r.most.unwrap_or(usize::MAX).min(self.context - size);
-        let job = Job { ask: Ask { prompt, images: r.shots(), most, sampler }, news, whole: most, known: None, thoughts: (r.effort != "off").then_some(0), budget: r.budget };
+        let job = Job { ask: Ask { prompt, images: r.shots(), most, sampler }, news, whole: most, known: None, thoughts: (r.effort != "off").then_some(0), budget: r.budget, loops: None };
         // the other end is there as long as the program runs, and nobody panics with the lock
         self.jobs.lock().map_err(|_| std::io::ErrorKind::Other)?.send(job).map_err(|_| std::io::ErrorKind::Other)?;
 
