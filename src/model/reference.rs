@@ -86,6 +86,8 @@ pub struct Reference<'a> {
     pub small: bool,
     /// the mixers' first and last matrices are taken in 6 bits, as Engine::new packs them with `six`. Those already made, by name
     pub six: Option<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>>>,
+    /// pre-packed 6-bit mixer planes (from `--mixers-file`), used by `mixers()` instead of `through_q6` when present
+    pub mixers_file: Option<std::rc::Rc<crate::model::tensors::Tensors>>,
     /// inputs of matrices, and the weights that src/engine/flash.rs packs anew, are rounded to int8 where the GPU does it: what is left of the
     /// difference is not from rounding
     pub rounds: bool,
@@ -104,7 +106,7 @@ impl<'a> Reference<'a> {
             Kind::Attention => State::default(),
             Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, six: None, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
+        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, six: None, mixers_file: None, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
     }
 
     /// The logits after one more token.
@@ -192,11 +194,28 @@ impl<'a> Reference<'a> {
     fn rounded(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
         self.rounded_rows(t, 0, t.rows(), x, false)
     }
-    /// `rounded`, or what `six` says.
+    /// `rounded`, or what `six` says (from `mixers_file` if given, else `through_q6` on the GGUF's Q8_0).
     fn mixers(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
         let Some(six) = &self.six else { return self.rounded(t, x) };
         let width = t.ne[0];
         let w = six.lock().unwrap().entry(t.name.clone()).or_insert_with(|| {
+            if let Some(file) = &self.mixers_file {
+                let (layer, suffix) = t.name.strip_prefix("blk.").and_then(|s| s.split_once('.')).expect("mixer tensor name");
+                let (which, first) = match suffix {
+                    "attn_qkv_gate.weight" | "attn_qkv.weight" => ("input", 0),
+                    "attn_gate.weight" => ("input", NCH),
+                    "ssm_out.weight" | "attn_output.weight" => ("output", 0),
+                    "attn_q.weight" => ("input", 0),
+                    "attn_k.weight" => ("input", NQH * 2 * HD),
+                    "attn_v.weight" => ("input", NQH * 2 * HD + NKV * HD),
+                    _ => panic!("unexpected mixer tensor {}", t.name),
+                };
+                let (from, len) = (first * width, t.rows() * width);
+                let low = file.bytes(&format!("blk.{layer}.{which}.low"), "U8").expect("mixers low");
+                let high = file.bytes(&format!("blk.{layer}.{which}.high"), "U8").expect("mixers high");
+                let scale = file.bytes(&format!("blk.{layer}.{which}.scale"), "F16").expect("mixers scale");
+                return crate::model::pack::unpack_q6(&low[from / 2..][..len / 2], &high[from / 4..][..len / 4], &scale[from / 16..][..len / 16]).into();
+            }
             let mut w = vec![0.0; width * t.rows()];
             w.par_chunks_exact_mut(width).enumerate().for_each(|(r, w)| self.m.gguf.row(t, r, w));
             crate::model::pack::through_q6(&mut w);

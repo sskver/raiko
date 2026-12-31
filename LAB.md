@@ -590,7 +590,7 @@ the times of a pass alone it would be 299. The three rows below it were fast for
 
 - The scale is the best of 4 by squared error. Of 48 it was no better (0.0090 and 0.0173), and loading took 105 s, not 32.
 - Long passes read with 8 bits at first, so both were on the card. They read the 6 bits now, see below.
-- Not tried: 5 or 6 bits made from the original bf16 weights, not from the 8 bits.
+- Made from the original bf16 weights instead of the 8 bits: see below.
 
 ### Long passes read the 6 bits too
 
@@ -618,6 +618,33 @@ With 786K asked for it is 429K in int8. The embeddings in RAM: a kernel gets a r
 A bug to remember: the first version stood still in every long prompt, at 100% and 54 W. `few_six_*` had an `if` around the loads for tokens
 that are not there. With a count that 8 does not divide, a warp takes both ways, LLVM had copied `bar.arrive` into both, and all wait forever.
 The lab had only tried multiples of 8, and the last layer of a long pass has a single token. It tries 1, 8, 21, 28, 53, 60 and 200 now.
+
+### 6 bits from bf16, weighted by activations (`--mixers-file`)
+
+Made offline from the bf16 weights (`mixers.py`) with per-column activation RMS recorded on separate agent (4 × 4096 tokens) and code (15,347
+tokens) prompts at 8 bits. Channel RMS agrees closely between the two (cosine 0.991 at `mixer_in`, 0.965 at `mixer_out`), and weighting by
+both together stays within 0.2–0.3% MSE of domain-specific weights, so one 1.04 GB safetensors file serves both. Recurrent value heads are
+reordered by `spine_head` to match GGUF order before weighting `ssm_out` and before packing `ssm-in`'s `v` and `z` rows.
+
+Relative weighted RMSE (`sqrt(MSE / signal)`) and % MSE reduction vs current Q8 -> Q6, evaluated on the combined agent+code RMS:
+
+| | Q8 floor | Q6 from Q8 (now) | Q6 bf16, 4-step | Q6 bf16, 32-step | **Q6 bf16, weighted** | Q5 bf16, weighted |
+|---|---|---|---|---|---|---|
+| ssm-in | 0.00594 | 0.02382 | 0.02274 (-8.9%) | 0.02226 (-12.7%) | **0.02140 (-19.3%)** | 0.04397 (-10.2%) |
+| ssm-out | 0.00605 | 0.02404 | 0.02302 (-8.3%) | 0.02253 (-12.2%) | **0.02087 (-24.6%)** | 0.04312 (-15.3%) |
+| attn-in | 0.00645 | 0.02592 | 0.02471 (-9.1%) | 0.02425 (-12.5%) | **0.02344 (-18.2%)** | 0.04790 (-8.8%) |
+| attn-out | 0.00594 | 0.02372 | 0.02266 (-8.7%) | 0.02217 (-12.7%) | **0.02061 (-24.5%)** | 0.04264 (-14.6%) |
+| **all 4** | **0.00602** | **0.02411** | **0.02302 (-8.8%)** | **0.02254 (-12.6%)** | **0.02150 (-20.4%)** | **0.04421 (-11.1%)** |
+
+KL to the original model (with 6-bit long passes too):
+
+| | agent steps | code, documents | all 12 |
+|---|---|---|---|
+| 8 bits (floor) | 0.0071 | 0.0141 | 0.0176 |
+| 6 bits from Q8 | 0.0095 | 0.0193 | 0.0246 |
+| **6 bits from bf16, weighted** | **0.0087** | **0.0186** | **0.0220** |
+
+5 bits weighted cuts Q5 MSE by 11.1%, but still has 4.2× the weighted MSE of 6 bits weighted (0.0442 vs 0.0215 RRMSE): dropped.
 
 ### Five ideas that were right and did not help
 

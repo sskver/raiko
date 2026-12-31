@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use engine::Engine;
+use engine::{Engine, Mixers};
 use engine::cache::Cache;
 use engine::gpu::{Gpu, Place};
 use engine::sample::Sampler;
@@ -40,8 +40,9 @@ many a long pass takes, [--profile yes], what those spend their time on, and [-k
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is; [--kv f16|int8], how keys and values are kept (f16). int8 takes half the memory and rounds;
 [--mixers 6|8], the bits of the mixers' matrices (8, but 6 for `serve`);
+[--mixers-file FILE], pre-packed 6-bit mixer planes (safetensors) instead of quantizing Q8_0;
 [--embed-in ram|vram], where the drafter's 540 MB embedding table lives (vram, or auto for `serve`)
-raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--embed-in auto|ram|vram] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--mixers-file FILE] [--embed-in auto|ram|vram] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
@@ -132,7 +133,7 @@ fn main() -> Result<()> {
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
-            let (mut known, mut out, mut small, mut six) = (None, None, false, false);
+            let (mut known, mut out, mut small, mut six, mut mixers_file) = (None, None, false, false, None);
             let (mut most, mut profile, mut room, mut place, mut embed_in) = (read::MOST, false, 0.0, Place::Ram, Place::Vram);
             for o in rest.chunks(2) {
                 match o {
@@ -155,6 +156,7 @@ fn main() -> Result<()> {
                     ["--copy", v] => copy = *v != "no",
                     ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--mixers", v @ ("6" | "8")] => six = *v == "6",
+                    ["--mixers-file", v] => mixers_file = Some(*v),
                     ["--embed-in", v @ ("ram" | "vram")] => embed_in = if *v == "ram" { Place::Ram } else { Place::Vram },
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
@@ -168,7 +170,8 @@ fn main() -> Result<()> {
             let ids = &prompts[0];
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, context, keep, most, small, six)?;
+            let mixers = match mixers_file { Some(p) => Mixers::File(std::rc::Rc::new(tensors::Tensors::open(p)?)), None if six => Mixers::Six, None => Mixers::Eight };
+            let mut e = Engine::new(gpu.clone(), &m, context, keep, most, small, mixers)?;
             if (cmd, sizes.first()) != ("far", Some(&0)) {
                 e.use_card()?;
             }
@@ -265,7 +268,7 @@ fn main() -> Result<()> {
             let (mut host, mut port, mut key, mut mock, mut context, mut kv_vram) = ("127.0.0.1", 8090u16, None, false, None, None);
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
-            let (mut stats, mut effort, mut small, mut six, mut embed_in) = (false, "high", None, true, None);
+            let (mut stats, mut effort, mut small, mut six, mut mixers_file, mut embed_in) = (false, "high", None, true, None, None);
             let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
             for o in rest.chunks(2) {
                 match o {
@@ -276,6 +279,7 @@ fn main() -> Result<()> {
                     ["-c", v] => context = Some(v.parse::<usize>().context("-c")?),
                     ["--kv", v @ ("auto" | "f16" | "int8")] => small = (*v != "auto").then_some(*v == "int8"),
                     ["--mixers", v @ ("6" | "8")] => six = *v == "6",
+                    ["--mixers-file", v] => mixers_file = Some(*v),
                     ["--embed-in", v @ ("auto" | "ram" | "vram")] => embed_in = (*v != "auto").then_some(if *v == "ram" { Place::Ram } else { Place::Vram }),
                     ["--kv-vram", v] => kv_vram = Some(v.parse::<f64>().context("--kv-vram")?),
                     ["-g", v] => gpu = v.parse().context("-g")?,
@@ -328,7 +332,8 @@ fn main() -> Result<()> {
             let attentions = m.layers.iter().filter(|k| **k == model::Kind::Attention).count();
             let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions, small == Some(true)).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
             ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
-            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true), six).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
+            let mixers = match mixers_file { Some(p) => Mixers::File(std::rc::Rc::new(tensors::Tensors::open(p)?)), None if six => Mixers::Six, None => Mixers::Eight };
+            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true), mixers).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
             let mut spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in.unwrap_or(Place::Vram))).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             // blocks of keys and values that each attention layer has on the GPU, if not all
@@ -406,13 +411,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["test", path, ref rest @ ..] => {
-            let (mut gpu, mut drafter, mut known, mut small, mut six, mut embed_in) = (0, None, None, false, false, Place::Vram);
+            let (mut gpu, mut drafter, mut known, mut small, mut six, mut mixers_file, mut embed_in) = (0, None, None, false, false, None, Place::Vram);
             for o in rest.chunks(2) {
                 match o {
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
                     ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--mixers", v @ ("6" | "8")] => six = *v == "6",
+                    ["--mixers-file", v] => mixers_file = Some(*v),
                     ["--embed-in", v @ ("ram" | "vram")] => embed_in = if *v == "ram" { Place::Ram } else { Place::Vram },
                     ["--truth", v] => known = Some(*v),
                     _ => bail!("{USAGE}"),
@@ -420,7 +426,8 @@ fn main() -> Result<()> {
             }
             let m = Model::open(path)?;
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST, small, six)?;
+            let mixers = match mixers_file { Some(p) => Mixers::File(std::rc::Rc::new(tensors::Tensors::open(p)?)), None if six => Mixers::Six, None => Mixers::Eight };
+            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST, small, mixers)?;
             e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in)).transpose()?;
             check::all(&mut e, &m, known, spine.as_ref())
@@ -433,7 +440,7 @@ fn main() -> Result<()> {
             drop(slow);
             println!("the same on the GPU");
             let gpu = Gpu::open(0)?;
-            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST, false, false)?;
+            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST, false, Mixers::Eight)?;
             e.use_card()?;
             let spine = spine::Spine::new(&gpu, &file, &m, false, Place::Vram)?;
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };

@@ -53,6 +53,7 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 | `--kv-vram` | GB of the GPU for keys and values. If the context needs more, the old ones are in RAM | all, or as much as is free |
 | `--kv` | keys and values in `f16`, or in `int8`, which takes half the memory and rounds a little. `auto` takes f16 if all of the context fits on the GPU with it, otherwise int8 | auto |
 | `--mixers` | bits of the matrices around attention and the recurrent layers. `6` is faster and leaves 0.3 GB more of the GPU, `8` is what the file has | 6 |
+| `--mixers-file` | pre-packed 6-bit mixer planes from bf16 (safetensors, made with `mixers.py`), closer to the original model and faster to load than re-quantizing Q8_0 | |
 | `--embed-in` | where the drafter's table of embeddings is, 540 MB. `ram` costs 1% of writing speed. `auto` does so only if all of the context fits on the GPU then | auto |
 | `--cache` | GB of RAM for conversations | 8 |
 | `--host`, `--port` | where it listens | 127.0.0.1, 8090 |

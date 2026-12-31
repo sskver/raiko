@@ -88,6 +88,28 @@ pub fn through_q6(v: &mut [f32]) {
         v.iter_mut().zip(q).for_each(|(v, q)| *v = q as f32 * 4.0 * s.to_f32());
     });
 }
+/// Unpacks `quantize_q6`'s three planes back to floats, exact to the last bit of `through_q6`.
+pub fn unpack_q6(low: &[u8], high: &[u8], scales: &[u8]) -> Vec<f32> {
+    const HALF: usize = 512;
+    let n = low.len() * 2;
+    assert!(n.is_multiple_of(2 * HALF) && high.len() == n / 4 && scales.len() == n / 16);
+    let mut out = vec![0f32; n];
+    let planes = low.par_chunks_exact(HALF).zip(high.par_chunks_exact(HALF / 2)).zip(scales.par_chunks_exact(HALF / 8));
+    out.par_chunks_exact_mut(2 * HALF).zip(planes).for_each(|(dst, ((low, high), scales))| {
+        for (g, (dst, scale)) in dst.chunks_exact_mut(32).zip(scales.chunks_exact(2)).enumerate() {
+            let s = half::f16::from_le_bytes([scale[0], scale[1]]).to_f32();
+            let odd = g * 32 / HALF;
+            for (i, d) in dst.iter_mut().enumerate() {
+                let at = (g * 32 + i) % HALF;
+                let lo = low[at] >> (4 - 4 * odd) & 15;
+                let hi = high[at / 16 * 8 + odd * 4 + at % 4] >> (at / 4 % 4 * 2) & 3;
+                *d = ((hi << 4 | lo) << 2) as i8 as f32 * s;
+            }
+        }
+    });
+    out
+}
+
 /// The three planes of 6 bits that kernels/dense.rs describes.
 pub fn quantize_q6(v: &[f32]) -> [Vec<u8>; 3] {
     const HALF: usize = 512;
@@ -223,6 +245,9 @@ mod tests {
             // 63 steps from -1 to 1
             assert!((got - want).abs() < 0.03, "{i}: {got}, not {want}");
         }
+        let mut expected = v;
+        through_q6(&mut expected);
+        assert_eq!(unpack_q6(&low, &high, &scales), expected);
     }
 
     #[test]

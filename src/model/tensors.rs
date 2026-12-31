@@ -39,11 +39,15 @@ impl Tensors {
         let (kind, place) = self.tensors.get(name).with_context(|| format!("the drafter has no {name}"))?;
         Ok((kind, &self.map[place.clone()]))
     }
+    /// The bytes of a tensor that must have `expect` dtype.
+    pub fn bytes(&self, name: &str, expect: &str) -> Result<&[u8]> {
+        let (kind, bytes) = self.get(name)?;
+        ensure!(kind == expect, "{name} is {kind}, not {expect}");
+        Ok(bytes)
+    }
     /// The bytes of a tensor that must be bf16.
     pub fn raw(&self, name: &str) -> Result<&[u8]> {
-        let (kind, bytes) = self.get(name)?;
-        ensure!(kind == "BF16", "{name} is {kind}, not BF16");
-        Ok(bytes)
+        self.bytes(name, "BF16")
     }
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
         let (kind, bytes) = self.get(name)?;

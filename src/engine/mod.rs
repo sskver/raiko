@@ -25,6 +25,7 @@ use crate::model::*;
 use crate::model::dspine::{READS, STATES, TAPS};
 use crate::model::gguf::Tensor;
 use crate::model::pack::{Planes, planes, quantize_q6, split_q8, to_bf16};
+use crate::model::tensors::Tensors;
 
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
@@ -43,6 +44,17 @@ const MARGIN: f32 = 2.5;
 /// Blocks that `mix` has more, for the cores that it leaves free, and the bytes that they fetch.
 const FREE: usize = 16;
 const AHEAD: usize = 4 << 20;
+
+/// How the mixers' first and last matrices are loaded.
+#[derive(Clone)]
+pub enum Mixers {
+    /// Q8_0 from the GGUF.
+    Eight,
+    /// Quantized to 6 bits from the GGUF's Q8_0 at load time.
+    Six,
+    /// Pre-packed 6-bit planes (`blk.{l}.{input,output}.{low,high,scale}`) from a safetensors file.
+    File(Rc<Tensors>),
+}
 
 /// A mixer's first or last matrix: Q8_0 (`[q, scale]`) or 6-bit planes (`[low, high, scale]`, see `quantize_q6`).
 pub enum Dense {
@@ -224,6 +236,8 @@ pub struct Engine<'a> {
     pub small: bool,
     /// are the mixers' first and last matrices in 6 bits?
     pub six: bool,
+    /// pre-packed 6-bit mixer planes if loaded from `--mixers-file`, kept for CPU reference checks
+    pub mixers_file: Option<Rc<Tensors>>,
     /// old keys and values in RAM, if the context may get longer than the card has room for
     pub far: Option<Far>,
     /// the head in 4 bits, if the drafter has it: finds the candidates that the int8 rows then judge
@@ -372,7 +386,7 @@ struct Loader<'a> {
     gpu: &'a Gpu,
     m: &'a Model,
     context: usize,
-    six: bool,
+    mixers: &'a Mixers,
 }
 
 impl Loader<'_> {
@@ -395,19 +409,33 @@ impl Loader<'_> {
         s.resize(s.len() + zeros * ts[0].ne[0] / 16, 0);
         Ok([self.gpu.upload(&q)?, self.gpu.upload(&s)?])
     }
-    /// A mixer's first or last matrix: Q8_0, or packed directly into 6-bit planes without uploading the 8-bit copy.
-    fn mixer_matrix(&self, ts: &[&Tensor]) -> Result<Dense> {
-        if !self.six {
-            return Ok(Dense::Eight(self.q8(ts, 0)?));
+    /// A mixer's first or last matrix: Q8_0, packed into 6-bit planes from Q8_0, or uploaded directly from a pre-packed 6-bit safetensors file.
+    fn mixer_matrix(&self, l: usize, which: &str, ts: &[&Tensor]) -> Result<Dense> {
+        match self.mixers {
+            Mixers::Eight => Ok(Dense::Eight(self.q8(ts, 0)?)),
+            Mixers::Six => {
+                let mut v = vec![];
+                for t in ts {
+                    let mut rows = vec![0f32; t.ne[0] * t.rows()];
+                    rows.par_chunks_exact_mut(t.ne[0]).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
+                    v.extend(rows);
+                }
+                let [low, high, scales] = quantize_q6(&v);
+                Ok(Dense::Six([self.gpu.upload(&low)?, self.gpu.upload(&high)?, self.gpu.upload(&scales)?]))
+            }
+            Mixers::File(file) => {
+                let values: usize = ts.iter().map(|t| t.ne[0] * t.rows()).sum();
+                let low = file.bytes(&format!("blk.{l}.{which}.low"), "U8")?;
+                let high = file.bytes(&format!("blk.{l}.{which}.high"), "U8")?;
+                let scale = file.bytes(&format!("blk.{l}.{which}.scale"), "F16")?;
+                ensure!(
+                    low.len() == values / 2 && high.len() == values / 4 && scale.len() == values / 16,
+                    "blk.{l}.{which}: sizes ({}, {}, {}) do not match {values} values",
+                    low.len(), high.len(), scale.len()
+                );
+                Ok(Dense::Six([self.gpu.upload(low)?, self.gpu.upload(high)?, self.gpu.upload(scale)?]))
+            }
         }
-        let mut v = vec![];
-        for t in ts {
-            let mut rows = vec![0f32; t.ne[0] * t.rows()];
-            rows.par_chunks_exact_mut(t.ne[0]).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
-            v.extend(rows);
-        }
-        let [low, high, scales] = quantize_q6(&v);
-        Ok(Dense::Six([self.gpu.upload(&low)?, self.gpu.upload(&high)?, self.gpu.upload(&scales)?]))
     }
     /// Rows of several matrices as f16, for long passes: a tile of kernels/tile.rs after the other, and larger by its gain.
     fn halves(&self, ts: &[&Tensor]) -> Result<Buffer> {
@@ -468,8 +496,8 @@ impl Loader<'_> {
         };
         let mixer = if self.m.layers[l] == Kind::Attention {
             Mixer::Attention {
-                input: self.mixer_matrix(&[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?])?,
-                output: self.mixer_matrix(&[t("attn_output.weight")?])?,
+                input: self.mixer_matrix(l, "input", &[t("attn_q.weight")?, t("attn_k.weight")?, t("attn_v.weight")?])?,
+                output: self.mixer_matrix(l, "output", &[t("attn_output.weight")?])?,
                 index: self.bf16(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
                 index_long: self.halves(&[t("indexer.q_proj.weight")?, t("indexer.k_proj.weight")?])?,
                 norms: [
@@ -487,8 +515,8 @@ impl Loader<'_> {
         } else {
             let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], GATE_ROWS - 2 * NVH)?;
             Mixer::Recurrent {
-                input: self.mixer_matrix(&[t("attn_qkv_gate.weight")?])?,
-                output: self.mixer_matrix(&[t("ssm_out.weight")?])?,
+                input: self.mixer_matrix(l, "input", &[t("attn_qkv_gate.weight")?])?,
+                output: self.mixer_matrix(l, "output", &[t("ssm_out.weight")?])?,
                 rest: [
                     gq,
                     gs,
@@ -530,13 +558,14 @@ impl Loader<'_> {
 
 impl<'a> Engine<'a> {
     /// `small`: keys and values in int8, which take half the memory and round.
-    /// `six`: pack the mixers' first and last matrices directly into 6 bits without loading their 8-bit copy.
-    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize, small: bool, six: bool) -> Result<Self> {
+    /// `mixers`: load the mixers' first and last matrices in 8 bits, 6 bits from Q8_0, or pre-packed 6-bit planes from a file.
+    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize, small: bool, mixers: Mixers) -> Result<Self> {
         ensure!(!cfg!(feature = "flash"), "the kernels cannot run Qwen3.8-Flash-Next yet");
         let context = context.next_multiple_of(POOL);
         let (k, long) = kernels(&gpu, small)?;
         let long = (long, read::Work::new(&gpu, context, keep, most)?);
-        let load = Loader { gpu: &gpu, m, context, six };
+        let six = !matches!(mixers, Mixers::Eight);
+        let load = Loader { gpu: &gpu, m, context, mixers: &mixers };
         let t = |name: &str| m.gguf.tensor(name);
         let ple = |name: &str| m.layer(m.ngram_layer, &format!("ple_{name}.weight"));
         let mut layers = vec![];
@@ -600,7 +629,8 @@ impl<'a> Engine<'a> {
         };
         // `lay_out` gives it memory
         let kv = gpu.alloc(4)?.into();
-        Ok(Self { kv, small, six, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
+        Ok(Self { kv, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
