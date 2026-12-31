@@ -13,6 +13,15 @@ use crate::dense::bf16_rows;
 use crate::shape::{DOWN_ROWS, FF, N, NEXP as EXPERTS, PLAN, TOPK, WIDE};
 use crate::volta::*;
 
+/// IQ4_XS in place of a number of bits. low: 32 codes of 4 bits in their order, the two highest bits of each in the other's place;
+/// scale: the group's as i8; top: the f16 scale of 256 values.
+///
+/// A code stands for one of 16 values. `permute` finds one of 8, and with a code of 8 more the sign of the one it would have been. In the
+/// codes' new order the two that share a place have the same sign, so one table's sign is known where the other one's value is wanted,
+/// and is taken off again: LEVELS[1] has what is left. A code's top bit says which table has it.
+const LEVELS: [[u32; 2]; 2] = [[0xbfad_9881, 0x2619_0d01], [0x0915_2230, 0x7159_4535]];
+pub const IQ4: usize = 14;
+
 /// Rows of gate_up a warp holds at once.
 const ROWS: usize = 2;
 
@@ -96,6 +105,13 @@ fn unpack<const BITS: usize>(p: Packed) -> Group {
         let Packed { low, high, scale: s, top } = p;
         let mut q = [0; 8];
         let mut i = 0;
+        while BITS == IQ4 && i < 8 {
+            let codes = low[i / 2];
+            let other = codes ^ 0x8888_8888;
+            let of = |c: u32, table: [u32; 2]| permute(table[0], table[1], if i % 2 == 0 { c } else { c >> 16 });
+            q[i] = of(codes, LEVELS[0]) ^ of(other, LEVELS[1]);
+            i += 1;
+        }
         while i < 8 {
             // values 4i .. 4i + 4: the low 4 bits, then those above
             q[i] = low[i % 4] >> (i / 4 * 4) & 0x0f0f_0f0f
@@ -110,6 +126,8 @@ fn unpack<const BITS: usize>(p: Packed) -> Group {
         if BITS == 6 {
             let d = half(top);
             Group { q, scale: [d * a as i8 as f32, d * b as i8 as f32], min: 0.0 }
+        } else if BITS == IQ4 {
+            Group { q, scale: [half(top) * a as i8 as f32; 2], min: 0.0 }
         } else {
             let d = half(top) * a as f32;
             Group { q, scale: [d, d], min: half(top >> 16) * b as f32 }
@@ -160,6 +178,8 @@ unsafe fn dot_group<const BITS: usize>(w: Group, x: Input, g: usize) -> f32 {
         }
         let sum = if BITS == 6 {
             fma(w.scale[0], (p - 32 * sa) as f32, w.scale[1] * (q - 32 * sb) as f32)
+        } else if BITS == IQ4 {
+            w.scale[0] * (p + q) as f32
         } else {
             fma(w.scale[0], (p + q) as f32, -w.min * (sa + sb) as f32)
         };
@@ -531,7 +551,7 @@ unsafe fn down<const BITS: usize, const T: usize>(
 }
 
 macro_rules! kernels {
-    ($($t:literal: $route:ident $gu4:ident $gu5:ident $down5:ident $down6:ident;)*) => {$(
+    ($($t:literal: $route:ident $gu4:ident $gu5:ident $gu6:ident $gu14:ident $down4:ident $down5:ident $down6:ident;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $route(
             router: *const u32, shared_q: *const u32, shared_s: *const u16, x: *const f32, xq: *const i8, xs: *const f32,
@@ -541,16 +561,19 @@ macro_rules! kernels {
         }
         kernels!(gate_up $gu4, 4, $t);
         kernels!(gate_up $gu5, 5, $t);
+        kernels!(gate_up $gu6, 6, $t);
+        kernels!(gate_up $gu14, IQ4, $t);
+        kernels!(down $down4, 4, $t);
         kernels!(down $down5, 5, $t);
         kernels!(down $down6, 6, $t);
     )*};
-    (gate_up $name:ident, $bits:literal, $t:literal) => {
+    (gate_up $name:ident, $bits:expr, $t:literal) => {
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             low: *const u32, high: *const u32, scale: *const u16, top: *const u32,
             xq: *const i8, xs: *const f32, shared_h: *const f32, h: *mut i8, hs: *mut f32, plan: *const i32,
         ) {
-            unsafe { gate_up::<$bits, ROWS, $t>(Weights { low, high, scale, top }, xq, xs, shared_h, h, hs, plan.cast()) }
+            unsafe { gate_up::<{ $bits }, ROWS, $t>(Weights { low, high, scale, top }, xq, xs, shared_h, h, hs, plan.cast()) }
         }
     };
     (down $name:ident, $bits:literal, $t:literal) => {
@@ -565,13 +588,13 @@ macro_rules! kernels {
 }
 #[cfg(not(feature = "flash"))]
 kernels! {
-    1: route_1 gate_up_4_1 gate_up_5_1 down_5_1 down_6_1;
-    2: route_2 gate_up_4_2 gate_up_5_2 down_5_2 down_6_2;
-    3: route_3 gate_up_4_3 gate_up_5_3 down_5_3 down_6_3;
-    4: route_4 gate_up_4_4 gate_up_5_4 down_5_4 down_6_4;
-    5: route_5 gate_up_4_5 gate_up_5_5 down_5_5 down_6_5;
-    6: route_6 gate_up_4_6 gate_up_5_6 down_5_6 down_6_6;
-    7: route_7 gate_up_4_7 gate_up_5_7 down_5_7 down_6_7;
-    8: route_8 gate_up_4_8 gate_up_5_8 down_5_8 down_6_8;
-    16: route_16 gate_up_4_16 gate_up_5_16 down_5_16 down_6_16;
+    1: route_1 gate_up_4_1 gate_up_5_1 gate_up_6_1 gate_up_14_1 down_4_1 down_5_1 down_6_1;
+    2: route_2 gate_up_4_2 gate_up_5_2 gate_up_6_2 gate_up_14_2 down_4_2 down_5_2 down_6_2;
+    3: route_3 gate_up_4_3 gate_up_5_3 gate_up_6_3 gate_up_14_3 down_4_3 down_5_3 down_6_3;
+    4: route_4 gate_up_4_4 gate_up_5_4 gate_up_6_4 gate_up_14_4 down_4_4 down_5_4 down_6_4;
+    5: route_5 gate_up_4_5 gate_up_5_5 gate_up_6_5 gate_up_14_5 down_4_5 down_5_5 down_6_5;
+    6: route_6 gate_up_4_6 gate_up_5_6 gate_up_6_6 gate_up_14_6 down_4_6 down_5_6 down_6_6;
+    7: route_7 gate_up_4_7 gate_up_5_7 gate_up_6_7 gate_up_14_7 down_4_7 down_5_7 down_6_7;
+    8: route_8 gate_up_4_8 gate_up_5_8 gate_up_6_8 gate_up_14_8 down_4_8 down_5_8 down_6_8;
+    16: route_16 gate_up_4_16 gate_up_5_16 gate_up_6_16 gate_up_14_16 down_4_16 down_5_16 down_6_16;
 }

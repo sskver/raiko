@@ -104,6 +104,14 @@ pub unsafe fn store_if(yes: bool, p: *mut f32, v: f32) {
     }
 }
 
+/// For each of the 4 lowest hex digits of `which` a byte: number 0 to 7 of a and then b. If the digit is 8 more, 8 copies of that
+/// byte's highest bit.
+#[inline(always)]
+pub fn permute(a: u32, b: u32, which: u32) -> u32 {
+    let v: u32;
+    unsafe { asm!("prmt.b32 {}, {}, {}, {};", out(reg32) v, in(reg32) a, in(reg32) b, in(reg32) which, options(pure, nomem, nostack)) };
+    v
+}
 /// Four signed bytes . four signed bytes, plus c.
 #[inline(always)]
 pub fn dot4(a: u32, b: u32, c: i32) -> i32 {

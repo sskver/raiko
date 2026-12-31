@@ -139,9 +139,58 @@ pub struct Planes {
     pub top: Vec<u8>,
 }
 
+/// An experiment: blocks of any type as Q6_K ones, to see how good a model is before there are kernels for it. Each 16 values get the
+/// scale of 64 steps that loses least.
+pub fn as_q6(ty: Type, data: &[u8]) -> Result<Vec<u8>> {
+    let size = ty.bytes(256)?;
+    let mut out = vec![0u8; data.len() / size * 210];
+    data.par_chunks_exact(size).zip(out.par_chunks_exact_mut(210)).for_each(|(s, out)| {
+        let mut v = [0f32; 256];
+        ty.decode(s, &mut v);
+        let most = |v: &[f32]| v.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let k = half::f16::from_f32(most(&v) / 31.0 / 100.0);
+        out[208..].copy_from_slice(&k.to_le_bytes());
+        let k = k.to_f32();
+        for (g, v) in v.chunks_exact(16).enumerate() {
+            let first = if k > 0.0 { (most(v) / 32.0 / k).floor().max(1.0) } else { 1.0 };
+            let to = |v: f32, s: f32| if k > 0.0 { (v / (k * s)).round().clamp(-32.0, 31.0) } else { 0.0 };
+            let lost = |s: f32| v.iter().map(|v| (v - to(*v, s) * s * k).powi(2)).sum::<f32>();
+            let best = (0..16).map(|i| first + i as f32).filter(|s| *s <= 127.0).min_by(|a, b| lost(*a).total_cmp(&lost(*b))).unwrap_or(127.0);
+            out[192 + g] = best as i8 as u8;
+            for (i, v) in v.iter().enumerate() {
+                let i = g * 16 + i;
+                let (half, i7, q) = (i / 128, i % 128, (to(*v, best) + 32.0) as u8);
+                out[half * 64 + i7 % 64] |= (q & 15) << (i7 / 64 * 4);
+                out[128 + half * 32 + i7 % 32] |= (q >> 4) << (i7 / 32 * 2);
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// IQ4_XS as `IQ4` in kernels/experts.rs takes it.
+fn planes_iq4(data: &[u8]) -> Planes {
+    let blocks = data.len() / 136;
+    let mut p = Planes { bits: 14, low: vec![0; blocks * 128], high: vec![0; 4], scale: vec![0; blocks * 16], top: vec![0; blocks * 4] };
+    data.par_chunks_exact(136).zip(p.low.par_chunks_exact_mut(128)).zip(p.scale.par_chunks_exact_mut(16).zip(p.top.par_chunks_exact_mut(4))).for_each(|((s, low), (scale, top))| {
+        top[..2].copy_from_slice(&s[..2]);
+        for g in 0..8 {
+            let of = (s[4 + g / 2] >> (g % 2 * 4) & 15) as i32 | ((s[2 + g / 4] >> (g % 4 * 2) & 3) as i32) << 4;
+            scale[g * 2] = (of - 32) as i8 as u8;
+            for i in 0..32 {
+                let c = s[8 + g * 16 + i % 16] >> (i / 16 * 4) & 15;
+                let c = c & 3 | (c >> 3 & 1) << 2 | (c >> 2 & 1) << 3;
+                low[g * 16 + i / 2] |= c << (i % 2 * 4);
+            }
+        }
+    });
+    p
+}
+
 /// Repacks Q4_K, Q5_K or Q6_K blocks.
 pub fn planes(ty: Type, data: &[u8]) -> Result<Planes> {
     let bits = match ty {
+        Type::IQ4_XS => return Ok(planes_iq4(data)),
         Type::Q4_K => 4,
         Type::Q5_K => 5,
         Type::Q6_K => 6,
@@ -217,6 +266,28 @@ pub fn to_bf16(data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iq4_as_six_bits() {
+        // blocks as a model has them: codes from a bell curve, all scales
+        let mut seed = 7u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as f32 / 256.0 };
+        let mut blocks = vec![];
+        for _ in 0..64 {
+            let mut b = vec![0u8; 136];
+            b[..2].copy_from_slice(&half::f16::from_f32(1e-4).to_le_bytes());
+            (2..8).for_each(|i| b[i] = (next() * 256.0) as u8);
+            (8..136).for_each(|i| b[i] = (0..2).fold(0, |all, _| all << 4 | ((0..4).map(|_| next()).sum::<f32>() * 4.0) as u8));
+            blocks.extend(b);
+        }
+        let (mut want, mut got) = (vec![0f32; 64 * 256], vec![0f32; 64 * 256]);
+        Type::IQ4_XS.decode(&blocks, &mut want);
+        Type::Q6_K.decode(&as_q6(Type::IQ4_XS, &blocks).unwrap(), &mut got);
+        let rms = |v: &mut dyn Iterator<Item = f32>| v.map(|v| v * v).sum::<f32>().sqrt();
+        let off = rms(&mut want.iter().zip(&got).map(|(a, b)| a - b)) / rms(&mut want.iter().copied());
+        println!("off by {off:.4}");
+        assert!(off < 0.03, "off by {off}");
+    }
 
     #[test]
     fn four_bits_go_where_the_kernel_looks() {

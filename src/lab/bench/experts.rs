@@ -132,8 +132,11 @@ pub fn run(gpu: &Gpu, layers: &Loaded, module: &Module) -> Result<()> {
     println!("experts, 1 to {MAXT} tokens: route + gate and up + down = all");
     let mut errors = (0f32, 0f32);
     let mut lines = vec![];
-    for bits in [(4, 5), (4, 6), (5, 6)] {
+    for bits in [(4, 5), (4, 6), (5, 6), (14, 4)] {
         let set: Vec<&Layer> = layers.iter().filter(|l| l.bits == bits).collect();
+        if set.is_empty() {
+            continue;
+        }
         let mut line = format!("  Q{} Q{}", bits.0, bits.1);
         for t in 1..=MAXT {
             let route = module.kernel(&format!("route_{t}"))?;

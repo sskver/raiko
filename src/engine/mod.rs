@@ -26,7 +26,7 @@ use crate::model::*;
 use crate::model::dspine::{READS, STATES, TAPS};
 use crate::model::gguf::Tensor;
 use crate::model::image::{PATCH, Site, Views, turns};
-use crate::model::pack::{Planes, planes, quantize_q6, split_q8, to_bf16};
+use crate::model::pack::{Planes, as_q6, planes, quantize_q6, quantize_q8, split_q8, to_bf16};
 use crate::model::tensors::Tensors;
 use crate::serve::look;
 
@@ -138,8 +138,8 @@ pub struct Sized {
     mix: Kernel,
     recurrent: Kernel,
     route: Kernel,
-    gate_up: [Kernel; 2],
-    down: [Kernel; 2],
+    gate_up: [Kernel; 3],
+    down: [Kernel; 3],
 }
 
 pub struct Kernels {
@@ -294,8 +294,8 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
             mix: small.kernel(&format!("mix_{}", t.min(MAXT)))?,
             recurrent: large.kernel(&format!("recurrent_{}", t.min(MAXT)))?,
             route: k("route")?,
-            gate_up: [k("gate_up_4")?, k("gate_up_5")?],
-            down: [k("down_5")?, k("down_6")?],
+            gate_up: [k("gate_up_4")?, k("gate_up_5")?, k("gate_up_6")?],
+            down: [k("down_4")?, k("down_5")?, k("down_6")?],
         };
         s.mix.prefer_shared()?;
         Ok(s)
@@ -410,8 +410,13 @@ impl Loader<'_> {
     fn q8(&self, ts: &[&Tensor], zeros: usize) -> Result<[Buffer; 2]> {
         let (mut q, mut s) = (vec![], vec![]);
         for t in ts {
-            ensure!(t.ty == crate::model::quant::Type::Q8_0, "{} is {:?}, raiko needs Q8_0", t.name, t.ty);
-            let [a, b] = split_q8(self.data(t));
+            let [a, b] = if t.ty == crate::model::quant::Type::Q8_0 {
+                split_q8(self.data(t))
+            } else {
+                let mut v = vec![0f32; t.ne[0] * t.rows()];
+                v.par_chunks_exact_mut(t.ne[0]).enumerate().for_each(|(r, row)| self.m.gguf.row(t, r, row));
+                quantize_q8(&v)
+            };
             q.extend(a);
             s.extend(b);
         }
@@ -558,10 +563,10 @@ impl Loader<'_> {
             router_long: self.halves(&[t("ffn_gate_inp.weight")?, t("ffn_gate_inp_shexp.weight")?])?,
             shared_gate_up: self.q8(&[t("ffn_gate_shexp.weight")?, t("ffn_up_shexp.weight")?], 0)?,
             shared_down: self.q8(&[t("ffn_down_shexp.weight")?], 0)?,
-            gate_up: self.planes(&planes(gate.ty, &both)?)?,
+            gate_up: self.planes(&if gate.ty == crate::model::quant::Type::IQ4_XS { planes(crate::model::quant::Type::Q6_K, &as_q6(gate.ty, &both)?)? } else { planes(gate.ty, &both)? })?,
             down: self.planes(&planes(down.ty, self.data(down))?)?,
         };
-        ensure!(matches!((layer.gate_up.1, layer.down.1), (4 | 5, 5 | 6)), "layer {l}: no kernels for its expert formats");
+        ensure!(matches!((layer.gate_up.1, layer.down.1), (4..=6, 4..=6)), "layer {l}: no kernels for its expert formats");
         Ok(layer)
     }
 }
@@ -1101,7 +1106,7 @@ impl<'a> Engine<'a> {
             let args = [ptr(&l.gate_up.0), [&s.xq, &s.xs, &s.shared_h, &s.h, &s.hs, &s.plan].map(|b| b.ptr).to_vec()].concat();
             k.gate_up[l.gate_up.1 - 4].launch((t * TOPK * 16).min(320), (256, 1), t * (N * 5 / 4 + 256), &args)?;
             let args = [ptr(&l.down.0), ptr(&l.shared_down), [&s.h, &s.hs, &s.weight, &s.plan, &s.last].map(|b| b.ptr).to_vec()].concat();
-            k.down[l.down.1 - 5].launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 5 / 4 + 4), &args)
+            k.down[l.down.1 - 4].launch(N.div_ceil(DOWN_ROWS), (DOWN_ROWS as u32 * 16, 1), t * (TOPK + 1) * (FF * 5 / 4 + 4), &args)
         }
     }
 
