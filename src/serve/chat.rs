@@ -793,8 +793,17 @@ fn types(schema: &Value) -> Option<HashSet<&str>> {
 /// The model writes all values as text. What a text like 12 means, the tool's schema says.
 fn typed(value: &str, schema: &Value) -> Value {
     let text = || Value::String(value.to_string());
+    let types = types(schema);
+    let wants = |kind: &str| types.as_ref().is_some_and(|t| t.contains(kind) && !t.contains("string"));
+    // it often writes these as Python does
+    match value.trim() {
+        "True" if wants("boolean") => return true.into(),
+        "False" if wants("boolean") => return false.into(),
+        "None" if wants("null") => return Value::Null,
+        _ => {}
+    }
     let Ok(v) = serde_json::from_str::<Value>(value) else { return text() };
-    let Some(types) = types(schema) else { return v };
+    let Some(types) = types else { return v };
     let fits = match &v {
         Value::Null => types.contains("null"),
         Value::Bool(_) => types.contains("boolean"),
@@ -952,6 +961,18 @@ mod tests {
             Event::Call(Call { id: "toolu_x_1".into(), name: "f".into(), input }),
             Event::Broken("<tool_call>\nnonsense</tool_call>".into()),
         ]);
+    }
+
+    #[test]
+    fn knows_what_python_calls_true() {
+        let of = |t: Value| json!({"type": t});
+        assert_eq!(["True", "False", "true", "\nTrue"].map(|v| typed(v, &of(json!("boolean")))), [true, false, true, true].map(Value::from));
+        assert_eq!(typed("None", &of(json!(["integer", "null"]))), Value::Null);
+        // where a text may come, it is one
+        for (value, t) in [("True", json!("string")), ("True", json!(["boolean", "string"])), ("None", json!(["string", "null"])), ("None", json!("boolean"))] {
+            assert_eq!(typed(value, &of(t)), value);
+        }
+        assert_eq!(typed("True", &json!({})), "True");
     }
 
     #[test]
