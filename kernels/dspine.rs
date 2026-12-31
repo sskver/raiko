@@ -140,17 +140,21 @@ pub unsafe extern "ptx-kernel" fn spine_context(base: *const f32, six: *const f3
     }
 }
 
-/// Queries or keys, `heads` a row and `step` values apart, `stride` from row to row: normed by 1 + gamma, turned by the row's position, and scaled
-/// by 1 + scale if there is one. rope: [ROWS][cosines, sines]. Grid ROWS * heads, block 256.
+/// The queries, then the keys, of rows `stride` apart: normed by 1 + gamma, turned by the row's position, and the queries scaled by
+/// 1 + scale. In a row, the queries are 2 HD apart, and the keys come after them. rope: [ROWS][cosines, sines].
+/// Grid ROWS * (NQH + NKV), block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_turn(
-    x: *const f32, gamma: *const f32, scale: *const f32, rope: *const f32, y: *mut f32, heads: u32, step: u32, stride: u32,
+    x: *const f32, q_gamma: *const f32, k_gamma: *const f32, scale: *const f32, rope: *const f32, q: *mut f32, k: *mut f32, stride: u32,
 ) {
     unsafe {
-        core::hint::assert_unchecked(heads > 0);
         let (t, at, sm) = (thread(), block(), shared());
-        let (row, head) = (at / heads as usize, at % heads as usize);
-        let v = load_f32(x.add(row * stride as usize + head * step as usize + t));
+        let asks = at < ROWS * NQH;
+        let (row, head) = if asks { (at / NQH, at % NQH) } else { ((at - ROWS * NQH) / NKV, (at - ROWS * NQH) % NKV) };
+        let from = if asks { head * 2 * HD } else { (2 * NQH + head) * HD };
+        let gamma = if asks { q_gamma } else { k_gamma };
+        let y = if asks { q.add(at * HD) } else { k.add((at - ROWS * NQH) * HD) };
+        let v = load_f32(x.add(row * stride as usize + from + t));
         let r = inverse_sqrt(fma(whole_block(sm, lane_sum(v * v, 32), |a, b| a + b), 1.0 / HD as f32, 1e-6));
         let v = v * r * (1.0 + load_f32(gamma.add(t)));
         put_f32(sm + 32 + t * 4, v);
@@ -161,7 +165,7 @@ pub unsafe extern "ptx-kernel" fn spine_turn(
         let (cos, sin) = (load_f32(rope.add(row * NROT + pair)), load_f32(rope.add(row * NROT + PAIRS + pair)));
         let turned = if t < PAIRS { a * cos - b * sin } else { b * cos + a * sin };
         let v = if t < NROT { turned } else { v };
-        store_if(true, y.add(at * HD + t), if scale.is_null() { v } else { v * (1.0 + load_f32(scale.add(head * HD + t))) });
+        store_if(true, y.add(t), if asks { v * (1.0 + load_f32(scale.add(head * HD + t))) } else { v });
     }
 }
 
@@ -370,6 +374,26 @@ pub unsafe extern "ptx-kernel" fn spine_gate_q(x: *const f32, step: u32, half: u
         let gate = x.add(at / half * step as usize + at % half);
         let v = silu(load_f32(gate));
         store_quantized(if up == 0 { v } else { v * load_f32(gate.add(half)) }, xq, xs, at);
+    }
+}
+/// The model's last hidden states, a row from each of six places, to `six`, and its last three inputs of two layers as int8. A block does
+/// 256 values. Grid 12 N / 256, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_seen(
+    h0: *const f32, h1: *const f32, h2: *const f32, h3: *const f32, h4: *const f32, h5: *const f32,
+    a0: *const f32, a1: *const f32, a2: *const f32, b0: *const f32, b1: *const f32, b2: *const f32,
+    six: *mut f32, aq: *mut i8, a_s: *mut f32, bq: *mut i8, bs: *mut f32,
+) {
+    unsafe {
+        let (row, c) = (block() / (N / 256), block() % (N / 256) * 256 + thread());
+        let from = match row { 0 => h0, 1 => h1, 2 => h2, 3 => h3, 4 => h4, 5 => h5, 6 => a0, 7 => a1, 8 => a2, 9 => b0, 10 => b1, _ => b2 };
+        let v = load_f32(from.add(c));
+        if row < 6 {
+            store_if(true, six.add(row * N + c), v);
+        } else {
+            let (xq, xs) = if row < 9 { (aq, a_s) } else { (bq, bs) };
+            store_quantized(v, xq, xs, (row - 6) % 3 * N + c);
+        }
     }
 }
 /// x + by y as int8, or x alone without y. Grid n / 256, block 256.
