@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../barriers.rs"]
+mod barriers;
 mod engine;
 mod lab;
 mod model;

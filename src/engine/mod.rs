@@ -2,7 +2,6 @@
 
 pub mod cache;
 pub mod copy;
-#[cfg(not(feature = "flash"))]
 pub mod eye;
 pub mod far;
 #[cfg(feature = "flash")]

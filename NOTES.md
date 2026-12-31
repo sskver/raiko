@@ -13,7 +13,7 @@ What bit us, so that it does not again. The numbers behind each are in LAB.md.
 - **Shared memory: 48 KB a block at most, if two are to fit a core.** A jump between 7 and 8 tokens is the sign.
 - **No spills.** `ptxas -v` tells. `hidden()` keeps the compiler from holding every address in a register.
 - **Load a thing once.** Weights once for all tokens, inputs once for all rows a warp has, a job's picks all together.
-- **No `if` around barriers either.** When threads of a warp take both ways (e.g. a task whose `count` is not a multiple of 8), LLVM can copy `bar.sync` or `bar.arrive` into both branches and the block hangs; check the `bar.*` count in the PTX.
+- **No `if` around barriers either.** When threads of a warp take both ways (e.g. a task whose `count` is not a multiple of 8), LLVM can copy `bar.sync` or `bar.arrive` into both branches and the block hangs; `barriers.rs` looks for that in every build, which fails then.
 - **Keep the order of sums**, or a token's result depends on what else is in the pass, and taking drafts back breaks.
 
 ## Before believing a number
