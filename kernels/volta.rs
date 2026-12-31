@@ -438,17 +438,17 @@ pub unsafe fn wait_for_others(counter: *const u32, n: u32) {
     }
     barrier();
 }
-/// True in one block only, the last of all the launch's to get here; what the others wrote before is then visible.
+/// True in one block only, the last to get here of the `of` that do; what the others wrote before is then visible.
 /// `counter` starts at zero and is back at zero after.
 #[inline(always)]
-pub unsafe fn last_block(counter: *mut u32, flag: usize) -> bool {
+pub unsafe fn last_block(counter: *mut u32, flag: usize, of: usize) -> bool {
     barrier();
     if hidden(thread()) == 0 {
         unsafe {
             let old: u32;
             asm!("membar.gl;", "atom.global.inc.u32 {}, [{}], {};", "membar.gl;",
-                out(reg32) old, in(reg64) counter, in(reg32) blocks() as u32 - 1, options(nostack));
-            put(flag, (old == blocks() as u32 - 1) as u32);
+                out(reg32) old, in(reg64) counter, in(reg32) of as u32 - 1, options(nostack));
+            put(flag, (old == of as u32 - 1) as u32);
         }
     }
     barrier();

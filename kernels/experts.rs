@@ -290,13 +290,16 @@ unsafe fn route<const T: usize>(
                 store_if(lane == 0, shared_h.add(k * FF + row), gate * sigmoid(gate) * up);
                 k += 1;
             }
+            // the picks need none of it: the last of the router's blocks makes them meanwhile
+            stamp(4);
+            return;
         }
         stamp(4);
         // the experts somebody wants, a bit each
         let wanted = sm + 16;
         let ids = wanted + EXPERTS / 8; // [T * TOPK]
         put_if(t < EXPERTS / 32, wanted + t % (EXPERTS / 32) * 4, 0);
-        if !last_block(counter, sm) {
+        if !last_block(counter, sm, ROUTER) {
             return;
         }
 

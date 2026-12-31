@@ -56,7 +56,7 @@ unsafe fn find<const PAIRS: bool>(
         let n = next_global_if(waits, state.add(5)) as usize;
         store_int_if(waits, late.add(if waits { n * 2 } else { 0 }) as *mut i32, i as i32);
         store_int_if(waits, late.add(if waits { n * 2 + 1 } else { 0 }) as *mut i32, entry as i32);
-        if !last_block(state.add(6), cut) {
+        if !last_block(state.add(6), cut, blocks()) {
             return;
         }
 
