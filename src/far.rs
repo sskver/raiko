@@ -200,6 +200,14 @@ impl Far {
         let stages = (rows.len() * self.slots / done.max(1)).min(rows.len());
         let whole = t > WIDE && t >= self.whole_from && done >= self.slots && stages > 0;
         ensure!(!self.full() || t > WIDE || t * self.keep <= self.slots, "{} slots, and {t} tokens may want {} blocks", self.slots, t * self.keep);
+        if !self.saved.is_multiple_of(EACH) {
+            // a snapshot may have taken the last chunk for itself since then, and the conversation got another
+            let i = self.saved / EACH;
+            let want = &tokens[i * EACH * POOL..self.saved * POOL];
+            let (chunk, known) = self.shelf.borrow_mut().chunk(i, want)?;
+            ensure!(known == want.len(), "the shelf has lost {} tokens of chunk {i}", want.len() - known);
+            self.move_to(i, &chunk)?;
+        }
         if done >= self.saved + if whole { 1 } else { BATCH } {
             for i in self.saved / EACH..done.div_ceil(EACH) {
                 let want = &tokens[i * EACH * POOL..done.min((i + 1) * EACH) * POOL];
