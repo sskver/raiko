@@ -69,8 +69,8 @@ pub struct Far {
     /// where the conversation's chunks are, and the same for the kernels
     at: Vec<u64>,
     addresses: Buffer,
-    /// blocks from the start that are in RAM, or will be before anything launched later runs
-    saved: usize,
+    /// blocks from the start that are in RAM, or will be before anything launched later runs. All others are in their `place`
+    pub saved: usize,
     /// one more than the highest block ever written: undone drafts have overwritten what was in the ring before
     top: usize,
     launch: Cell<u32>,
