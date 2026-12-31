@@ -254,6 +254,76 @@ NInfer Volta (github.com/azg-dev/ninfer-volta, Apache 2.0) runs this model on th
 5,078 at 60K, with its memory at 1053 MHz, not 877, and weights in NVFP4. Its recurrent state takes 1.45 ms for 4096
 tokens, half of ours: 64 tokens at a time on the tensor cores. Nothing of it was measured here.
 
+## Short prompts (kernels/few.rs, `raiko lab -k few`)
+
+Answers of tools have 100 to 500 tokens, and a long pass took some 140 ms however few it had. Two reasons:
+
+- **Narrow matrices were 2 to 6 GPU blocks for 80 cores.** The hyper-connections' down matrix (8192 -> 256) took 46 of 158 ms with 128 tokens. Blocks for 16
+  tokens in place of 192: 0.50 -> 0.32 ms a launch.
+- **tile.rs loads inputs for 192 tokens**, also where an expert has 4, and only a third of its warps unpack weights.
+
+few.rs takes 16 or 32 tokens a block, loads only inputs that are there, and more warps unpack, in groups that take turns. Same bits in all 168 comparisons.
+
+| ms a launch | tile.rs | few.rs |
+|---|---|---|
+| mix down, 128 / 512 tokens | 0.50 / 0.51 | **0.11 / 0.12** |
+| experts' gate and up, 8 tokens each | 1.70 | **0.92** |
+| experts' down, 8 tokens each | 0.83 | **0.40** |
+| mixer out, 128 tokens | 0.28 | **0.11** |
+
+| tokens read | 48 | 64 | 80 | 104 | 128 | 256 | 512 | 1,024 | 4,096 |
+|---|---|---|---|---|---|---|---|---|---|
+| before, ms | 60 | 79 | 100 | 140 | 153 | 165 | 210 | 287 | 773 |
+| now | **54** | **59** | **63** | **72** | **77** | **101** | **147** | **240** | **759** |
+
+A long pass is worth it from 48 tokens on, before from 104. Prompts in between are cut into other passes than before, so their last bits differ.
+
+## Long contexts: the search, int8, a million tokens
+
+**The search through the index was slow, not RAM** (`raiko lab -k choose`). At 504K tokens it took some 28 ms of a pass of 5 tokens.
+
+- `choose_score` loads a key once for all 4 heads, with the next ones on their way: up to 20 times faster. `choose_best` has 8 scores of a thread on
+  their way at once: 2 times. Together 28 -> 5.6 ms.
+- **`choose_best` ran on one core for each token.** Now up to 16 GPU blocks each find the best 512 of their share, and one finds the best of those. That is exact:
+  what is not among the best of its share is not among the best of all, and of equal ones the first wins in both steps. us a layer, 5 tokens a pass:
+
+| tokens before | 65K | 212K | 504K | 992K |
+|---|---|---|---|---|
+| one block a token | 64 | 209 | 490 | 954 |
+| 4 / 8 / 16 / 16 blocks | **34** | **57** | **73** | **102** |
+
+**Keys and values in int8** (`--kv int8`, kernels/cells.rs): a scale for the 256 values of a head, 528 bytes a token in place of 1,024. First only the rounding
+was built, to see what it costs. KL from the original model, the same texts as in "Against the original model":
+
+| | tokens | f16 | int8 |
+|---|---|---|---|
+| 5 agent steps, 27 to 59K before | 1,978 | 0.0073 | **0.0072** |
+| code and documents | 4,000 | 0.0309 | **0.0305** |
+| 2 Hungarian answers | 901 | 0.0653 | **0.0614** |
+| all: loss | 6,879 | 0.5754 | 0.5756 |
+
+- The kernels then gave the same logits as that build to the last bit, for all 6,879 tokens.
+- DSpine 2 keeps as many drafts: 3.65 tokens a round, 3.66 with f16.
+- It costs some 0.1 ms a pass to unpack, 1%. So `serve` takes f16 if all of the context fits on the card with it.
+- The first tokens of a text have a few very large values, which make the scale coarse for the others: a layer is off by up to 12% there. If the CPU rounds the
+  same way it is 5.5%, with f16 2.9%.
+
+**The same story of up to 600 tokens after a made-up text**, tok/s (from times with one digit, and the int8 texts are other ones):
+
+| tokens before | f16, old search | new kernels | many cores | int8 | on the card, f16 / int8 |
+|---|---|---|---|---|---|
+| 214K | 104 | 128 | 143 | | all |
+| 504K | 67 | 96 | 128 | **158** | 218K / 432K |
+| 990K | 40 | 63 | 109 | **114** | 186K / 371K |
+
+Reading 990,543 tokens takes 421 s with f16 and 359 s with int8. Three words hidden at 2%, 50% and 96% are found, and a fourth that is not there is not made up.
+
+## The drafter: is there more in it?
+
+- **Another temperature for DSpine 2** than the model's 1, 19 texts, 54,712 drafts: 0.6 -2.2%, 0.8 -0.8%, 0.9 -0.2%, 1.1 -0.2%, 1.25 -1.1%. It is calibrated.
+- **Where was the right token** when a round ended at a wrong draft? In the agent steps second or third in 39 to 45%, fourth to 20th in 32 to 37%, not listed in 12 to 13%.
+  If training could save a third of the seconds and thirds, writing would gain 4 to 5%.
+
 ## The recurrent state, 64 tokens at a time (kernels/chunks.rs)
 
 Token after token, each needs the state that the one before leaves. Written out for 64 tokens, the state before them is all

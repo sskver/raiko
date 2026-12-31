@@ -9,12 +9,22 @@ one model and one card means that every kernel is written for exactly these size
 
 - 4 to 8 bit weights from a GGUF, all of them on the card
 - drafts from DSpine 2, and copies of earlier text, that do not change what the model would write
+- up to a million tokens of context: old keys and values live in RAM, and the GPU fetches what attention wants by itself
 - conversations stay in RAM: coming back to one, or changing an old message, only reads what is new
 - anthropic's messages API with streaming, thinking and tools. tool calls arrive while they are written
 - the tokenizer and the prompt format are checked against the model's own code
 
-on real steps of an agent it writes some 280 tokens a second, and it reads a prompt of 60K tokens at some 5,100. [LAB.md](LAB.md) has all
-measurements, and what did not work.
+on real steps of an agent, 28K to 56K tokens in, it writes some 290 tokens a second, and it reads a prompt of 60K tokens at some 5,100. a
+short answer of a tool, 128 tokens, is read in 77 ms. a context can have up to a million tokens:
+
+| tokens before | keys and values | writes a story, tokens a second | |
+|---|---|---|---|
+| 4K | f16 | some 165 | a story is harder to draft than code |
+| 214K | f16 | 143 | all of it on the GPU |
+| 504K | int8 | 158 | 432K of them on the GPU |
+| 990K | int8 | 114 | 371K of them on the GPU. read in 6 minutes, and a new question then takes 4 seconds |
+
+[LAB.md](LAB.md) has all measurements, and what did not work.
 
 ## build
 
