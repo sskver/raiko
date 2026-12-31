@@ -84,6 +84,8 @@ pub struct Reference<'a> {
     pub keep: usize,
     /// keys and values are rounded to int8, as kernels/cells.rs does
     pub small: bool,
+    /// the mixers' first and last matrices are taken in 6 bits, as Engine::use_six packs them. Those already made, by name
+    pub six: Option<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>>>,
     /// inputs of matrices, and the weights that src/engine/flash.rs packs anew, are rounded to int8 where the GPU does it: what is left of the
     /// difference is not from rounding
     pub rounds: bool,
@@ -102,7 +104,7 @@ impl<'a> Reference<'a> {
             Kind::Attention => State::default(),
             Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
+        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, six: None, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
     }
 
     /// The logits after one more token.
@@ -189,6 +191,18 @@ impl<'a> Reference<'a> {
     }
     fn rounded(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
         self.rounded_rows(t, 0, t.rows(), x, false)
+    }
+    /// `rounded`, or what `six` says.
+    fn mixers(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
+        let Some(six) = &self.six else { return self.rounded(t, x) };
+        let width = t.ne[0];
+        let w = six.lock().unwrap().entry(t.name.clone()).or_insert_with(|| {
+            let mut w = vec![0.0; width * t.rows()];
+            w.par_chunks_exact_mut(width).enumerate().for_each(|(r, w)| self.m.gguf.row(t, r, w));
+            crate::model::pack::through_q6(&mut w);
+            w.into()
+        }).clone();
+        w.par_chunks_exact(width).map(|w| dot(w, x)).collect()
     }
     /// Only the weights in int8.
     fn packed(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
@@ -278,7 +292,7 @@ impl<'a> Reference<'a> {
 
     /// Gated DeltaNet.
     fn recurrent(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let input: Vec<f32> = self.m.joined(l, "attn_qkv_gate.weight")?.iter().flat_map(|t| self.rounded(t, x)).collect();
+        let input: Vec<f32> = self.m.joined(l, "attn_qkv_gate.weight")?.iter().flat_map(|t| self.mixers(t, x)).collect();
         let beta_alpha = self.joined(&self.m.joined(l, "ssm_beta_alpha.weight")?, x);
         let conv = self.values(l, "ssm_conv1d.weight")?;
         let (a, dt, norm) = (self.values(l, "ssm_a")?, self.values(l, "ssm_dt.bias")?, self.values(l, "ssm_norm.weight")?);
@@ -319,15 +333,15 @@ impl<'a> Reference<'a> {
                 y[c] *= r * norm[c] * sigmoid(gate[h * HS + c]);
             }
         });
-        Ok(self.rounded(self.m.layer(l, "ssm_out.weight")?, &y))
+        Ok(self.mixers(self.m.layer(l, "ssm_out.weight")?, &y))
     }
 
     /// Gated attention over the unfinished block and the best KEEP finished blocks of POOL tokens.
     fn attention(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
         let pos = self.tokens.len() - 1;
-        let mut q = self.rounded(self.m.layer(l, "attn_q.weight")?, x);
-        let mut k = self.rounded(self.m.layer(l, "attn_k.weight")?, x);
-        let mut v = self.rounded(self.m.layer(l, "attn_v.weight")?, x);
+        let mut q = self.mixers(self.m.layer(l, "attn_q.weight")?, x);
+        let mut k = self.mixers(self.m.layer(l, "attn_k.weight")?, x);
+        let mut v = self.mixers(self.m.layer(l, "attn_v.weight")?, x);
         let (qn, kn) = (self.values(l, "attn_q_norm.weight")?, self.values(l, "attn_k_norm.weight")?);
         q.chunks_exact_mut(2 * HD).for_each(|h| self.norm_rope(&mut h[..HD], &qn, pos));
         k.chunks_exact_mut(HD).for_each(|h| self.norm_rope(h, &kn, pos));
@@ -382,7 +396,7 @@ impl<'a> Reference<'a> {
             y.iter_mut().zip(gate).for_each(|(y, g)| *y *= sigmoid(*g));
         });
         self.layers[l] = st;
-        Ok(self.rounded(self.m.layer(l, "attn_output.weight")?, &y))
+        Ok(self.mixers(self.m.layer(l, "attn_output.weight")?, &y))
     }
 
     fn experts(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {

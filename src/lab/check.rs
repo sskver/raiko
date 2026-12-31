@@ -33,6 +33,7 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     let seen: RefCell<Vec<Seen>> = RefCell::new(vec![]);
     let mut r = Reference::new(m);
     (r.keep, r.small) = (engine.keep, engine.small);
+    r.six = engine.six.then(Default::default);
     r.tap = Some(Box::new(|name, l, v| {
         let mut seen = seen.borrow_mut();
         let Some((streams, results)) = seen.last_mut() else { return };

@@ -570,6 +570,43 @@ about answers, not about speed. The same 90 questions, thoughts cut at 12,000 to
 more than 12,000 tokens, 19 of ours, but only one of each repeats itself word for word. A penalty for repeating would not help. DSpine 2 drafts
 for it as well as for ours. With kernels of its own a pass could be up to 1 ms shorter (calculated). Not built.
 
+### The mixers' matrices in 6 bits (`--mixers 6`)
+
+The first and last matrix of every mixer are Q8_0 in the file, 1.36 GB that each short pass reads. Made smaller from those 8 bits, a scale for 32
+values. KL to the original with the Q8_0 n-gram table, and the time of a pass:
+
+| | agent steps | code, documents | Hungarian | a pass |
+|---|---|---|---|---|
+| 8 bits | 0.0071 | 0.0141 | 0.056 | 11.80 ms |
+| **6 bits** | **0.0088** | **0.0173** | 0.082 | **11.45 ms** |
+| 5 bits recurrent, 6 attention | 0.0097 | 0.0221 | 0.086 | |
+| 5 bits | 0.0149 | 0.0247 | 0.088 | |
+| 4 bits, plain rounding | 0.0347 | 0.0562 | 0.178 | |
+
+Where the original is sure, 6 bits choose the same token in 1,619 of 1,619 places of the agent steps, as 8 do.
+
+**Agent steps: 302 and 312 tok/s in two runs, 290 to 294 with 8 bits.** Beware: other weights write other texts, and some are easier to draft. With
+the times of a pass alone it would be 299. The three rows below it were fast for the same reason, or not faster at all.
+
+- The scale is the best of 4 by squared error. Of 48 it was no better (0.0090 and 0.0173), and loading took 105 s, not 32.
+- Long passes still read with 8 bits, so both are on the card: 1 GB less for keys and values. Kernels that read 6 bits would give it back.
+- Not tried: 5 or 6 bits made from the original bf16 weights, not from the 8 bits.
+
+### Five ideas that were right and did not help
+
+Built for the kernels above, all with the same bits, ms of a pass one on top of the other. Before: 11.82.
+
+| | |
+|---|---|
+| mix in blocks of 512 threads, with one meeting of all blocks, not two | 11.97. Faster for 1 or 2 tokens only |
+| the recurrent kernel's idle cores fetch the next matrix ahead | 12.00 |
+| gate_up's blocks take the next job when they are done | 12.03 |
+| a second CUDA stream for choosing blocks, beside the first matrix | 12.69 |
+| a draft's last 7 steps in one launch, not 42 | drafts 3.05 ms, before 3.01 |
+
+A quick head in 2 bits needs the whole head for 79% of the tokens if the best 20 must be right, and heads of 512 or 768 dimensions (SVD) nearly
+always.
+
 ### More drafts, or fewer?
 
 - Drafting again after 7 good drafts (DLoop, arXiv 2610.07659) needs a drafter trained for it. If the second 7 were as good as with all inputs, it would

@@ -14,7 +14,7 @@ one model and one card means that every kernel is written for exactly these size
 - anthropic's messages API with streaming, thinking and tools. tool calls arrive while they are written
 - the tokenizer and the prompt format are checked against the model's own code
 
-on real steps of an agent, 28K to 56K tokens in, it writes some 290 tokens a second, and it reads a prompt of 60K tokens at some 5,100. a
+on real steps of an agent, 28K to 56K tokens in, it writes some 300 tokens a second, and it reads a prompt of 60K tokens at some 5,100. a
 short answer of a tool, 128 tokens, is read in 77 ms. a context can have up to a million tokens:
 
 | tokens before | keys and values | writes a story, tokens a second | |
@@ -52,6 +52,7 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 | `-c` | tokens there is room for, prompt and answer together, up to 1048576 | what fits into half of `--cache`, at least 131072 |
 | `--kv-vram` | GB of the GPU for keys and values. If the context needs more, the old ones are in RAM | all, or as much as is free |
 | `--kv` | keys and values in `f16`, or in `int8`, which takes half the memory and rounds a little. `auto` takes f16 if all of the context fits on the GPU with it, otherwise int8 | auto |
+| `--mixers` | bits of the matrices around attention and the recurrent layers while it writes. `6` is faster, `8` is what the file has. 6 needs 1 GB more of the GPU | 6 |
 | `--cache` | GB of RAM for conversations | 8 |
 | `--host`, `--port` | where it listens | 127.0.0.1, 8090 |
 | `--key-file` | a file with the API key. needed if others than this machine can reach it | |

@@ -295,51 +295,71 @@ pub unsafe extern "ptx-kernel" fn choose_some(scores: *const f32, stride: u32, s
     }
 }
 
-/// `choose_best`, or `choose_some` with more than one part, beside `dense`: the first tokens * parts blocks choose, the others do the
-/// matrix. Alone, choosing leaves most cores without work. With one part `to` is the list. Shared memory: dense's, or 1104 bytes.
+/// `choose_best`, or `choose_some` with more than one part, for a block of the kernels below. With one part `to` is the list.
 #[cfg(not(feature = "flash"))]
-macro_rules! choose_dense {
-    ($($name:ident: $t:literal;)*) => {$(
+#[inline(always)]
+unsafe fn choose_part<const T: usize>(scores: *const f32, stride: u32, to: *mut u32, keep: u32, position: u32, parts: u32) {
+    unsafe {
+        let (keep, parts) = (keep as usize, parts as usize);
+        core::hint::assert_unchecked(parts > 0);
+        let (token, part) = (block() / parts, block() % parts);
+        let blocks = (position as usize + token + 1) / POOL;
+        if blocks <= keep {
+            return;
+        }
+        let (first, end) = (blocks * part / parts, blocks * (part + 1) / parts);
+        let to = to.add(block() * keep);
+        let numbers = if parts > 1 { to.add(T * parts * keep) } else { to };
+        best(scores.add(token * stride as usize + first) as *const u32, end - first, keep, |yes, place, b, v| {
+            store_int_if(yes && parts > 1, to.add(place) as *mut i32, v as i32);
+            store_int_if(yes, numbers.add(place) as *mut i32, (first + b) as i32);
+        });
+    }
+}
+/// That beside a matrix of 8 or 6 bits: the first tokens * parts blocks choose, the others do the matrix. Alone, choosing leaves most cores
+/// without work. Shared memory: the matrix's, or 1104 bytes.
+#[cfg(not(feature = "flash"))]
+macro_rules! choose_beside {
+    ($($dense:ident, $six:ident: $t:literal, $r:literal;)*) => {$(
         #[unsafe(no_mangle)]
-        pub unsafe extern "ptx-kernel" fn $name(
+        pub unsafe extern "ptx-kernel" fn $dense(
             scores: *const f32, stride: u32, to: *mut u32, keep: u32, position: u32, parts: u32,
             q: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32,
         ) {
+            let choosers = $t * parts as usize;
             unsafe {
-                let choosers = $t * parts as usize;
-                if block() >= choosers {
-                    let part = [block() - choosers, blocks() - choosers];
-                    return crate::dense::dense::<4, 2, $t, { usize::next_power_of_two(2 * $t) }>(part, false, q, d, xq, xd, y, rows);
+                if block() < choosers {
+                    return choose_part::<$t>(scores, stride, to, keep, position, parts);
                 }
-                let (keep, parts) = (keep as usize, parts as usize);
-                core::hint::assert_unchecked(parts > 0);
-                let (token, part) = (block() / parts, block() % parts);
-                let blocks = (position as usize + token + 1) / POOL;
-                if blocks <= keep {
-                    return;
+                crate::dense::dense::<4, 2, $t, { usize::next_power_of_two(2 * $t) }>([block() - choosers, blocks() - choosers], false, q, d, xq, xd, y, rows)
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $six(
+            scores: *const f32, stride: u32, to: *mut u32, keep: u32, position: u32, parts: u32,
+            q: *const u32, high: *const u32, d: *const u16, xq: *const u32, xd: *const f32, y: *mut f32, rows: u32,
+        ) {
+            let choosers = $t * parts as usize;
+            unsafe {
+                if block() < choosers {
+                    return choose_part::<$t>(scores, stride, to, keep, position, parts);
                 }
-                let (first, end) = (blocks * part / parts, blocks * (part + 1) / parts);
-                let to = to.add(block() * keep);
-                let numbers = if parts > 1 { to.add(choosers * keep) } else { to };
-                best(scores.add(token * stride as usize + first) as *const u32, end - first, keep, |yes, place, b, v| {
-                    store_int_if(yes && parts > 1, to.add(place) as *mut i32, v as i32);
-                    store_int_if(yes, numbers.add(place) as *mut i32, (first + b) as i32);
-                });
+                crate::dense::packed::<6, 2, 4, $r, $t, { usize::next_power_of_two($r * $t) }>([block() - choosers, blocks() - choosers], q, high, d, xq, xd, y, rows)
             }
         }
     )*};
 }
 #[cfg(not(feature = "flash"))]
-choose_dense! {
-    choose_dense_1: 1;
-    choose_dense_2: 2;
-    choose_dense_3: 3;
-    choose_dense_4: 4;
-    choose_dense_5: 5;
-    choose_dense_6: 6;
-    choose_dense_7: 7;
-    choose_dense_8: 8;
-    choose_dense_16: 16;
+choose_beside! {
+    choose_dense_1, choose_six_1: 1, 2;
+    choose_dense_2, choose_six_2: 2, 2;
+    choose_dense_3, choose_six_3: 3, 2;
+    choose_dense_4, choose_six_4: 4, 2;
+    choose_dense_5, choose_six_5: 5, 2;
+    choose_dense_6, choose_six_6: 6, 2;
+    choose_dense_7, choose_six_7: 7, 2;
+    choose_dense_8, choose_six_8: 8, 2;
+    choose_dense_16, choose_six_16: 16, 1;
 }
 
 /// Second half: the best of those, as `choose_best` lists them.

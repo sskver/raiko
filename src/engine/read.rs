@@ -306,7 +306,7 @@ impl Engine<'_> {
         let (k, s) = &self.long;
         let mut pos = self.tokens.len();
         match &self.layers[l].mixer {
-            Mixer::Recurrent { input, output, rest, history, state, log } => {
+            Mixer::Recurrent { input, output, rest, history, state, log, .. } => {
                 self.dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("recurrent in")?;
                 let [gq, gs, conv, a, dt, norm] = rest;
@@ -346,7 +346,7 @@ impl Engine<'_> {
                 self.lap("recurrent out")?;
                 self.dense(output, NVH * HS, N, t, &s.h, &s.last)?;
             }
-            Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled } => {
+            Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled, .. } => {
                 self.dense(input, N, ATTENTION_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("attention in")?;
                 let [qn, kn, iqn, ikn] = norms;

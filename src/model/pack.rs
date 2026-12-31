@@ -1,4 +1,4 @@
-//! Rearranges weights for the kernels. Only the places of the bits change, never a value.
+//! Rearranges weights for the kernels. Only the places of the bits change, never a value, but in those with `quantize` in their name.
 
 use anyhow::{Result, bail};
 use rayon::prelude::*;
@@ -49,6 +49,63 @@ pub fn quantize_q4(v: &[f32]) -> [Vec<u8>; 2] {
         }
     });
     [q, s]
+}
+
+/// 32 values as whole numbers from -32 to 31 and a quarter of their scale, for int8 has them times 4. Of a few scales that with the least
+/// squared error; many more made no difference to the model.
+fn six(v: &[f32]) -> (half::f16, [i32; 32]) {
+    let peak = v.iter().fold(0f32, |m, x| if x.abs() > m.abs() { *x } else { m });
+    let mut best = (f32::INFINITY, half::f16::ZERO, [0; 32]);
+    // the largest value at the end of the range on either side, or a little beyond it and cut off
+    for steps in [-32.0, 31.0, -33.5, 32.5] {
+        let first = peak / steps;
+        if first == 0.0 {
+            continue;
+        }
+        let round = |x: f32, s: f32| (x / s).round().clamp(-32.0, 31.0);
+        // the best scale for these whole numbers
+        let (over, under) = v.iter().fold((0.0, 0.0), |(a, b), x| {
+            let q = round(*x, first);
+            (a + x * q, b + q * q)
+        });
+        let kept = half::f16::from_f32(over / under / 4.0);
+        let s = kept.to_f32() * 4.0;
+        if s == 0.0 {
+            continue;
+        }
+        let q: [i32; 32] = std::array::from_fn(|i| round(v[i], s) as i32);
+        let error = v.iter().zip(&q).map(|(x, q)| (x - *q as f32 * s).powi(2)).sum::<f32>();
+        if error < best.0 {
+            best = (error, kept, q);
+        }
+    }
+    (best.1, best.2)
+}
+/// What `quantize_q6` makes of values, as floats again.
+pub fn through_q6(v: &mut [f32]) {
+    v.par_chunks_exact_mut(32).for_each(|v| {
+        let (s, q) = six(v);
+        v.iter_mut().zip(q).for_each(|(v, q)| *v = q as f32 * 4.0 * s.to_f32());
+    });
+}
+/// The three planes of 6 bits that kernels/dense.rs describes.
+pub fn quantize_q6(v: &[f32]) -> [Vec<u8>; 3] {
+    const HALF: usize = 512;
+    let (mut low, mut high, mut scales) = (vec![0u8; v.len() / 2], vec![0u8; v.len() / 4], vec![0u8; v.len() / 16]);
+    let planes = low.par_chunks_exact_mut(HALF).zip(high.par_chunks_exact_mut(HALF / 2)).zip(scales.par_chunks_exact_mut(HALF / 8));
+    v.par_chunks_exact(2 * HALF).zip(planes).for_each(|(v, ((low, high), scales))| {
+        for (g, (v, scale)) in v.chunks_exact(32).zip(scales.chunks_exact_mut(2)).enumerate() {
+            let (s, q) = six(v);
+            scale.copy_from_slice(&s.to_le_bytes());
+            for (i, q) in q.iter().enumerate() {
+                let (at, odd) = ((g * 32 + i) % HALF, g * 32 / HALF);
+                low[at] |= (*q as u8 & 15) << (4 - 4 * odd);
+                // a lane has 16 values: word `at / 4 % 4`, byte `at % 4`
+                high[at / 16 * 8 + odd * 4 + at % 4] |= (*q as u8 >> 4 & 3) << (at / 4 % 4 * 2);
+            }
+        }
+    });
+    [low, high, scales]
 }
 
 /// The planes kernels/experts.rs describes.
@@ -149,6 +206,22 @@ mod tests {
             let half = ((if chunk == 0 { byte } else { byte << 4 }) & 0xf0) as i8 as f32;
             let scale = half::f16::from_le_bytes([s[i / 32 * 2], s[i / 32 * 2 + 1]]).to_f32();
             assert!((half * scale - v).abs() < 0.13, "{i}: {} is not {v}", half * scale);
+        }
+    }
+
+    #[test]
+    fn six_bits_come_back_as_the_kernel_takes_them() {
+        let v: Vec<f32> = (0..4096).map(|i| ((i * 73 + 19) % 2003) as f32 / 1000.0 - 1.0).collect();
+        let [low, high, scales] = quantize_q6(&v);
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        for (i, want) in v.iter().enumerate() {
+            let (pair, odd, at) = (i / 1024, i / 512 % 2, i % 512);
+            let (lane, j) = (at / 16, at / 4 % 4);
+            let (w, top) = (word(&low, pair * 512 + lane * 16 + j * 4), word(&high, pair * 256 + lane * 8 + odd * 4));
+            let all = (if odd == 0 { w >> 2 } else { w << 2 }) & 0x3c3c_3c3c | (top << ((3 - j) * 2)) & 0xc0c0_c0c0;
+            let got = all.to_le_bytes()[at % 4] as i8 as f32 * half::f16::from_le_bytes([scales[i / 32 * 2], scales[i / 32 * 2 + 1]]).to_f32();
+            // 63 steps from -1 to 1
+            assert!((got - want).abs() < 0.03, "{i}: {got}, not {want}");
         }
     }
 }
