@@ -57,11 +57,13 @@ all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is
-raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
-                                      of RAM if not told otherwise. --effort: for requests
+                                      of RAM if not told otherwise, and the context is what fits into half of that. If the
+                                      GPU has no room for all of it, old keys and values are only in RAM: it has --kv-vram GB
+                                      of them, or as much as is free. --effort: for requests
                                       that name none, or `medium`, which the model does not have; high if not told. --turn: with several
                                       requests at once each is written for so long, then the next, N of them at the most (4);
                                       0, if not told, writes each to its end. --thoughts:
@@ -113,6 +115,13 @@ raiko lab [-g GPU] [-k limits|tile|attention|small|switch|load|copy|ram|slots|ti
                                       experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";
+
+/// Tokens of context that the GPU has room for beside all else.
+const ON_CARD: usize = 131072;
+/// The newest blocks of keys and values that stay on the GPU: those of a long pass, of the drafter, and on their way to RAM.
+const RING: usize = 2304;
+/// Bytes of the GPU that stay free.
+const SPARE: usize = 300 << 20;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -258,7 +267,7 @@ fn main() -> Result<()> {
             check::run(&mut e, &m, ids, &sizes)
         }
         ["serve", path, ref rest @ ..] => {
-            let (mut host, mut port, mut key, mut mock, mut context) = ("127.0.0.1", 8090u16, None, false, 131072);
+            let (mut host, mut port, mut key, mut mock, mut context, mut kv_vram) = ("127.0.0.1", 8090u16, None, false, None, None);
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
             let (mut stats, mut effort) = (false, "high");
@@ -269,7 +278,8 @@ fn main() -> Result<()> {
                     ["--port", v] => port = v.parse().context("--port")?,
                     ["--key-file", v] => key = Some(std::fs::read_to_string(v).with_context(|| v.to_string())?.trim().to_string()),
                     ["--mock", v] => mock = *v == "yes",
-                    ["-c", v] => context = v.parse().context("-c")?,
+                    ["-c", v] => context = Some(v.parse::<usize>().context("-c")?),
+                    ["--kv-vram", v] => kv_vram = Some(v.parse::<f64>().context("--kv-vram")?),
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
                     ["-s", v] => sure = Some(v.parse().context("-s")?),
@@ -305,6 +315,7 @@ fn main() -> Result<()> {
             };
             if mock {
                 let g = gguf::Gguf::open(path)?;
+                let context = context.unwrap_or(ON_CARD);
                 let t = std::sync::Arc::new(tokens::Tokens::new(&g)?);
                 look::say("engine", &format!("a mock model, no GPU, with room for {context} tokens"));
                 let o = options(&g);
@@ -315,14 +326,38 @@ fn main() -> Result<()> {
             let t = tokens::Tokens::new(&m.gguf)?;
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
+            let limit = m.gguf.num("qwen4exp.context_length")? as usize;
+            let attentions = m.layers.iter().filter(|k| **k == model::Kind::Attention).count();
+            let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
+            ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
             let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
-            e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
+            // blocks of keys and values that each attention layer has on the GPU, if not all
+            let slots = match kv_vram {
+                None => e.slots_left(RING, SPARE)?,
+                Some(gb) => {
+                    let blocks = (gb * 1e9) as usize / (attentions * shape::POOL * shape::NKV * shape::HD * 4);
+                    (blocks < context / shape::POOL).then_some(blocks.saturating_sub(RING) / 256 * 256)
+                }
+            };
+            if let Some(slots) = slots {
+                let least = shape::WIDE * model::KEEP;
+                ensure!(slots >= least, "{slots} blocks of old keys and values on the GPU, and a pass may want {least}: a smaller context (-c), or more --kv-vram");
+                let cache = cache.as_ref().with_context(|| format!("a context of {context} tokens has old keys and values in RAM: --cache"))?;
+                let needs = cache.needs(&e, context);
+                ensure!(needs as f64 <= room * 1e9, "a context of {context} tokens needs --cache {:.0} or more", (needs as f64 / 1e9).ceil());
+                e.use_ram(slots, RING, cache.shelf(&e))?;
+            } else {
+                e.use_card()?;
+            }
             if let Some(cache) = &mut cache {
                 cache.prepare(&e, context)?;
             }
             look::say("engine", &format!("loaded in {:.1} s, room for {context} tokens", start.elapsed().as_secs_f32()));
+            if let Some(slots) = slots {
+                look::say("engine", &format!("up to {} tokens stay on the GPU, longer conversations have old keys and values in RAM", slots * shape::POOL));
+            }
             if room > 0.0 {
                 look::say("cache", &format!("up to {room} GB of RAM for conversations"));
             }

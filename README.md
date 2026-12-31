@@ -35,7 +35,8 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 
 | option | | default |
 |---|---|---|
-| `-c` | tokens there is room for, prompt and answer together | 131072 |
+| `-c` | tokens there is room for, prompt and answer together, up to 1048576 | what fits into half of `--cache`, at least 131072 |
+| `--kv-vram` | GB of the GPU for keys and values. If the context needs more, the old ones are in RAM | all, or as much as is free |
 | `--cache` | GB of RAM for conversations | 8 |
 | `--host`, `--port` | where it listens | 127.0.0.1, 8090 |
 | `--key-file` | a file with the API key. needed if others than this machine can reach it | |

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use crate::engine::{Engine, fit};
 use crate::gpu::{Gpu, Place, Store};
 use crate::read;
-use crate::shape::POOL;
+use crate::shape::{HD, IXD, NKV, POOL};
 
 /// Tokens of a chunk.
 const CHUNK: usize = 1024;
@@ -271,6 +271,15 @@ impl<M: Memory> Shelf<M> {
     }
 }
 
+/// Bytes of a chunk: the keys, values and index of so many attention layers.
+fn chunk_bytes(layers: usize) -> usize {
+    layers * CHUNK * (2 * NKV * HD * 2 + IXD * 2 / POOL)
+}
+/// The longest conversation that leaves half of so many bytes for others.
+pub fn longest(bytes: usize, layers: usize) -> usize {
+    bytes / 2 / chunk_bytes(layers) * CHUNK
+}
+
 impl Cache {
     pub fn new(gpu: &Gpu, place: Place, limit: usize) -> Self {
         let (from, waits) = (gpu.clone(), gpu.clone());
@@ -324,6 +333,12 @@ impl Cache {
         Ok(())
     }
 
+    /// Bytes for a conversation of so many tokens, with a snapshot before its last answer and one after.
+    pub fn needs(&self, e: &Engine, tokens: usize) -> usize {
+        let state: usize = e.state(0, 0).iter().map(|p| p.bytes).sum();
+        // with a log that is full it is an eighth more at the most
+        tokens.div_ceil(CHUNK) * chunk_bytes(e.token_rows().len() / 3) + 2 * (state + state / 8)
+    }
     /// Gets memory before anybody waits for it, for a conversation of so many tokens and the snapshots that reading it takes.
     pub fn prepare(&mut self, e: &Engine, tokens: usize) -> Result<()> {
         let shelf = self.shelf(e);
@@ -509,6 +524,12 @@ mod tests {
             assert_eq!(to[at..at + 8 * row], from[at..at + 8 * row]);
             assert!(to[at + 8 * row..at + CHUNK * row].iter().all(|v| *v == 0));
         }
+    }
+
+    #[test]
+    fn half_of_the_ram_is_for_one() {
+        // 21 KB a token
+        assert_eq!([0, 8_000_000_000, 64_000_000_000].map(|b| longest(b, 10)), [0, 188_416, 1_514_496]);
     }
 
     #[test]
