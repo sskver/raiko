@@ -83,6 +83,8 @@ pub struct Inputs {
     /// tokens so far
     len: usize,
     kv: Vec<[u64; 2]>,
+    /// in int8, see Engine::small
+    small: bool,
     /// cells are the blocks in the list, then those from `near` on, `blocks` in all
     far: usize,
     near: usize,
@@ -185,7 +187,7 @@ impl<'a> Spine<'a> {
         let mut k = HashMap::new();
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
-            "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
+            "spine_next", "spine_gate_q", "spine_round", "spine_look", "spine_look_8", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
             "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
@@ -421,6 +423,7 @@ impl<'a> Spine<'a> {
             blocks: cells.div_ceil(POOL),
             states: own[..2].iter().map(|b| [b.ptr, log.ptr]).collect(),
             logged: 0,
+            small: false,
             home: vec![[u32::MAX as u64, 1, 0]; LAYERS],
         };
         own.push(log);
@@ -453,7 +456,7 @@ impl<'a> Spine<'a> {
         }
         let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
+        Ok(Inputs { size, len, kv: of(&READS), small: e.small, far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
     }
     /// For checks: makes something of what `look` has found wrong.
     pub fn spoil(&self, e: &Engine, seen: &mut Inputs, what: Spoil) -> Result<()> {
@@ -678,7 +681,7 @@ impl<'a> Spine<'a> {
         let [k, v] = seen.kv[l];
         let list = if self.moved[l].get() { &self.places[l] } else { &self.lists[l] };
         let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
-        self.run("spine_look", NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
+        self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
         let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
         self.run("spine_gather", ROWS * NQH, 256, 256, &args)?;
         self.dense(&layer.output, ROWS, t, NQH * HD, b("y"))

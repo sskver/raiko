@@ -57,6 +57,13 @@ struct State {
     pooled: Vec<f32>,
 }
 
+/// A head's values as int8 with an f16 scale, and back.
+fn rounded(v: &mut [f32]) {
+    let most = v.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let scale = half::f16::from_f32(most / 127.0).to_f32();
+    v.iter_mut().for_each(|v| *v = if scale > 0.0 { (*v / scale).round_ties_even().clamp(-127.0, 127.0) * scale } else { 0.0 });
+}
+
 /// Sees every intermediate result a kernel can be compared with: name, layer, values.
 pub type Tap<'a> = Box<dyn FnMut(&str, usize, &[f32]) + 'a>;
 
@@ -69,6 +76,8 @@ pub struct Reference<'a> {
     pub tap: Option<Tap<'a>>,
     /// index blocks attention looks at; the model wants KEEP
     pub keep: usize,
+    /// keys and values are rounded to int8, as kernels/cells.rs does
+    pub small: bool,
     /// every layer's results are made wrong by about this part of them, to see what small errors grow into
     pub noise: f32,
     random: u32,
@@ -80,7 +89,7 @@ impl<'a> Reference<'a> {
             Kind::Attention => State::default(),
             Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, noise: 0.0, random: 1 }
+        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, noise: 0.0, random: 1 }
     }
 
     /// The logits after one more token.
@@ -265,10 +274,13 @@ impl<'a> Reference<'a> {
         let pos = self.tokens.len() - 1;
         let mut q = self.matvec(self.m.layer(l, "attn_q.weight")?, x);
         let mut k = self.matvec(self.m.layer(l, "attn_k.weight")?, x);
-        let v = self.matvec(self.m.layer(l, "attn_v.weight")?, x);
+        let mut v = self.matvec(self.m.layer(l, "attn_v.weight")?, x);
         let (qn, kn) = (self.values(l, "attn_q_norm.weight")?, self.values(l, "attn_k_norm.weight")?);
         q.chunks_exact_mut(2 * HD).for_each(|h| self.norm_rope(&mut h[..HD], &qn, pos));
         k.chunks_exact_mut(HD).for_each(|h| self.norm_rope(h, &kn, pos));
+        if self.small {
+            k.chunks_exact_mut(HD).chain(v.chunks_exact_mut(HD)).for_each(rounded);
+        }
         let raw = self.matvec(self.m.layer(l, "indexer.k_proj.weight")?, x);
 
         let mut st = std::mem::take(&mut self.layers[l]);

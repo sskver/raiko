@@ -403,10 +403,10 @@ unsafe fn cell(i: usize, list: *const u32, far: usize, near: usize, blocks: usiz
 
 /// All queries of one of the model's two heads of keys and values, and CELLS of its tokens: an unfinished softmax, relative to
 /// its largest score. Grid NKV * blocks / 16, block 256, 93,184 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_look(
+#[inline(always)]
+unsafe fn look<const INT8: bool>(
     q: *const f32,       // [ROWS][NQH][HD]
-    keys: *const u16, values: *const u16, // f16 [context][NKV][HD]
+    keys: *const u16, values: *const u16, // rows of cells.rs
     list: *const u32, far: u32, near: u32, blocks: u32, len: u32, own: u32, ring: u32, base: u32,
     part: *mut f32,      // [shares][NKV][QUERIES][HD]
     sums: *mut f32,      // [shares][NKV][QUERIES][2]: the largest score, the sum
@@ -425,7 +425,7 @@ pub unsafe extern "ptx-kernel" fn spine_look(
                 let e = i * 2048 + t * 8;
                 let (c, d) = (e / HD, e % HD);
                 let (token, _) = cell(share * CELLS + c, list, far as usize, near as usize, blocks as usize, len as usize, own, ring, base);
-                put4(cells + (c * PITCH + d) * 2, load4(from.add((token * NKV + kv) * HD + d) as *const u32));
+                put4(cells + (c * PITCH + d) * 2, crate::cells::open::<INT8>(crate::cells::load::<INT8>(from, token, kv, d)));
                 i += 1;
             }
         };
@@ -524,6 +524,21 @@ pub unsafe extern "ptx-kernel" fn spine_look(
         }
         stamp(7);
     }
+}
+macro_rules! look {
+    ($($name:ident: $int8:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            q: *const f32, keys: *const u16, values: *const u16, list: *const u32, far: u32, near: u32, blocks: u32, len: u32, own: u32, ring: u32,
+            base: u32, part: *mut f32, sums: *mut f32,
+        ) {
+            unsafe { look::<$int8>(q, keys, values, list, far, near, blocks, len, own, ring, base, part, sums) }
+        }
+    )*};
+}
+look! {
+    spine_look: false;
+    spine_look_8: true;
 }
 /// Finishes a head of a row: the shares, the rows up to this one, and nothing; gated, as int8. raw: [ROWS][QKV values], the
 /// queries with their gates first, the rows' values `values_at` further. Grid ROWS * NQH, block 256, 256 bytes.

@@ -32,7 +32,7 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     type Seen = (Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>);
     let seen: RefCell<Vec<Seen>> = RefCell::new(vec![]);
     let mut r = Reference::new(m);
-    r.keep = engine.keep;
+    (r.keep, r.small) = (engine.keep, engine.small);
     r.tap = Some(Box::new(|name, l, v| {
         let mut seen = seen.borrow_mut();
         let Some((streams, results)) = seen.last_mut() else { return };
@@ -546,10 +546,10 @@ fn inputs(e: &Engine, spine: &Spine, anchor: usize) -> Result<Vec<(String, Vec<u
     for l in READS {
         let cells = all.iter().find(|a| a.0 == format!("cells {l}")).map(|a| a.1.clone()).unwrap_or_default();
         for (what, b) in ["keys", "values"].iter().zip(e.memory(l)) {
-            // two f16 in each
-            const ROW: usize = NKV * HD / 2;
-            let rows = b.read_f32(e.tokens.len() * ROW)?;
-            all.push((format!("{what} {l}"), cells.iter().flat_map(|p| bits(rows[*p as usize * ROW..][..ROW].to_vec())).collect()));
+            // 4 bytes in each
+            let row = e.kv_row() / 4;
+            let rows = b.read_f32(e.tokens.len() * row)?;
+            all.push((format!("{what} {l}"), cells.iter().flat_map(|p| bits(rows[*p as usize * row..][..row].to_vec())).collect()));
         }
     }
     for l in STATES {

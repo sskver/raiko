@@ -84,6 +84,10 @@ pub const SPINE_SURE: usize = 11;
 pub const fn spine_head(h: usize) -> usize {
     h / 2 + h % 2 * NKH
 }
+/// Bytes of a token's keys in an attention layer, and of its values: f16, or int8 with an f16 scale for each head. The room behind the
+/// scales is for loads of 16 bytes.
+pub const KV_ROW: usize = NKV * HD * 2;
+pub const KV_ROW_8: usize = (NKV * HD + NKV * 2).next_multiple_of(16);
 /// Tokens that `chunk_run` takes at once.
 pub const CHUNK: usize = 64;
 /// GPU blocks that share the cells of a token and a key/value head: 32 with cells, and one for the newest.

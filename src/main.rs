@@ -56,8 +56,8 @@ raiko run MODEL IDS [-n N] [-d DRAFTER] [-s SURE] [-g GPU] [--temp T] [--top-p P
 all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-r TOKENS], how
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
-[--cache-in ram|vram], where that is
-raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+[--cache-in ram|vram], where that is; [--kv f16|int8], how keys and values are kept (f16). int8 takes half the memory and rounds
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv f16|int8] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
@@ -143,7 +143,7 @@ fn main() -> Result<()> {
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
-            let (mut known, mut out) = (None, None);
+            let (mut known, mut out, mut small) = (None, None, false);
             let (mut most, mut profile, mut room, mut place) = (read::MOST, false, 0.0, Place::Ram);
             for o in rest.chunks(2) {
                 match o {
@@ -164,6 +164,7 @@ fn main() -> Result<()> {
                     ["--cache", v] => room = v.parse::<f64>().context("--cache")?,
                     ["--cache-in", v @ ("ram" | "vram")] => place = if *v == "ram" { Place::Ram } else { Place::Vram },
                     ["--copy", v] => copy = *v != "no",
+                    ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = Some(v.parse().context("-s")?),
@@ -176,7 +177,7 @@ fn main() -> Result<()> {
             let ids = &prompts[0];
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, context, keep, most)?;
+            let mut e = Engine::new(gpu.clone(), &m, context, keep, most, small)?;
             if (cmd, sizes.first()) != ("far", Some(&0)) {
                 e.use_card()?;
             }
@@ -270,7 +271,7 @@ fn main() -> Result<()> {
             let (mut host, mut port, mut key, mut mock, mut context, mut kv_vram) = ("127.0.0.1", 8090u16, None, false, None, None);
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
-            let (mut stats, mut effort) = (false, "high");
+            let (mut stats, mut effort, mut small) = (false, "high", false);
             let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
             for o in rest.chunks(2) {
                 match o {
@@ -279,6 +280,7 @@ fn main() -> Result<()> {
                     ["--key-file", v] => key = Some(std::fs::read_to_string(v).with_context(|| v.to_string())?.trim().to_string()),
                     ["--mock", v] => mock = *v == "yes",
                     ["-c", v] => context = Some(v.parse::<usize>().context("-c")?),
+                    ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--kv-vram", v] => kv_vram = Some(v.parse::<f64>().context("--kv-vram")?),
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
@@ -328,16 +330,16 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(gpu)?;
             let limit = m.gguf.num("qwen4exp.context_length")? as usize;
             let attentions = m.layers.iter().filter(|k| **k == model::Kind::Attention).count();
-            let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
+            let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions, small).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
             ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
-            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
+            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             // blocks of keys and values that each attention layer has on the GPU, if not all
             let slots = match kv_vram {
                 None => e.slots_left(RING, SPARE)?,
                 Some(gb) => {
-                    let blocks = (gb * 1e9) as usize / (attentions * shape::POOL * shape::NKV * shape::HD * 4);
+                    let blocks = (gb * 1e9) as usize / (attentions * shape::POOL * engine::kv_row(small) * 2);
                     (blocks < context / shape::POOL).then_some(blocks.saturating_sub(RING) / 256 * 256)
                 }
             };
@@ -379,18 +381,19 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["test", path, ref rest @ ..] => {
-            let (mut gpu, mut drafter, mut known) = (0, None, None);
+            let (mut gpu, mut drafter, mut known, mut small) = (0, None, None, false);
             for o in rest.chunks(2) {
                 match o {
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
+                    ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--truth", v] => known = Some(*v),
                     _ => bail!("{USAGE}"),
                 }
             }
             let m = Model::open(path)?;
             let gpu = Gpu::open(gpu)?;
-            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST)?;
+            let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST, small)?;
             e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             check::all(&mut e, &m, known, spine.as_ref())
@@ -403,7 +406,7 @@ fn main() -> Result<()> {
             drop(slow);
             println!("the same on the GPU");
             let gpu = Gpu::open(0)?;
-            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST)?;
+            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST, false)?;
             e.use_card()?;
             let spine = spine::Spine::new(&gpu, &file, &m, false)?;
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };

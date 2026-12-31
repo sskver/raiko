@@ -6,7 +6,7 @@
 //! state: where the clock's hand is, how many blocks are missing now, how many have been so far, if there were too few slots, and three
 //! counters that are 0 between launches: blocks claimed, rows that wait for one, blocks of threads that are done.
 
-use crate::shape::POOL;
+use crate::shape::{KV_ROW, KV_ROW_8, POOL};
 use crate::volta::*;
 
 pub const NONE: u32 = u32::MAX;
@@ -138,16 +138,16 @@ pub unsafe extern "ptx-kernel" fn slots_find_pairs(
 }
 
 /// Copies the missing blocks from RAM into their slots. chunks: the addresses of pinned memory with the rows of 1024 tokens each, in which
-/// this layer's keys start `keys` bytes in, and its values `values`. Grid up to the blocks that may be missing, block 256.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn phoenix_fetch(state: *const u32, missing: *const u32, chunks: *const u32, keys: usize, values: usize, k: *mut f32, v: *mut f32) {
-    const BLOCK: usize = 4096; // bytes of keys
+/// this layer's keys start `keys` bytes in, and its values `values`. BLOCK: bytes of keys. Grid up to the blocks that may be missing, block 256.
+#[inline(always)]
+unsafe fn phoenix<const BLOCK: usize>(state: *const u32, missing: *const u32, chunks: *const u32, keys: usize, values: usize, k: *mut f32, v: *mut f32) {
     const EACH: usize = 1024 / POOL;
     unsafe {
         let need = load_u32(state.add(1)) as usize;
         core::hint::assert_unchecked(blocks() > 0);
         let mut i = block();
-        while i < need {
+        // a smaller block has less than 16 bytes for each thread
+        while i < need && thread() * 16 < BLOCK {
             let [b, slot] = load2(missing.add(i * 2));
             let (b, slot) = (b as usize, slot as usize);
             let [low, high] = load2(chunks.add(b / EACH * 2));
@@ -160,6 +160,18 @@ pub unsafe extern "ptx-kernel" fn phoenix_fetch(state: *const u32, missing: *con
             i += blocks();
         }
     }
+}
+macro_rules! phoenix {
+    ($($name:ident: $row:expr;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(state: *const u32, missing: *const u32, chunks: *const u32, keys: usize, values: usize, k: *mut f32, v: *mut f32) {
+            unsafe { phoenix::<{ $row * POOL }>(state, missing, chunks, keys, values, k, v) }
+        }
+    )*};
+}
+phoenix! {
+    phoenix_fetch: KV_ROW;
+    phoenix_fetch_8: KV_ROW_8;
 }
 
 /// Where a new block goes, and the newest are: each of the first `own` at its own number, those after in the ring.

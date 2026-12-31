@@ -7,15 +7,13 @@ use std::rc::Rc;
 use anyhow::{Context, Result, ensure};
 
 use crate::cache::{Chunk, Shelf};
+use crate::engine::kv_row;
 use crate::gpu::{Buffer, Gpu, Kernel, Mark, Module, Side};
 use crate::read::ATTEND;
-use crate::shape::{HD, IXD, NKV, POOL, WIDE};
+use crate::shape::{IXD, POOL, WIDE};
 
-/// Bytes of the keys of a block, and of its values.
-const HALF: usize = POOL * NKV * HD * 2;
 /// Blocks whose rows lie together in RAM, as cache.rs has them: for each attention layer the keys, the values, the index.
 pub const EACH: usize = 256;
-const LAYER: usize = EACH * (2 * HALF + IXD * 2);
 /// So many finished blocks go to RAM at once: one copy each would be 20 calls for every 4 tokens.
 const BATCH: usize = 64;
 /// The ring needs room for the blocks on their way, the last 512 tokens for the drafter, and a pass with its undone drafts.
@@ -60,6 +58,8 @@ pub struct Far {
     keep: usize,
     slots: usize,
     ring: usize,
+    /// bytes of the keys of a block, and of its values
+    half: usize,
     layers: Vec<Slots>,
     missing: Buffer,
     late: Buffer,
@@ -77,7 +77,7 @@ pub struct Far {
 }
 
 impl Far {
-    pub fn new(gpu: &Gpu, module: &Module, layers: usize, [context, keep, slots, ring]: [usize; 4], shelf: Rc<RefCell<Shelf>>) -> Result<Self> {
+    pub fn new(gpu: &Gpu, module: &Module, layers: usize, [context, keep, slots, ring]: [usize; 4], small: bool, shelf: Rc<RefCell<Shelf>>) -> Result<Self> {
         ensure!(ring >= LEAST_RING, "a ring of {ring} blocks, and {LEAST_RING} are the least");
         ensure!(slots >= 2 * keep, "{slots} slots, and two tokens may want {} blocks", 2 * keep);
         let blocks = context / POOL;
@@ -95,10 +95,11 @@ impl Far {
             wholes: 0,
             find: module.kernel("slots_find")?,
             find_pairs: module.kernel("slots_find_pairs")?,
-            fetch: module.kernel("phoenix_fetch")?,
+            fetch: module.kernel(if small { "phoenix_fetch_8" } else { "phoenix_fetch" })?,
             keep,
             slots,
             ring,
+            half: POOL * kv_row(small),
             layers: (0..layers).map(|_| layer()).collect::<Result<_>>()?,
             missing: gpu.alloc(ATTEND * keep * 8)?,
             late: gpu.alloc(ATTEND * keep * 8)?,
@@ -114,6 +115,10 @@ impl Far {
         Ok(far)
     }
 
+    /// Bytes of a layer in a chunk.
+    fn layer(&self) -> usize {
+        EACH * (2 * self.half + IXD * 2)
+    }
     /// Nothing is written yet, and each of the first blocks will have the slot of its own number.
     pub fn reset(&mut self) -> Result<()> {
         // a pass that failed may have left copies on their way
@@ -223,10 +228,10 @@ impl Far {
                         n += 1;
                     }
                     for (l, [k, v, index]) in rows.iter().enumerate() {
-                        let (to, place) = (l * LAYER + b % EACH * HALF, self.place(l, b) * HALF);
-                        chunk.store.save(to, k, place, n * HALF)?;
-                        chunk.store.save(to + EACH * HALF, v, place, n * HALF)?;
-                        chunk.store.save(l * LAYER + 2 * EACH * HALF + b % EACH * IXD * 2, index, b * IXD * 2, n * IXD * 2)?;
+                        let (to, place) = (l * self.layer() + b % EACH * self.half, self.place(l, b) * self.half);
+                        chunk.store.save(to, k, place, n * self.half)?;
+                        chunk.store.save(to + EACH * self.half, v, place, n * self.half)?;
+                        chunk.store.save(l * self.layer() + 2 * EACH * self.half + b % EACH * IXD * 2, index, b * IXD * 2, n * IXD * 2)?;
                     }
                     b += n;
                 }
@@ -267,7 +272,7 @@ impl Far {
         for (c, first) in (0..w.blocks).step_by(EACH).enumerate() {
             let n = EACH.min(w.blocks - first);
             for (i, to) in slots.iter().enumerate() {
-                a.side.load(&w.chunks[c].store, l * LAYER + i * EACH * HALF, to, (l % w.stages * w.blocks + first) * HALF, n * HALF)?;
+                a.side.load(&w.chunks[c].store, l * self.layer() + i * EACH * self.half, to, (l % w.stages * w.blocks + first) * self.half, n * self.half)?;
             }
         }
         a.ready[l].set(Some(&a.side))
@@ -278,7 +283,7 @@ impl Far {
         let Some(w) = &self.whole else { return Ok(None) };
         self.ahead.ready[l].hold(None)?;
         let at = l % w.stages * w.blocks;
-        Ok(Some(((at * HALF) as u64, (self.layers.len() * self.slots + l * self.ring - at) as u64, w.blocks as u64)))
+        Ok(Some(((at * self.half) as u64, (self.layers.len() * self.slots + l * self.ring - at) as u64, w.blocks as u64)))
     }
     /// Nobody reads layer `l` any more: its stage is for the next that has none.
     pub fn leave_stage(&self, l: usize, slots: [&Buffer; 2]) -> Result<()> {
@@ -301,7 +306,7 @@ impl Far {
             args.extend(counts.iter().flat_map(|c| [c.ptr, 2 * self.keep as u64]));
             let find = if counts.is_some() { &self.find_pairs } else { &self.find };
             find.launch(rows.div_ceil(256), (256, 1), 40, &args)?;
-            let args = [s.state.ptr, self.missing.ptr, self.addresses.ptr, (l * LAYER) as u64, (l * LAYER + EACH * HALF) as u64, k.ptr, v.ptr];
+            let args = [s.state.ptr, self.missing.ptr, self.addresses.ptr, (l * self.layer()) as u64, (l * self.layer() + EACH * self.half) as u64, k.ptr, v.ptr];
             self.fetch.launch(rows.min(160), (256, 1), 0, &args)
         }
     }

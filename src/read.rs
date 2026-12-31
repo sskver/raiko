@@ -104,7 +104,7 @@ pub struct Work {
 }
 
 impl Kernels {
-    pub fn new(gpu: &Gpu, large: &Module) -> Result<Self> {
+    pub fn new(gpu: &Gpu, large: &Module, kv: &dyn Fn(&str) -> String) -> Result<Self> {
         let tiles = gpu.module(PTX, Some(168))?;
         let k = |name: &str| large.kernel(name);
         let kernels = Self {
@@ -123,8 +123,8 @@ impl Kernels {
             chunk_solve: k("chunk_solve")?,
             chunk_run: k("chunk_run")?,
             recurrent_out: k("recurrent_out")?,
-            attend: k("attention_attend")?,
-            attend_pair: k("attention_pair")?,
+            attend: k(&kv("attention_attend"))?,
+            attend_pair: k(&kv("attention_pair"))?,
             gather_pair: k("attention_gather_pair")?,
             choose_pair: k("choose_pair")?,
             gather: k("attention_gather_read")?,

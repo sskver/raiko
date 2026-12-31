@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod attention;
+mod cells;
 mod choose;
 mod chunks;
 mod dense;

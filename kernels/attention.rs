@@ -1,6 +1,7 @@
 //! Attention, after its input matrices: `prepare` norms and rotates the heads and adds the tokens to the cache, `attend`
 //! does the softmax over a share of the cached tokens, `gather` puts the shares together and applies the gate.
 
+use crate::cells;
 use crate::tensor::*;
 use crate::shape::{ATTENTION_ROWS as INPUT, HD as S, IXD as IS, IXH as IQ, NKV as KV, NQH as Q, NROT as ROTATED, PAIR_SHARES, POOL, RING, SHARES};
 use crate::slots::home;
@@ -13,7 +14,7 @@ const ROLES: usize = Q + KV + IQ + 2;
 
 /// 256 threads.
 #[inline(always)]
-unsafe fn prepare(
+unsafe fn prepare<const INT8: bool>(
     input: *const f32,   // [T][INPUT]
     index: *const f32,   // [T][IQ * IS + IS]: index queries, raw index key
     q_norm: *const f32,  // [S]
@@ -22,7 +23,7 @@ unsafe fn prepare(
     ik_norm: *const f32, // [IS]
     rope: *const f32,    // [context][ROTATED]: cosines, then sines
     q: *mut f32,         // [T][Q][S]
-    k: *mut u16,         // f16 [cells][KV][S], a block where `home` says
+    k: *mut u16,         // rows of cells.rs, a block where `home` says
     v: *mut u16,
     iq: *mut f32,        // [T][IQ][IS]
     raw: *mut f32,       // [RING][IS]
@@ -46,7 +47,7 @@ unsafe fn prepare(
         } else if role < Q + KV {
             let h = role - Q;
             (x, size, norm, at) = (load_f32(input.add(Q * 2 * S + h * S + t)), S, k_norm, p);
-            store_half_if(true, v.add((cell * KV + h) * S + t), load_f32(input.add(Q * 2 * S + (KV + h) * S + t)));
+            cells::store::<INT8>(v, cell, h, load_f32(input.add(Q * 2 * S + (KV + h) * S + t)), sm);
         } else if role < Q + KV + IQ {
             (x, size, norm, at) = (load_f32(index.add(token * STRIDE + (role - Q - KV) * IS + t % IS)), IS, iq_norm, p);
         } else if role == ROLES - 2 {
@@ -86,7 +87,7 @@ unsafe fn prepare(
         if role < Q {
             store_if(true, q.add((token * Q + role) * S + t), x);
         } else if role < Q + KV {
-            store_half_if(true, k.add((cell * KV + role - Q) * S + t), x);
+            cells::store::<INT8>(k, cell, role - Q, x, sm);
         } else if role < Q + KV + IQ {
             store_if(t < IS, iq.add((token * IQ + role - Q - KV) * IS + t % IS), x);
         } else {
@@ -97,8 +98,8 @@ unsafe fn prepare(
 
 /// The softmax over a share of 64 cells, all worked on at once, on the tensor cores: a matrix instruction reads a key once for
 /// all 8 heads. Grid tokens * KV * SHARES, block 256.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn attention_attend(
+#[inline(always)]
+unsafe fn attend<const INT8: bool>(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
     own: u32, ring: u32, base: u32,
 ) {
@@ -153,9 +154,8 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
             } else {
                 cell
             };
-            let at = (cell * KV + kv) * S + e % (S / 8) * 8;
-            keys[i] = load4(k.add(at) as *const u32);
-            values[i] = load4(v.add(at) as *const u32);
+            keys[i] = cells::load::<INT8>(k, cell, kv, e % (S / 8) * 8);
+            values[i] = cells::load::<INT8>(v, cell, kv, e % (S / 8) * 8);
             i += 1;
         }
         let q = q.add((token * Q + kv * HEADS) * S);
@@ -176,7 +176,7 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
         let to = |i: usize| rows + ((i * 256 + t) / (S / 8) * PITCH + (i * 256 + t) % (S / 8) * 8) * 2;
         let mut i = 0;
         while i < LOADS {
-            put4(to(i), keys[i]);
+            put4(to(i), cells::open::<INT8>(keys[i]));
             i += 1;
         }
         barrier();
@@ -211,7 +211,7 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
         store_if(lane == 0, sums.add((place + warp) * 2 + 1), total);
         let mut i = 0;
         while i < LOADS {
-            put4(to(i), values[i]);
+            put4(to(i), cells::open::<INT8>(values[i]));
             i += 1;
         }
         barrier();
@@ -238,6 +238,22 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
     }
 }
 
+macro_rules! attend {
+    ($($name:ident: $int8:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
+            own: u32, ring: u32, base: u32,
+        ) {
+            unsafe { attend::<$int8>(q, k, v, part, sums, list, keep, position, own, ring, base) }
+        }
+    )*};
+}
+attend! {
+    attention_attend: false;
+    attention_attend_8: true;
+}
+
 /// Cells a GPU block of `attention_pair` works on.
 const PAIR_CELLS: usize = 64;
 
@@ -258,7 +274,7 @@ unsafe fn pair_count(counts: *const u32, pair: usize, listed: bool, first: usize
 /// The list has places, but numbers from `from` on, of blocks in the ring.
 /// PARTS, AHEAD and TWO are for experiments: GPU blocks for a pair, whether to fetch the next cells early, and pairs at all.
 #[inline(always)]
-pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool, const SPLIT: bool>(
+pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool, const SPLIT: bool, const INT8: bool>(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32, keep: u32,
     position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32, base: u32, from: u32,
 ) {
@@ -318,12 +334,12 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
 
         // a warp takes 8 rows, so two blocks, and a lane 8 values of each
         let fetch = |from: *const u16, first: usize| {
-            let at = |half: usize| from.add((visit(first / POOL + warp * 2 + half).0 * KV + kv) * S + lane * 8) as *const u32;
+            let at = |half: usize| visit(first / POOL + warp * 2 + half).0;
             let at = [at(0), at(1)];
             let mut x = [[0u32; 4]; LOADS];
             let mut i = 0;
             while i < LOADS {
-                x[i] = load4(at[i / POOL].add(i % POOL * KV * S / 2));
+                x[i] = cells::load::<INT8>(from, at[i / POOL] + i % POOL, kv, lane * 8);
                 i += 1;
             }
             x
@@ -357,7 +373,7 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
             }
             let mut i = 0;
             while i < LOADS {
-                put4(to(i), keys[i]);
+                put4(to(i), cells::open::<INT8>(keys[i]));
                 i += 1;
             }
             barrier();
@@ -404,7 +420,7 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
             }
             let mut i = 0;
             while i < LOADS {
-                put4(to(i), values[i]);
+                put4(to(i), cells::open::<INT8>(values[i]));
                 i += 1;
             }
             // the next keys are on their way while these are summed
@@ -457,28 +473,29 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
 }
 
 macro_rules! pair {
-    ($($name:ident: $parts:expr, $ahead:literal, $two:literal, $split:literal;)*) => {$(
+    ($($name:ident: $parts:expr, $ahead:literal, $two:literal, $split:literal, $int8:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32,
             keep: u32, position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32, base: u32, from: u32,
         ) {
-            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts, own, ring, base, from) }
+            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split, $int8>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts, own, ring, base, from) }
         }
     )*};
 }
 pair! {
-    attention_pair: PAIR_SHARES, false, true, false;
+    attention_pair: PAIR_SHARES, false, true, false, false;
+    attention_pair_8: PAIR_SHARES, false, true, false, true;
 }
 #[cfg(lab)]
 pair! {
-    lab_pair_4: 4, false, true, false;
-    lab_pair_8: 8, false, true, false;
-    lab_pair_16: 16, false, true, false;
-    lab_pair_ahead: 16, true, true, false;
-    lab_solo: 16, false, false, false;
-    lab_solo_ahead: 16, true, false, false;
-    lab_split: 8, false, true, true;
+    lab_pair_4: 4, false, true, false, false;
+    lab_pair_8: 8, false, true, false, false;
+    lab_pair_16: 16, false, true, false, false;
+    lab_pair_ahead: 16, true, true, false, false;
+    lab_solo: 16, false, false, false, false;
+    lab_solo_ahead: 16, true, false, false, false;
+    lab_split: 8, false, true, true, false;
 }
 
 /// `gather` for those pairs, y as f16. Grid tokens * Q, block 256.
@@ -552,13 +569,21 @@ unsafe fn gather<const HALF: bool>(part: *const f32, sums: *const f32, input: *c
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn attention_prepare(
-    input: *const f32, index: *const f32, q_norm: *const f32, k_norm: *const f32, iq_norm: *const f32, ik_norm: *const f32,
-    rope: *const f32, q: *mut f32, k: *mut u16, v: *mut u16, iq: *mut f32, raw: *mut f32, pooled: *mut u16, position: u32,
-    own: u32, ring: u32, base: u32,
-) {
-    unsafe { prepare(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring, base) }
+macro_rules! prepare {
+    ($($name:ident: $int8:literal;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "ptx-kernel" fn $name(
+            input: *const f32, index: *const f32, q_norm: *const f32, k_norm: *const f32, iq_norm: *const f32, ik_norm: *const f32,
+            rope: *const f32, q: *mut f32, k: *mut u16, v: *mut u16, iq: *mut f32, raw: *mut f32, pooled: *mut u16, position: u32,
+            own: u32, ring: u32, base: u32,
+        ) {
+            unsafe { prepare::<$int8>(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring, base) }
+        }
+    )*};
+}
+prepare! {
+    attention_prepare: false;
+    attention_prepare_8: true;
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {

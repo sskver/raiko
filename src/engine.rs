@@ -185,6 +185,8 @@ pub struct Engine<'a> {
     pub notes: Option<Notes>,
     /// the keys of all attention layers, then their values. None before `use_card` or `use_ram`
     kv: Rc<Buffer>,
+    /// are they int8? See kernels/cells.rs
+    pub small: bool,
     /// old keys and values in RAM, if the context may get longer than the card has room for
     pub far: Option<Far>,
     /// the head in 4 bits, if the drafter has it: finds the candidates that the int8 rows then judge
@@ -205,7 +207,13 @@ pub struct Engine<'a> {
     pub long: (read::Kernels, read::Work),
 }
 
-fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
+/// Bytes of a token's keys in an attention layer, and of its values, in f16 or int8.
+pub fn kv_row(small: bool) -> usize {
+    if small { KV_ROW_8 } else { KV_ROW }
+}
+/// `small`: those that work with keys and values in int8.
+fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
+    let kv = |name: &str| if small { format!("{name}_8") } else { name.to_string() };
     // blocks of 1024 threads need the smaller of the two
     let (small, large): (Module, Module) = (gpu.module(PTX, Some(64))?, gpu.module(PTX, Some(128))?);
     let sized = |t: usize| -> Result<Sized> {
@@ -224,11 +232,11 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         s.mix.prefer_shared()?;
         Ok(s)
     };
-    let long = read::Kernels::new(gpu, &large)?;
+    let long = read::Kernels::new(gpu, &large, &kv)?;
     let short = Kernels {
         sized: (1..=MAXT).chain([WIDE]).map(sized).collect::<Result<_>>()?,
-        prepare: large.kernel("attention_prepare")?,
-        attend: large.kernel("attention_attend")?,
+        prepare: large.kernel(&kv("attention_prepare"))?,
+        attend: large.kernel(&kv("attention_attend"))?,
         score: large.kernel("choose_score")?,
         score_read: large.kernel("choose_score_read")?,
         choose: large.kernel("choose_best")?,
@@ -460,9 +468,10 @@ impl Loader<'_> {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize) -> Result<Self> {
+    /// `small`: keys and values in int8, which take half the memory and round.
+    pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize, small: bool) -> Result<Self> {
         let context = context.next_multiple_of(POOL);
-        let (k, long) = kernels(&gpu)?;
+        let (k, long) = kernels(&gpu, small)?;
         let long = (long, read::Work::new(&gpu, context, keep, most)?);
         let load = Loader { gpu: &gpu, m, context };
         let t = |name: &str| m.gguf.tensor(name);
@@ -528,7 +537,7 @@ impl<'a> Engine<'a> {
         };
         // `lay_out` gives it memory
         let kv = gpu.alloc(4)?.into();
-        Ok(Self { kv, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { kv, small, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -570,12 +579,16 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// Bytes of a token's keys in an attention layer, and of its values.
+    pub fn kv_row(&self) -> usize {
+        kv_row(self.small)
+    }
     /// What grows with every token: the buffer, bytes for a token, and how many tokens share a row.
     pub fn token_rows(&self) -> Vec<(&Buffer, usize, usize)> {
         let mut rows = vec![];
         for l in &self.layers {
             if let Mixer::Attention { k, v, pooled, .. } = &l.mixer {
-                rows.extend([(k, NKV * HD * 2, 1), (v, NKV * HD * 2, 1), (pooled, IXD * 2 / POOL, POOL)]);
+                rows.extend([(k, self.kv_row(), 1), (v, self.kv_row(), 1), (pooled, IXD * 2 / POOL, POOL)]);
             }
         }
         rows
@@ -611,7 +624,7 @@ impl<'a> Engine<'a> {
     pub fn use_ram(&mut self, slots: usize, ring: usize, shelf: Rc<RefCell<Shelf>>) -> Result<()> {
         ensure!(self.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
         let module = self.gpu.module(PTX, Some(64))?;
-        self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), [self.context, self.keep, slots, ring], shelf)?);
+        self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), [self.context, self.keep, slots, ring], self.small, shelf)?);
         self.lay_out(slots, ring)
     }
     /// slots.rs's `own`, `ring` and `base` for an attention layer: without RAM each block has the place of its own number.
@@ -620,8 +633,8 @@ impl<'a> Engine<'a> {
     }
     /// Gives each attention layer its part of the memory for keys and values: first the slots of all, then their rings.
     fn lay_out(&mut self, slots: usize, ring: usize) -> Result<()> {
-        const BLOCK: usize = POOL * NKV * HD * 2;
-        let half = self.attentions().len() * (slots + ring) * BLOCK;
+        let block = POOL * self.kv_row();
+        let half = self.attentions().len() * (slots + ring) * block;
         if self.kv.bytes != 2 * half {
             // the old one has to go first, and that is when nobody has a part of it
             self.kv = self.gpu.alloc(4)?.into();
@@ -635,7 +648,7 @@ impl<'a> Engine<'a> {
         let mut a = 0;
         for l in &mut self.layers {
             if let Mixer::Attention { k, v, .. } = &mut l.mixer {
-                let at = a * slots * BLOCK;
+                let at = a * slots * block;
                 [*k, *v] = [at, half + at].map(|from| Buffer::part(&self.kv, from, half - at));
                 a += 1;
             }
@@ -655,7 +668,7 @@ impl<'a> Engine<'a> {
     /// blocks have room, for `use_card`. To be called once all else is on the card.
     pub fn slots_left(&self, ring: usize, spare: usize) -> Result<Option<usize>> {
         // what keys and values have now is given back first
-        let blocks = (self.gpu.free()? + self.kv.bytes).saturating_sub(spare) / (self.attentions().len() * POOL * NKV * HD * 4);
+        let blocks = (self.gpu.free()? + self.kv.bytes).saturating_sub(spare) / (self.attentions().len() * POOL * self.kv_row() * 2);
         // whole chunks: then none has blocks that may be fetched beside some that are still to be saved
         let slots = blocks.saturating_sub(ring) / EACH * EACH;
         ensure!(slots >= 2 * self.keep, "room for {blocks} blocks a layer, and the ring alone takes {ring}");
@@ -913,7 +926,7 @@ impl<'a> Engine<'a> {
             // and the streams, which it also writes
             "mix" => (2 * self.layers.len() + 1) * (D * 4 * t * 2) + self.layers.iter().flat_map(|l| &l.mix).chain([&self.head.0]).map(|m| whole(&m.0[..5])).sum::<usize>(),
             "recurrent" => mixers(&|m| if let Mixer::Recurrent { state, rest, .. } = m { state.bytes + whole(rest) } else { 0 }),
-            "attention_attend" => mixers(&|m| if let Mixer::Attention { .. } = m { t * len.min(self.keep * POOL) * NKV * HD * 4 } else { 0 }),
+            "attention_attend" => mixers(&|m| if let Mixer::Attention { .. } = m { t * len.min(self.keep * POOL) * self.kv_row() * 2 } else { 0 }),
             "choose_score" => mixers(&|m| if let Mixer::Attention { .. } = m { len / POOL * IXD * 2 } else { 0 }),
             "route" => self.layers.iter().map(|l| l.router.bytes + whole(&l.shared_gate_up)).sum(),
             "gate_up" => experts(&|l| whole(&l.gate_up.0)),

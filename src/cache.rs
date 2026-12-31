@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::engine::{Engine, fit};
+use crate::engine::{Engine, fit, kv_row};
 use crate::gpu::{Gpu, Place, Store};
 use crate::read;
-use crate::shape::{HD, IXD, NKV, POOL};
+use crate::shape::{IXD, POOL};
 
 /// Tokens of a chunk.
 const CHUNK: usize = 1024;
@@ -272,12 +272,12 @@ impl<M: Memory> Shelf<M> {
 }
 
 /// Bytes of a chunk: the keys, values and index of so many attention layers.
-fn chunk_bytes(layers: usize) -> usize {
-    layers * CHUNK * (2 * NKV * HD * 2 + IXD * 2 / POOL)
+fn chunk_bytes(layers: usize, small: bool) -> usize {
+    layers * CHUNK * (2 * kv_row(small) + IXD * 2 / POOL)
 }
 /// The longest conversation that leaves half of so many bytes for others.
-pub fn longest(bytes: usize, layers: usize) -> usize {
-    bytes / 2 / chunk_bytes(layers) * CHUNK
+pub fn longest(bytes: usize, layers: usize, small: bool) -> usize {
+    bytes / 2 / chunk_bytes(layers, small) * CHUNK
 }
 
 impl Cache {
@@ -337,7 +337,7 @@ impl Cache {
     pub fn needs(&self, e: &Engine, tokens: usize) -> usize {
         let state: usize = e.state(0, 0).iter().map(|p| p.bytes).sum();
         // with a log that is full it is an eighth more at the most
-        tokens.div_ceil(CHUNK) * chunk_bytes(e.token_rows().len() / 3) + 2 * (state + state / 8)
+        tokens.div_ceil(CHUNK) * chunk_bytes(e.token_rows().len() / 3, e.small) + 2 * (state + state / 8)
     }
     /// Gets memory before anybody waits for it, for a conversation of so many tokens and the snapshots that reading it takes.
     pub fn prepare(&mut self, e: &Engine, tokens: usize) -> Result<()> {
@@ -529,7 +529,7 @@ mod tests {
     #[test]
     fn half_of_the_ram_is_for_one() {
         // 21 KB a token
-        assert_eq!([0, 8_000_000_000, 64_000_000_000].map(|b| longest(b, 10)), [0, 188_416, 1_514_496]);
+        assert_eq!([0, 8_000_000_000, 64_000_000_000].map(|b| longest(b, 10, false)), [0, 188_416, 1_514_496]);
     }
 
     #[test]

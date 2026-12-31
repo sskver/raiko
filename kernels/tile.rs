@@ -65,7 +65,7 @@ pub(crate) unsafe fn load<const BITS: usize>(w: Matrices, group: usize) -> Raw {
 
 /// Two bytes of v as f16, less `bias`, times s, plus m.
 #[inline(always)]
-fn halves(v: u32, second: bool, bias: u32, s: u32, m: u32) -> u32 {
+pub(crate) fn halves(v: u32, second: bool, bias: u32, s: u32, m: u32) -> u32 {
     let sel: u32 = if second { 0x4342 } else { 0x4140 };
     let out: u32;
     // the f16 with 0x64 as its high byte and v as its low one is 1024 + v
