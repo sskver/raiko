@@ -94,8 +94,9 @@ raiko work MODEL IDS:IDS -d DRAFTER [-n TOKENS]
                                       are, and where the time goes
 raiko heads MODEL TEXTS -d DRAFTER [-n LAST]
                                         does the 4-bit head find the same best tokens as the whole one?
-raiko far MODEL IDS [-d DRAFTER] [-t SLOTS,RING]
-                                      are old keys and values in RAM the same as on the card? With numbers: for reading IDS
+raiko far MODEL IDS [-d DRAFTER] [-t SLOTS,RING,TOKENS]
+                                      are old keys and values in RAM the same as on the card? With numbers: for reading IDS,
+                                      whole layers in passes from TOKENS on
 raiko logits MODEL TEXTS --truth FILE [-n LAST]
                                       what comes after each token of texts, all of it, to FILE.0 ..
 raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
@@ -212,8 +213,8 @@ fn main() -> Result<()> {
                 return check::judge(&mut e, &m, ids, known);
             }
             if cmd == "far" {
-                if let [slots, ring] = sizes[..] {
-                    return check::far_read(&mut e, spine.as_ref(), &prompts[0], usize::MAX, slots, ring);
+                if let [slots @ (1024..), ring, whole_from] = sizes[..] {
+                    return check::far_read(&mut e, spine.as_ref(), &prompts[0], usize::MAX, slots, ring, whole_from);
                 }
                 return check::far(&mut e, spine.as_ref(), &prompts[0]);
             }

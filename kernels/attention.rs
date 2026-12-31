@@ -30,12 +30,13 @@ unsafe fn prepare(
     position: usize,
     own: u32,
     ring: u32,
+    base: u32,
 ) {
     unsafe {
         let (t, sm) = (thread(), shared());
         let (token, role) = (block() / ROLES, block() % ROLES);
         let p = position + token;
-        let cell = home(p / POOL, own, ring) * POOL + p % POOL;
+        let cell = home(p / POOL, own, ring, base) * POOL + p % POOL;
         let input = input.add(token * INPUT);
         const STRIDE: usize = IQ * IS + IS;
         // the head's values, their number and norm weights, and the position it is rotated to
@@ -99,7 +100,7 @@ unsafe fn prepare(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_attend(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
-    own: u32, ring: u32,
+    own: u32, ring: u32, base: u32,
 ) {
     const CELLS: usize = 64;
     const LOADS: usize = CELLS * S / 8 / 256; // of 8 values, for each thread
@@ -146,7 +147,7 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
             let row = if e / (S / 8) < count { e / (S / 8) } else { 0 };
             let cell = first + row;
             let cell = if cell >= kept {
-                home(finished, own, ring) * POOL + cell - kept
+                home(finished, own, ring, base) * POOL + cell - kept
             } else if chosen {
                 load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
             } else {
@@ -254,11 +255,12 @@ unsafe fn pair_count(counts: *const u32, pair: usize, listed: bool, first: usize
 /// stands in comes last, and is looked at cell by cell: the second token may see more of it.
 /// part: [pairs][KV][PARTS][2 HEADS][S]; sums the same with [2]. `listed`: is there a list (choose.rs), or do
 /// both look at everything? Grid pairs * KV * PARTS, block 256.
+/// The list has places, but numbers from `from` on, of blocks in the ring.
 /// PARTS, AHEAD and TWO are for experiments: GPU blocks for a pair, whether to fetch the next cells early, and pairs at all.
 #[inline(always)]
 pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool, const SPLIT: bool>(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32, keep: u32,
-    position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32,
+    position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32, base: u32, from: u32,
 ) {
     const CELLS: usize = PAIR_CELLS;
     const LOADS: usize = CELLS * S / 8 / 256; // of 8 values, for each thread
@@ -291,7 +293,7 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
         // of the block the first token stands in, how many cells each may see
         let own_a = at_a + 1 - finished * POOL;
         let own_b = if two && open { if own_a + 1 < POOL { own_a + 1 } else { POOL } } else { 0 };
-        let newest = home(finished, own, ring) * POOL;
+        let newest = home(finished, own, ring, base) * POOL;
         // a block of the walk: its first cell, and how many of its cells each may see
         let visit = |j: usize| {
             if j * POOL >= cells {
@@ -299,7 +301,9 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
             } else if j < count {
                 let entry = if listed { load_u32(list.add(j)) } else { j as u32 | 3 << 30 };
                 let sees = |yes: bool| if yes { POOL } else { 0 };
-                ((entry & 0x3fff_ffff) as usize * POOL, sees(entry >> 30 & 1 != 0), sees(two && entry >> 31 != 0))
+                let block = entry & 0x3fff_ffff;
+                let place = if block >= from { home(block as usize, own, ring, base) } else { block as usize };
+                (place * POOL, sees(entry >> 30 & 1 != 0), sees(two && entry >> 31 != 0))
             } else {
                 (newest, own_a, own_b)
             }
@@ -457,9 +461,9 @@ macro_rules! pair {
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32,
-            keep: u32, position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32,
+            keep: u32, position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32, base: u32, from: u32,
         ) {
-            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts, own, ring) }
+            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts, own, ring, base, from) }
         }
     )*};
 }
@@ -552,9 +556,9 @@ unsafe fn gather<const HALF: bool>(part: *const f32, sums: *const f32, input: *c
 pub unsafe extern "ptx-kernel" fn attention_prepare(
     input: *const f32, index: *const f32, q_norm: *const f32, k_norm: *const f32, iq_norm: *const f32, ik_norm: *const f32,
     rope: *const f32, q: *mut f32, k: *mut u16, v: *mut u16, iq: *mut f32, raw: *mut f32, pooled: *mut u16, position: u32,
-    own: u32, ring: u32,
+    own: u32, ring: u32, base: u32,
 ) {
-    unsafe { prepare(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring) }
+    unsafe { prepare(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring, base) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {

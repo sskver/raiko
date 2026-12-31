@@ -178,6 +178,8 @@ pub struct Engine<'a> {
     pub chunks: bool,
     /// what DSpine 2 wants to know of the last tokens, if it is there
     pub notes: Option<Notes>,
+    /// the keys of all attention layers, then their values
+    kv: Rc<Buffer>,
     /// old keys and values in RAM, if the context may get longer than the card has room for
     pub far: Option<Far>,
     /// the head in 4 bits, if the drafter has it: finds the candidates that the int8 rows then judge
@@ -400,8 +402,9 @@ impl Loader<'_> {
                     self.upload(t("indexer.q_norm.weight")?)?,
                     self.upload(t("indexer.k_norm.weight")?)?,
                 ],
-                k: self.gpu.zeros(self.context * NKV * HD * 2)?,
-                v: self.gpu.zeros(self.context * NKV * HD * 2)?,
+                // `lay_out` gives them memory
+                k: self.gpu.alloc(4)?,
+                v: self.gpu.alloc(4)?,
                 raw: self.gpu.zeros(RING * IXD * 4)?,
                 pooled: self.gpu.zeros(self.context / POOL * IXD * 2)?,
             }
@@ -516,7 +519,11 @@ impl<'a> Engine<'a> {
             likely: [floats(CANDIDATES)?, floats(CANDIDATES)?, floats(1)?],
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        let attentions = layers.iter().filter(|l: &&Layer| matches!(l.mixer, Mixer::Attention { .. })).count();
+        let kv = gpu.zeros(attentions * context * NKV * HD * 4)?.into();
+        let mut e = Self { kv, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None };
+        e.lay_out(context / POOL);
+        Ok(e)
     }
 
     /// Books the time since the last call under a name.
@@ -599,15 +606,33 @@ impl<'a> Engine<'a> {
         ensure!(self.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
         let module = self.gpu.module(PTX, Some(64))?;
         self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), self.context, self.keep, slots, ring)?);
+        self.lay_out(slots);
         Ok(())
     }
-    /// slots.rs's `own` and `ring`: without RAM each block has the place of its own number.
-    pub fn home(&self) -> [u64; 2] {
-        self.far.as_ref().map_or([(self.context / POOL) as u64, 1], Far::home)
+    /// slots.rs's `own`, `ring` and `base` for an attention layer: without RAM each block has the place of its own number.
+    pub fn home(&self, l: usize) -> [u64; 3] {
+        self.far.as_ref().map_or([(self.context / POOL) as u64, 1, 0], |f| f.home(l))
+    }
+    /// Gives each attention layer its part of the memory for keys and values: first the slots of all, then their rings.
+    fn lay_out(&mut self, slots: usize) {
+        let half = self.kv.bytes / 2;
+        let mut a = 0;
+        for l in &mut self.layers {
+            if let Mixer::Attention { k, v, .. } = &mut l.mixer {
+                let at = a * slots * POOL * NKV * HD * 2;
+                [*k, *v] = [at, half + at].map(|from| Buffer::part(&self.kv, from, half - at));
+                a += 1;
+            }
+        }
     }
     /// Keys and values of each attention layer.
-    fn attentions(&self) -> Vec<[&Buffer; 2]> {
+    pub fn attentions(&self) -> Vec<[&Buffer; 2]> {
         self.layers.iter().filter_map(|l| if let Mixer::Attention { k, v, .. } = &l.mixer { Some([k, v]) } else { None }).collect()
+    }
+    /// All of it on the card again. To be called with no tokens in it.
+    pub fn leave_ram(&mut self) {
+        self.far = None;
+        self.lay_out(self.context / POOL);
     }
     /// What has to be done before a pass writes `t` tokens.
     pub fn make_room(&mut self, t: usize) -> Result<()> {
@@ -743,7 +768,8 @@ impl<'a> Engine<'a> {
                     let mut args =
                         [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
-                    args.extend(self.home());
+                    let home = self.home(attention(l));
+                    args.extend(home);
                     self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
                     let notes = self.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
                     let asked = self.choose(t, self.tokens.len(), s.iq.ptr, pooled, false, notes.map(|n| n.1))?;
@@ -755,8 +781,8 @@ impl<'a> Engine<'a> {
                         far.bring(attention(l), list, None, t * self.keep, &far.places, [keys, values])?;
                         list = &far.places;
                     }
-                    let [own, ring] = self.home();
-                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, list.ptr, self.keep as u64, pos, own, ring];
+                    let [own, ring, base] = home;
+                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, list.ptr, self.keep as u64, pos, own, ring, base];
                     self.k.attend.launch(t * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
                     self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;

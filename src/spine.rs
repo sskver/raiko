@@ -91,7 +91,7 @@ pub struct Inputs {
     states: Vec<[u64; 2]>,
     logged: usize,
     /// where blocks are, see Engine::home
-    home: [u64; 2],
+    home: Vec<[u64; 3]>,
 }
 
 /// A matrix of 4 or 8 bits and its scales.
@@ -421,7 +421,7 @@ impl<'a> Spine<'a> {
             blocks: cells.div_ceil(POOL),
             states: own[..2].iter().map(|b| [b.ptr, log.ptr]).collect(),
             logged: 0,
-            home: [u32::MAX as u64, 1],
+            home: vec![[u32::MAX as u64, 1, 0]; LAYERS],
         };
         own.push(log);
         Ok((inputs, own))
@@ -453,7 +453,7 @@ impl<'a> Spine<'a> {
         }
         let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged, home: e.home() })
+        Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
     }
     /// For checks: makes something of what `look` has found wrong.
     pub fn spoil(&self, e: &Engine, seen: &mut Inputs, what: Spoil) -> Result<()> {
@@ -677,7 +677,7 @@ impl<'a> Spine<'a> {
         ensure!(shares <= SHARES, "too many cells");
         let [k, v] = seen.kv[l];
         let list = if self.moved[l].get() { &self.places[l] } else { &self.lists[l] };
-        let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[0], seen.home[1]];
+        let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
         self.run("spine_look", NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
         let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
         self.run("spine_gather", ROWS * NQH, 256, 256, &args)?;

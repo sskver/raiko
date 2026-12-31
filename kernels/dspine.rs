@@ -390,13 +390,13 @@ const PITCH: usize = HD + 8;
 /// Where a cell is. Those of index blocks 0 .. far are at the places in `list`, those after follow each other from `near` on, where slots.rs's
 /// `home` says.
 #[inline(always)]
-unsafe fn cell(i: usize, list: *const u32, far: usize, near: usize, blocks: usize, len: usize, own: u32, ring: u32) -> (usize, bool) {
+unsafe fn cell(i: usize, list: *const u32, far: usize, near: usize, blocks: usize, len: usize, own: u32, ring: u32, base: u32) -> (usize, bool) {
     unsafe {
         let b = i / POOL;
         let from = load_u32(list.add(if b < far { b } else { 0 })) as usize;
         let block = if b < far { 0 } else { near + b - far };
         let live = b < blocks && block * POOL + i % POOL < len;
-        let place = if b < far { from } else { home(block, own, ring) };
+        let place = if b < far { from } else { home(block, own, ring, base) };
         (if live { place * POOL + i % POOL } else { 0 }, live)
     }
 }
@@ -407,7 +407,7 @@ unsafe fn cell(i: usize, list: *const u32, far: usize, near: usize, blocks: usiz
 pub unsafe extern "ptx-kernel" fn spine_look(
     q: *const f32,       // [ROWS][NQH][HD]
     keys: *const u16, values: *const u16, // f16 [context][NKV][HD]
-    list: *const u32, far: u32, near: u32, blocks: u32, len: u32, own: u32, ring: u32,
+    list: *const u32, far: u32, near: u32, blocks: u32, len: u32, own: u32, ring: u32, base: u32,
     part: *mut f32,      // [shares][NKV][QUERIES][HD]
     sums: *mut f32,      // [shares][NKV][QUERIES][2]: the largest score, the sum
 ) {
@@ -424,7 +424,7 @@ pub unsafe extern "ptx-kernel" fn spine_look(
             while i < CELLS * HD / 2048 {
                 let e = i * 2048 + t * 8;
                 let (c, d) = (e / HD, e % HD);
-                let (token, _) = cell(share * CELLS + c, list, far as usize, near as usize, blocks as usize, len as usize, own, ring);
+                let (token, _) = cell(share * CELLS + c, list, far as usize, near as usize, blocks as usize, len as usize, own, ring, base);
                 put4(cells + (c * PITCH + d) * 2, load4(from.add((token * NKV + kv) * HD + d) as *const u32));
                 i += 1;
             }
@@ -473,7 +473,7 @@ pub unsafe extern "ptx-kernel" fn spine_look(
         let mut v = [f32::NEG_INFINITY; 16];
         let (mut most, mut i) = (f32::NEG_INFINITY, 0);
         while i < 16 {
-            let (_, live) = cell(share * CELLS + first + i, list, far as usize, near as usize, blocks as usize, len as usize, own, ring);
+            let (_, live) = cell(share * CELLS + first + i, list, far as usize, near as usize, blocks as usize, len as usize, own, ring, base);
             v[i] = if live { get_f32(scores + (row * CELLS + first + i) * 4) * (1.0 / 16.0) } else { v[i] };
             most = larger(most, v[i]);
             i += 1;

@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use anyhow::{Result, ensure};
 
-use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
+use crate::gpu::{Buffer, Gpu, Kernel, Mark, Module, Place, Side, Store};
 use crate::read::ATTEND;
 use crate::shape::{HD, IXD, NKV, POOL, WIDE};
 
@@ -27,8 +27,30 @@ struct Slots {
     state: Buffer,
 }
 
+/// Copying whole layers while others are computed. The slots of all layers are then room for some whole ones, a stage each.
+struct Ahead {
+    side: Side,
+    /// passed once all before the pass is done, the copies to RAM too
+    start: Mark,
+    /// for each layer: once it is on its stage, and once nobody reads it any more
+    ready: Vec<Mark>,
+    free: Vec<Mark>,
+}
+/// How the pass that runs now gets its old blocks, if in whole layers: the first `blocks` are on the stages, all others in the rings.
+#[derive(Clone, Copy)]
+struct Whole {
+    blocks: usize,
+    stages: usize,
+}
+
 pub struct Far {
     gpu: Gpu,
+    ahead: Ahead,
+    whole: Option<Whole>,
+    /// passes of so many tokens and more copy whole layers
+    pub whole_from: usize,
+    /// how many have
+    pub wholes: usize,
     find: Kernel,
     find_pairs: Kernel,
     fetch: Kernel,
@@ -57,6 +79,15 @@ impl Far {
         let layer = || Ok(Slots { table: gpu.alloc(blocks * 4)?, owner: gpu.alloc(slots * 4)?, used: gpu.alloc(slots * 4)?, state: gpu.alloc(7 * 4)? });
         let mut far = Self {
             gpu: gpu.clone(),
+            ahead: Ahead {
+                side: gpu.side()?,
+                start: gpu.new_mark()?,
+                ready: (0..layers).map(|_| gpu.new_mark()).collect::<Result<_>>()?,
+                free: (0..layers).map(|_| gpu.new_mark()).collect::<Result<_>>()?,
+            },
+            whole: None,
+            whole_from: 4096,
+            wholes: 0,
             find: module.kernel("slots_find")?,
             find_pairs: module.kernel("slots_find_pairs")?,
             fetch: module.kernel("slots_fetch")?,
@@ -79,6 +110,9 @@ impl Far {
 
     /// Nothing is written yet, and each of the first blocks will have the slot of its own number.
     pub fn reset(&mut self) -> Result<()> {
+        // a pass that failed may have left copies on their way
+        self.gpu.sync()?;
+        self.whole = None;
         for l in &self.layers {
             let own = |n: usize, of: usize| (0..n as u32).map(|i| if (i as usize) < of { i } else { u32::MAX }).collect::<Vec<_>>();
             let (blocks, slots) = (l.table.bytes / 4, l.owner.bytes / 4);
@@ -92,28 +126,35 @@ impl Far {
         Ok(())
     }
 
-    /// Where the kernels put a new block and find the newest: the first that has no slot of its own, and the length of the ring.
-    pub fn home(&self) -> [u64; 2] {
-        [self.slots as u64, self.ring as u64]
+    /// Where the kernels put a new block and find the newest: the first that has no slot of its own, the length of the ring, and
+    /// where the layer's ring starts, in blocks from its first slot. The slots of all layers come before all rings.
+    pub fn home(&self, l: usize) -> [u64; 3] {
+        [self.slots as u64, self.ring as u64, (self.layers.len() * self.slots - l * self.slots + l * self.ring) as u64]
     }
-    fn place(&self, b: usize) -> usize {
-        if b < self.slots { b } else { self.slots + (b - self.slots) % self.ring }
+    fn place(&self, l: usize, b: usize) -> usize {
+        if b < self.slots { b } else { self.home(l)[2] as usize + (b - self.slots) % self.ring }
     }
-    /// Is anything no longer where `home` says?
+    /// Are there blocks that are not at their number? They are in the ring, and later others were given up.
     pub fn full(&self) -> bool {
-        self.top > self.slots + self.ring
+        self.top > self.slots
     }
 
-    /// So many tokens, an even number, never want more blocks together than there are slots.
+    /// So many tokens, an even number, never want more blocks together than there are slots. With whole layers there is no limit.
     pub fn group(&self) -> usize {
+        if self.whole.is_some() {
+            return usize::MAX;
+        }
         self.slots / self.keep / 2 * 2
     }
 
     /// Before a pass that writes tokens `len` to `len + t`; those before will stay. `rows`: the keys and values of each layer.
     pub fn before(&mut self, len: usize, t: usize, rows: &[[&Buffer; 2]]) -> Result<()> {
         let done = len / POOL;
+        let top = self.top.max((len + t).div_ceil(POOL));
+        let stages = (rows.len() * self.slots / done.max(1)).min(rows.len());
+        let whole = t > WIDE && t >= self.whole_from && done >= self.slots && stages > 0;
         ensure!(!self.full() || t > WIDE || t * self.keep <= self.slots, "{} slots, and {t} tokens may want {} blocks", self.slots, t * self.keep);
-        if done >= self.saved + BATCH {
+        if done >= self.saved + if whole { 1 } else { BATCH } {
             while self.chunks.len() * EACH < done {
                 let store = self.gpu.store(Place::Ram, rows.len() * LAYER)?;
                 self.addresses.write(self.chunks.len() * 8, &[store.address().expect("it is in RAM")])?;
@@ -123,29 +164,82 @@ impl Far {
             while b < done {
                 // as many as lie together in both places
                 let mut n = 1;
-                while b + n < done && !(b + n).is_multiple_of(EACH) && self.place(b + n) == self.place(b) + n {
+                while b + n < done && !(b + n).is_multiple_of(EACH) && self.place(0, b + n) == self.place(0, b) + n {
                     n += 1;
                 }
                 for (l, halves) in rows.iter().enumerate() {
                     for (i, from) in halves.iter().enumerate() {
-                        self.chunks[b / EACH].save(l * LAYER + (i * EACH + b % EACH) * HALF, from, self.place(b) * HALF, n * HALF)?;
+                        self.chunks[b / EACH].save(l * LAYER + (i * EACH + b % EACH) * HALF, from, self.place(l, b) * HALF, n * HALF)?;
                     }
                 }
                 b += n;
             }
             self.saved = done;
         }
-        self.top = self.top.max((len + t).div_ceil(POOL));
-        ensure!(self.top < self.saved + self.ring || self.top <= self.slots + self.ring, "blocks would leave the ring before they are in RAM");
+        self.top = top;
+        // the first `slots` blocks are not in the ring
+        ensure!(self.top < self.saved.max(self.slots) + self.ring, "blocks would leave the ring before they are in RAM");
+        if whole {
+            self.whole = Some(Whole { blocks: done, stages });
+            self.wholes += 1;
+            self.ahead.start.set(None)?;
+            (0..stages).try_for_each(|l| self.copy_ahead(l, rows[0]))?;
+        }
         Ok(())
     }
 
-    /// Gets the listed blocks of a layer to the card, and says in `places` where they are. `counts`: for the lists of pairs of tokens.
+    /// After a pass, once the GPU has done all of it.
+    pub fn after(&mut self) -> Result<()> {
+        if self.whole.take().is_none() {
+            return self.fetched().map(|_| ());
+        }
+        // its layers lie where the slots are
+        for l in &self.layers {
+            l.table.write(0, &vec![u32::MAX; l.table.bytes / 4])?;
+            l.owner.write(0, &vec![u32::MAX; l.owner.bytes / 4])?;
+            l.used.clear()?;
+        }
+        Ok(())
+    }
+
+    /// Orders the copy of a layer to its stage. `slots`: the first layer's, where the room for the stages begins.
+    fn copy_ahead(&self, l: usize, slots: [&Buffer; 2]) -> Result<()> {
+        let (Some(w), a) = (self.whole, &self.ahead) else { return Ok(()) };
+        a.start.hold(Some(&a.side))?;
+        if l >= w.stages {
+            a.free[l - w.stages].hold(Some(&a.side))?;
+        }
+        for (c, first) in (0..w.blocks).step_by(EACH).enumerate() {
+            let n = EACH.min(w.blocks - first);
+            for (i, to) in slots.iter().enumerate() {
+                a.side.load(&self.chunks[c], l * LAYER + i * EACH * HALF, to, (l % w.stages * w.blocks + first) * HALF, n * HALF)?;
+            }
+        }
+        a.ready[l].set(Some(&a.side))
+    }
+    /// If this pass copies whole layers: waits for layer `l`, and says where its keys and values are, in bytes from the first layer's
+    /// slots, where its ring starts from there, and the first block that is in the ring.
+    pub fn stage(&self, l: usize) -> Result<Option<(u64, u64, u64)>> {
+        let Some(w) = self.whole else { return Ok(None) };
+        self.ahead.ready[l].hold(None)?;
+        let at = l % w.stages * w.blocks;
+        Ok(Some(((at * HALF) as u64, (self.layers.len() * self.slots + l * self.ring - at) as u64, w.blocks as u64)))
+    }
+    /// Nobody reads layer `l` any more: its stage is for the next that has none.
+    pub fn leave_stage(&self, l: usize, slots: [&Buffer; 2]) -> Result<()> {
+        let Some(w) = self.whole else { return Ok(()) };
+        self.ahead.free[l].set(None)?;
+        if l + w.stages < self.layers.len() { self.copy_ahead(l + w.stages, slots) } else { Ok(()) }
+    }
+
+    /// Gets the listed blocks of a layer to the card and says in `places` where they are. Not in a pass that copies whole layers.
+    /// `counts`: for the lists of pairs of tokens.
     pub fn bring(&self, l: usize, list: &Buffer, counts: Option<&Buffer>, rows: usize, places: &Buffer, [k, v]: [&Buffer; 2]) -> Result<()> {
         ensure!(rows * 4 <= places.bytes && rows * 8 <= self.missing.bytes, "a list of {rows} blocks");
         self.launch.set(self.launch.get() + 1);
         let s = &self.layers[l];
-        let numbers = [rows, self.slots, self.ring, self.slots, self.top, self.launch.get() as usize].map(|n| n as u64);
+        let base = self.home(l)[2] as usize;
+        let numbers = [rows, self.slots, self.ring, self.slots, self.top, self.launch.get() as usize, base].map(|n| n as u64);
         let mut args = [[&s.table, &s.owner, &s.used, &s.state, list, places, &self.missing, &self.late].map(|b| b.ptr).to_vec(), numbers.to_vec()].concat();
         // SAFETY: slots.rs's parameters
         unsafe {
@@ -162,5 +256,12 @@ impl Far {
         let states = self.layers.iter().map(|l| l.state.read_f32(4)).collect::<Result<Vec<_>>>()?;
         ensure!(states.iter().all(|s| s[3].to_bits() == 0), "too few slots for a pass");
         Ok(states.iter().map(|s| s[2].to_bits() as usize).sum())
+    }
+}
+
+impl Drop for Far {
+    fn drop(&mut self) {
+        // nothing may be on its way when the memory goes
+        let _ = self.gpu.sync();
     }
 }

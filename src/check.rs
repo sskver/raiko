@@ -1024,7 +1024,7 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
             println!("{slots} slots, a ring of {ring}: {passes} passes, all the same; {:.1} blocks fetched a pass and layer, {by_drafter} for {asked} rounds of drafts", far.fetched()? as f64 / passes as f64 / 10.0);
             ensure!(by_drafter == 0, "the drafter wants blocks that the model has not just used");
         }
-        e.far = None;
+        e.leave_ram();
     }
     e.reset()
 }
@@ -1056,13 +1056,14 @@ pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<(
 }
 
 /// The same for reading, in passes of about `step` tokens, and for what is written and drafted after it.
-pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usize, slots: usize, ring: usize) -> Result<()> {
+pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usize, slots: usize, ring: usize, whole_from: usize) -> Result<()> {
     const WRITTEN: usize = 60;
     let mut first: Vec<Vec<u32>> = vec![];
     for with in [false, true] {
         e.reset()?;
         if with {
             e.use_ram(slots, ring)?;
+            e.far.iter_mut().for_each(|f| f.whole_from = whole_from);
         }
         let mut seen: Vec<Vec<u32>> = vec![];
         let prompt = &text[..text.len() - WRITTEN - 1];
@@ -1086,11 +1087,11 @@ pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usi
         }
         if let Some(far) = &e.far {
             ensure!(far.full(), "everything fitted, so this checked nothing");
-            println!("{slots} slots, a ring of {ring}: {} tokens read in {time:.2} s, {:.0} blocks fetched a layer", prompt.len(), read as f64 / 10.0);
+            println!("{slots} slots, a ring of {ring}: {} tokens read in {time:.2} s, {:.0} blocks fetched a layer, {} passes with whole layers", prompt.len(), read as f64 / 10.0, far.wholes);
         } else {
             println!("all on the card: {} tokens read in {time:.2} s", prompt.len());
         }
-        e.far = None;
+        e.leave_ram();
         if with {
             let same = first.iter().zip(&seen).take_while(|(a, b)| a == b).count();
             ensure!(same == first.len(), "result {same} of {} is another", first.len());
@@ -1280,7 +1281,8 @@ pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>
     }
     report("ten times the same", steady(e, spine, &prompt));
     report("old keys and values in RAM", far(e, spine, &prompt[..11_500]));
-    report("the same for reading", far_read(e, spine, &prompt, 1528, 2900, 650));
+    report("the same for reading", far_read(e, spine, &prompt, 1528, 2900, 650, usize::MAX));
+    report("the same with whole layers", far_read(e, spine, &prompt, 1528, 2900, 650, 1));
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));
     let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];

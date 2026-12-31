@@ -265,7 +265,7 @@ fn slots(gpu: &Gpu) -> Result<()> {
                 lists.extend(list.into_iter().map(|b| b as u32));
             }
             let on_gpu = gpu.upload(&lists)?;
-            let numbers = [rows, slots, ring, own, blocks, launch].map(|n| n as u64);
+            let numbers = [rows, slots, ring, own, blocks, launch, slots].map(|n| n as u64);
             let args = [[&table, &owner, &used, &state, &on_gpu, &places, &missing, &late].map(|b| b.ptr).to_vec(), numbers.to_vec()].concat();
             // SAFETY: slots.rs's parameters
             times[0].push(gpu.time(|| unsafe { find.launch(rows / 256, (256, 1), 40, &args) })? * 1e3);
@@ -588,12 +588,12 @@ fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
             let ptr = |b: &Buffer| b.ptr;
             let (args, blocks, shared);
             if i == 0 {
-                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(&single), KEEP as u64, position as u64, 1 << 30, 1];
+                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(&single), KEEP as u64, position as u64, 1 << 30, 1, 0];
                 (blocks, shared) = (T * 2 * 33, 8 * 1280 + 64 * 264 * 2 + 16 * 72 * 2);
             } else {
                 let solo = name.contains("solo");
                 let (list, n) = if solo { (&alone, &ones) } else { (&both, &counts) };
-                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(list), ptr(n), KEEP as u64, position as u64, T as u64, 1, ptr(&starts), 1 << 30, 1];
+                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(list), ptr(n), KEEP as u64, position as u64, T as u64, 1, ptr(&starts), 1 << 30, 1, 0, 1 << 30];
                 (blocks, shared) = (if solo { T } else { T / 2 } * 2 * parts, SHARED);
             }
             // SAFETY: attention.rs's parameters

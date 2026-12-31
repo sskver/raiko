@@ -53,6 +53,9 @@ driver! {
     cuFuncGetAttribute(*mut c_int, c_int, Handle);
     cuFuncSetAttribute(Handle, c_int, c_int);
     cuLaunchKernel(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut *mut c_void, *mut *mut c_void);
+    cuStreamCreate(*mut Handle, c_uint);
+    cuStreamDestroy_v2(Handle);
+    cuStreamWaitEvent(Handle, Handle, c_uint);
     cuEventCreate(*mut Handle, c_uint);
     cuEventDestroy_v2(Handle);
     cuEventRecord(Handle, Handle);
@@ -108,6 +111,8 @@ pub struct Gpu(Rc<Context_>);
 /// Device memory, freed when dropped.
 pub struct Buffer {
     gpu: Gpu,
+    /// of which it is a part, if it is one
+    whole: Option<Rc<Buffer>>,
     pub ptr: u64,
     pub bytes: usize,
 }
@@ -179,6 +184,12 @@ pub struct Kernel {
 
 struct Event<'a>(&'a Gpu, Handle);
 
+/// A second queue, for copies that go on while kernels run. Nothing in it waits for the kernels, nor they for it, but for a `Mark`.
+/// `Gpu::sync` waits for both.
+pub struct Side(Gpu, Handle);
+/// A point in one queue that the other can wait for.
+pub struct Mark(Gpu, Handle);
+
 impl Gpu {
     pub fn open(index: i32) -> Result<Self> {
         let d = Driver::load()?;
@@ -206,7 +217,7 @@ impl Gpu {
         let mut ptr = 0;
         // SAFETY: a plain allocation
         d.check(unsafe { (d.cuMemAlloc_v2)(&mut ptr, bytes) }, "allocating GPU memory")?;
-        Ok(Buffer { gpu: self.clone(), ptr, bytes })
+        Ok(Buffer { gpu: self.clone(), whole: None, ptr, bytes })
     }
 
     pub fn store(&self, place: Place, bytes: usize) -> Result<Store> {
@@ -322,6 +333,22 @@ impl Gpu {
         Ok(Event(self, e))
     }
 
+    pub fn side(&self) -> Result<Side> {
+        // the kernels' queue is CUDA's oldest, which waits for all others unless they say so
+        const NON_BLOCKING: c_uint = 1;
+        let (d, mut s) = (&self.0.driver, null_mut());
+        // SAFETY: destroyed by Side's drop
+        d.check(unsafe { (d.cuStreamCreate)(&mut s, NON_BLOCKING) }, "a second queue")?;
+        Ok(Side(self.clone(), s))
+    }
+    pub fn new_mark(&self) -> Result<Mark> {
+        const NO_TIMES: c_uint = 2;
+        let (d, mut e) = (&self.0.driver, null_mut());
+        // SAFETY: destroyed by Mark's drop
+        d.check(unsafe { (d.cuEventCreate)(&mut e, NO_TIMES) }, "event")?;
+        Ok(Mark(self.clone(), e))
+    }
+
     /// Milliseconds the GPU takes from the first to the last thing `f` launches.
     pub fn time(&self, f: impl FnOnce() -> Result<()>) -> Result<f32> {
         let (a, b) = (self.event()?, self.event()?);
@@ -333,6 +360,45 @@ impl Gpu {
         // SAFETY: both are recorded and done
         d.check(unsafe { (d.cuEventElapsedTime)(&mut ms, a.1, b.1) }, "event")?;
         Ok(ms)
+    }
+}
+
+impl Mark {
+    fn queue(side: Option<&Side>) -> Handle {
+        side.map_or(null_mut(), |s| s.1)
+    }
+    /// Passed once all that is in the queue now is done: the kernels' or the other one.
+    pub fn set(&self, side: Option<&Side>) -> Result<()> {
+        let d = &self.0.0.driver;
+        // SAFETY: both are alive
+        d.check(unsafe { (d.cuEventRecord)(self.1, Self::queue(side)) }, "event")
+    }
+    /// What comes into the queue from now on waits for where the mark was last set. If it never was, for nothing.
+    pub fn hold(&self, side: Option<&Side>) -> Result<()> {
+        let d = &self.0.0.driver;
+        // SAFETY: both are alive
+        d.check(unsafe { (d.cuStreamWaitEvent)(Self::queue(side), self.1, 0) }, "waiting for the other queue")
+    }
+}
+impl Side {
+    /// Copies from a store in RAM. Neither may change or go before that is done.
+    pub fn load(&self, from: &Store, from_at: usize, to: &Buffer, to_at: usize, bytes: usize) -> Result<()> {
+        from.fits(from_at, to, to_at, bytes)?;
+        let (d, at) = (&self.0.0.driver, from.address().context("not in RAM")? + from_at as u64);
+        // SAFETY: both ranges are inside their memory
+        d.check(unsafe { (d.cuMemcpyHtoDAsync_v2)(to.ptr + to_at as u64, at as *const c_void, bytes, self.1) }, "copying ahead")
+    }
+}
+impl Drop for Mark {
+    fn drop(&mut self) {
+        // SAFETY: made in Gpu::new_mark; the driver keeps what a queue still needs
+        unsafe { (self.0.0.driver.cuEventDestroy_v2)(self.1) };
+    }
+}
+impl Drop for Side {
+    fn drop(&mut self) {
+        // SAFETY: made in Gpu::side
+        unsafe { (self.0.0.driver.cuStreamDestroy_v2)(self.1) };
     }
 }
 
@@ -375,6 +441,11 @@ impl Drop for Event<'_> {
 }
 
 impl Buffer {
+    /// The memory lives as long as any part of it.
+    pub fn part(whole: &Rc<Buffer>, at: usize, bytes: usize) -> Buffer {
+        assert!(at + bytes <= whole.bytes, "a part of {bytes} bytes at {at}");
+        Buffer { gpu: whole.gpu.clone(), whole: Some(whole.clone()), ptr: whole.ptr + at as u64, bytes }
+    }
     pub fn write<T: Copy>(&self, at: usize, v: &[T]) -> Result<()> {
         let n = size_of_val(v);
         ensure!(at + n <= self.bytes, "writing past the end of a GPU buffer");
@@ -421,8 +492,10 @@ impl Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: allocated in Gpu::alloc
-        unsafe { (self.gpu.0.driver.cuMemFree_v2)(self.ptr) };
+        if self.whole.is_none() {
+            // SAFETY: allocated in Gpu::alloc
+            unsafe { (self.gpu.0.driver.cuMemFree_v2)(self.ptr) };
+        }
     }
 }
 
@@ -535,7 +608,7 @@ impl Module {
         let (mut ptr, mut bytes) = (0, 0);
         // SAFETY: the module is loaded and the name ends with a zero
         gpu.0.driver.check(unsafe { (gpu.0.driver.cuModuleGetGlobal_v2)(&mut ptr, &mut bytes, self.0.raw, text.as_ptr()) }, name)?;
-        Ok(std::mem::ManuallyDrop::new(Buffer { gpu: gpu.clone(), ptr, bytes }))
+        Ok(std::mem::ManuallyDrop::new(Buffer { gpu: gpu.clone(), whole: None, ptr, bytes }))
     }
 }
 impl Drop for Loaded {

@@ -292,13 +292,13 @@ impl Engine<'_> {
                 // SAFETY: the parameters of dense.rs and attention.rs
                 unsafe {
                     self.tile(&[index_long.ptr, 0, 0, 0], 16, N, INDEX_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.index_rows.ptr)?;
-                    let [own, ring] = self.home();
+                    let [own, ring, base] = self.home(attention(l));
                     for first in (0..t).step_by(RINGED) {
                         let count = RINGED.min(t - first);
                         let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
                         let args = [
                             at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.rope.ptr,
-                            at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64, own, ring,
+                            at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64, own, ring, base,
                         ];
                         self.k.prepare.launch(count * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
                     }
@@ -314,6 +314,9 @@ impl Engine<'_> {
                     self.lap("attention prepare")?;
                     let most = self.far.as_ref().filter(|f| f.full()).map_or(ATTEND, Far::group);
                     let group = if self.pairs { ATTEND.min(most) } else { ALONE };
+                    let far = self.far.as_ref().filter(|f| f.full());
+                    let stage = far.map_or(Ok(None), |f| f.stage(attention(l)))?;
+                    let slots = self.attentions()[0];
                     for first in (0..t).step_by(group) {
                         let n = group.min(t - first);
                         let q = s.q.ptr + (first * NQH * HD * 4) as u64;
@@ -330,15 +333,19 @@ impl Engine<'_> {
                                 self.lap("att choose")?;
                             }
                             let mut list = &s.list;
-                            if let (true, Some(far)) = (listed, self.far.as_ref().filter(|f| f.full())) {
+                            if let (true, Some(far), None) = (listed, far, stage) {
                                 far.bring(attention(l), list, Some(&s.counts), pairs * 2 * self.keep, &far.places, [keys, values])?;
                                 list = &far.places;
                                 self.lap("att bring")?;
                             }
                             let listed = listed as u64;
+                            let (keys, values, base, from) = match stage {
+                                Some((at, base, from)) => (slots[0].ptr + at, slots[1].ptr + at, base, from),
+                                None => (keys.ptr, values.ptr, base, 1 << 30),
+                            };
                             let args = [
-                                q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, list.ptr, s.counts.ptr, self.keep as u64, pos as u64,
-                                n as u64, listed, 0, own, ring,
+                                q, keys, values, s.part.ptr, s.sums.ptr, list.ptr, s.counts.ptr, self.keep as u64, pos as u64,
+                                n as u64, listed, 0, own, ring, base, from,
                             ];
                             let shared = (16 + 64) * (HD + 8) * 2 + 16 * 72 * 2 + 16 * 4;
                             k.attend_pair.launch(pairs * NKV * PAIR_SHARES, (256, 1), shared, &args)?;
@@ -349,10 +356,13 @@ impl Engine<'_> {
                         }
                         self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true, None)?;
                         self.lap("att choose")?;
-                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64, own, ring];
+                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64, own, ring, base];
                         k.attend.launch(n * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                         k.gather.launch(n * NQH, (256, 1), SHARES * 8, &[s.part.ptr, s.sums.ptr, input, y])?;
                         self.lap("att attend")?;
+                    }
+                    if let Some(far) = far {
+                        far.leave_stage(attention(l), slots)?;
                     }
                 }
                 self.lap("attention")?;
@@ -487,8 +497,8 @@ impl Engine<'_> {
         }
         self.gpu.sync()?;
         self.lap("head")?;
-        if let Some(far) = self.far.as_ref().filter(|f| f.full()) {
-            far.fetched()?;
+        if let Some(far) = self.far.as_mut().filter(|f| f.full()) {
+            far.after()?;
         }
         self.kept = tokens.len();
         self.tokens = all;

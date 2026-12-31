@@ -1,5 +1,5 @@
 //! Keys and values of old blocks live in RAM, and those that attention wants in slots on the card. A layer has `slots` of them, and
-//! after them a ring for the newest `ring` blocks. All in one launch each, so nothing here waits for the CPU.
+//! a ring for the newest `ring` blocks, which starts `base` blocks after its first slot. All in one launch each, so nothing here waits for the CPU.
 //!
 //! table: [blocks], the slot of a block or NONE. owner: [slots], the block in a slot or NONE. used: [slots], the launch that last wanted
 //! it times 2, and 1 if nobody has passed by since (a clock gives up slots that it meets twice).
@@ -23,7 +23,7 @@ const THREADS: usize = 256;
 #[inline(always)]
 unsafe fn find<const PAIRS: bool>(
     table: *mut u32, owner: *mut u32, used: *mut u32, state: *mut u32, lists: *const u32, places: *mut u32, missing: *mut u32, late: *mut u32,
-    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, counts: *const u32, each: u32,
+    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, base: u32, counts: *const u32, each: u32,
 ) {
     unsafe {
         core::hint::assert_unchecked(slots > 0 && ring > 0);
@@ -47,7 +47,7 @@ unsafe fn find<const PAIRS: bool>(
         let slot = read_u32(table.add(b as usize));
         let here = live && !newest && slot < CLAIMED;
         store_int_if(here, used.add(if here { slot as usize } else { 0 }) as *mut i32, fresh);
-        let place = if newest { slots + (b - own) % ring } else { slot };
+        let place = if newest { base + (b - own) % ring } else { slot };
         store_int_if(newest || here, places.add(if live { i } else { 0 }) as *mut i32, (place | bits) as i32);
         let waits = live && !newest && !here;
         let first = claim_if(waits && slot == NONE, table.add(b as usize), NONE, CLAIMED);
@@ -124,17 +124,17 @@ unsafe fn find<const PAIRS: bool>(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn slots_find(
     table: *mut u32, owner: *mut u32, used: *mut u32, state: *mut u32, lists: *const u32, places: *mut u32, missing: *mut u32, late: *mut u32,
-    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32,
+    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, base: u32,
 ) {
-    unsafe { find::<false>(table, owner, used, state, lists, places, missing, late, rows, slots, ring, own, top, launch, core::ptr::null(), 0) }
+    unsafe { find::<false>(table, owner, used, state, lists, places, missing, late, rows, slots, ring, own, top, launch, base, core::ptr::null(), 0) }
 }
 /// For long ones.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn slots_find_pairs(
     table: *mut u32, owner: *mut u32, used: *mut u32, state: *mut u32, lists: *const u32, places: *mut u32, missing: *mut u32, late: *mut u32,
-    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, counts: *const u32, each: u32,
+    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, base: u32, counts: *const u32, each: u32,
 ) {
-    unsafe { find::<true>(table, owner, used, state, lists, places, missing, late, rows, slots, ring, own, top, launch, counts, each) }
+    unsafe { find::<true>(table, owner, used, state, lists, places, missing, late, rows, slots, ring, own, top, launch, base, counts, each) }
 }
 
 /// Copies the missing blocks from RAM into their slots. chunks: the addresses of pinned memory with the rows of 1024 tokens each, in which
@@ -164,8 +164,8 @@ pub unsafe extern "ptx-kernel" fn slots_fetch(state: *const u32, missing: *const
 
 /// Where a new block goes, and the newest are: each of the first `own` at its own number, those after in the ring.
 #[inline(always)]
-pub fn home(b: usize, own: u32, ring: u32) -> usize {
+pub fn home(b: usize, own: u32, ring: u32, base: u32) -> usize {
     unsafe { core::hint::assert_unchecked(ring > 0) };
     let (b, own) = (b as u32, own);
-    (if b < own { b } else { own + (b - own) % ring }) as usize
+    (if b < own { b } else { base + (b - own) % ring }) as usize
 }
