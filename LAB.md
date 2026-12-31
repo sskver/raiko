@@ -96,7 +96,7 @@ How many blocks would be missing? Recorded in real sessions, passes of 4 tokens,
 
 **Writing with it** (src/far.rs, kernels/slots.rs, off unless `Engine::use_ram` is called). Block b is at b while it is one of the first `slots`,
 later in a ring for the newest. Finished blocks are copied to RAM 64 at a time. After choosing, `slots_find` looks the blocks up, takes note of
-those that are missing and gives up slots by clock, `slots_fetch` copies them, and attention gets places for numbers, in the same order.
+those that are missing and gives up slots by clock, `phoenix_fetch` copies them, and attention gets places for numbers, in the same order.
 
 `raiko far`: 1,594 passes of 1 to 4 tokens with wrong drafts taken back, 2,048 slots, a ring of 224: the 20 best logits of all tokens and all drafts are the
 same to the last bit as with everything on the card. The drafter never had to fetch anything (228 rounds): its 384 blocks are among the
@@ -105,7 +105,7 @@ model's 512. Finding takes 15 to 24 us a launch, alone (`-k slots`).
 Broken on purpose, to test the test: undone drafts forgotten in the ring (not seen at first, for no short pass came after a long one taken back),
 contents of another block, a wrong slot, a block never copied (all seen by `raiko far`), a slot given up while in use (`-k slots`).
 
-**Reading with it** uses the same slots: before a group of tokens is attended to, `slots_find_pairs` and `slots_fetch` bring what its pairs have listed. A
+**Reading with it** uses the same slots: before a group of tokens is attended to, `slots_find_pairs` and `phoenix_fetch` bring what its pairs have listed. A
 group is never larger than slots / 512 tokens, so it cannot want more than there is room for. `raiko far -t SLOTS,RING`: 59K tokens with 9,500 and
 with 4,000 slots, then 60 tokens written with drafts: all bits as with everything on the card.
 
@@ -128,6 +128,21 @@ So 26.5 GiB stay whatever the context is, and besides keys and values a token ta
 62,000 slots a layer at 262,144 tokens (95% of all blocks), 58,000 at 524,288 (45%) and 50,000 at 1,048,576 (19%).
 
 A pass of 7,680 tokens wants 82% of the old blocks after 120,000 tokens and 91% after 245,000: there everything is copied anyway.
+
+**Whole layers copied ahead** (2026-12-31). A long read wants nearly every old block in every layer, so the slots fetch in circles. Instead, for passes of 4,096
+tokens and more that start behind the slots, the room of all layers' slots becomes stages for whole layers, and a second queue copies the next layers from RAM
+while one is computed. The newest blocks stay in the rings. Afterwards the slots start empty. 59,079 tokens, 4,000 slots a layer and a ring of 2,300, one run each:
+
+| | s |
+|---|---|
+| all on the card | 11.47 |
+| whole layers | 13.20 |
+| through the slots | 22.25 |
+
+All results are those without RAM to the last bit, 60 tokens written with drafts after it too. 4,096 is a guess, not measured yet.
+
+skver bet that the layers would work the first time they ran on the V100, and won. The prize was the name of a kernel: `slots_fetch` is `phoenix_fetch` now, for it
+brings back what the card had given up.
 
 ## Moving a conversation (`-k copy`)
 

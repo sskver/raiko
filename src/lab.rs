@@ -195,7 +195,7 @@ fn slots(gpu: &Gpu) -> Result<()> {
     const EACH: usize = 256; // blocks in a chunk
     const HALF: usize = 4096; // bytes of a block's keys
     let module = gpu.module(PTX, Some(64))?;
-    let (find, fetch) = (module.kernel("slots_find")?, module.kernel("slots_fetch")?);
+    let (find, fetch) = (module.kernel("slots_find")?, module.kernel("phoenix_fetch")?);
     println!("tokens slots  own  blocks: missing a launch, by the longest unused; us to find, to fetch (the middle)");
     let mut x = 1u32;
     let mut below = move |n: usize| {

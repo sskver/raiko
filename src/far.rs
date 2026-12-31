@@ -90,7 +90,7 @@ impl Far {
             wholes: 0,
             find: module.kernel("slots_find")?,
             find_pairs: module.kernel("slots_find_pairs")?,
-            fetch: module.kernel("slots_fetch")?,
+            fetch: module.kernel("phoenix_fetch")?,
             keep,
             slots,
             ring,

@@ -140,7 +140,7 @@ pub unsafe extern "ptx-kernel" fn slots_find_pairs(
 /// Copies the missing blocks from RAM into their slots. chunks: the addresses of pinned memory with the rows of 1024 tokens each, in which
 /// this layer's keys start `keys` bytes in, and its values `values`. Grid up to the blocks that may be missing, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn slots_fetch(state: *const u32, missing: *const u32, chunks: *const u32, keys: usize, values: usize, k: *mut f32, v: *mut f32) {
+pub unsafe extern "ptx-kernel" fn phoenix_fetch(state: *const u32, missing: *const u32, chunks: *const u32, keys: usize, values: usize, k: *mut f32, v: *mut f32) {
     const BLOCK: usize = 4096; // bytes of keys
     const EACH: usize = 1024 / POOL;
     unsafe {
