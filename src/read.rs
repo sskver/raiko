@@ -291,12 +291,13 @@ impl Engine<'_> {
                 // SAFETY: the parameters of dense.rs and attention.rs
                 unsafe {
                     self.tile(&[index_long.ptr, 0, 0, 0], 16, N, INDEX_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.index_rows.ptr)?;
+                    let [own, ring] = self.home();
                     for first in (0..t).step_by(RINGED) {
                         let count = RINGED.min(t - first);
                         let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
                         let args = [
                             at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.rope.ptr,
-                            at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64,
+                            at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64, own, ring,
                         ];
                         self.k.prepare.launch(count * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
                     }
@@ -340,7 +341,7 @@ impl Engine<'_> {
                         }
                         self.choose(n, pos + first, s.iq.ptr + (first * IXH * IXD * 4) as u64, pooled, true, None)?;
                         self.lap("att choose")?;
-                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64];
+                        let args = [q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, self.keep as u64, (pos + first) as u64, own, ring];
                         k.attend.launch(n * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                         k.gather.launch(n * NQH, (256, 1), SHARES * 8, &[s.part.ptr, s.sums.ptr, input, y])?;
                         self.lap("att attend")?;
@@ -399,6 +400,8 @@ impl Engine<'_> {
         let mut t = tokens.len();
         ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
+        self.make_room(t)?;
+        ensure!(self.far.as_ref().is_none_or(|f| !f.full()), "long passes cannot get old blocks out of RAM yet");
         let mut all = self.tokens.clone();
         let before = all.len();
         all.extend(tokens);

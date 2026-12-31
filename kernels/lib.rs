@@ -16,6 +16,7 @@ mod ngram;
 mod read;
 mod recurrent;
 mod shape;
+mod slots;
 mod tensor;
 mod tile;
 mod top;

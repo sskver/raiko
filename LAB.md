@@ -94,6 +94,17 @@ How many blocks would be missing? Recorded in real sessions, passes of 4 tokens,
 | 16,384 | 1.34 | 0.19 | 0.65 |
 | 24,576 | 2.01 | 0.05 | 0.44 |
 
+**Writing with it** (src/far.rs, kernels/slots.rs, off unless `Engine::use_ram` is called). Block b is at b while it is one of the first `slots`,
+later in a ring for the newest. Finished blocks are copied to RAM 64 at a time. After choosing, `slots_find` looks the blocks up, takes note of
+those that are missing and gives up slots by clock, `slots_fetch` copies them, and attention gets places for numbers, in the same order.
+
+`raiko far`: 1,594 passes of 1 to 4 tokens with wrong drafts taken back, 2,048 slots, a ring of 224: the 20 best logits of all tokens and all drafts are the
+same to the last bit as with everything on the card. The drafter never had to fetch anything (228 rounds): its 384 blocks are among the
+model's 512. Finding takes 15 to 24 us a launch, alone (`-k slots`).
+
+Broken on purpose, to test the test: undone drafts forgotten in the ring (not seen at first, for no short pass came after a long one taken back),
+contents of another block, a wrong slot, a block never copied (all seen by `raiko far`), a slot given up while in use (`-k slots`).
+
 How many slots fit? The most memory that nvidia-smi saw, MiB of 32,768:
 
 | context | alone | with DSpine 2 |

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
 use crate::gpu::{Buffer, Gpu, Place, Store};
 
@@ -34,6 +34,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     }
     if only.is_none_or(|o| o == "ram") {
         ram(gpu)?;
+    }
+    if only.is_none_or(|o| o == "slots") {
+        slots(gpu)?;
     }
     Ok(())
 }
@@ -94,6 +97,129 @@ fn ram(gpu: &Gpu) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The kernels of slots.rs alone: after each launch every wanted block must be where they say, and their tables must agree. Then
+/// their times, and how many blocks they miss next to giving up the longest unused.
+fn slots(gpu: &Gpu) -> Result<()> {
+    const NONE: u32 = u32::MAX;
+    const KEEP: usize = 512;
+    const EACH: usize = 256; // blocks in a chunk
+    const HALF: usize = 4096; // bytes of a block's keys
+    let module = gpu.module(PTX, Some(64))?;
+    let (find, fetch) = (module.kernel("slots_find")?, module.kernel("slots_fetch")?);
+    println!("tokens slots  own  blocks: missing a launch, by the longest unused; us to find, to fetch (the middle)");
+    let mut x = 1u32;
+    let mut below = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as usize % n
+    };
+    // (tokens in a pass, slots, blocks, how many launches, how many of 20 blocks are any). All of 20: nearly every slot is wanted at once
+    let cases: [(usize, usize, usize, usize, usize); 8] = [
+        (1, 1024, 5000, 200, 1),
+        (4, 1500, 5000, 100, 1),
+        (4, 2500, 5000, 100, 1),
+        (4, 8192, 40_000, 60, 1),
+        (4, 49152, 270_000, 12, 1),
+        (16, 8192, 70_000, 30, 1),
+        (16, 8192, 300_000, 20, 20),
+        (4, 16384, 16_000, 20, 1),
+    ];
+    for (tokens, slots, blocks, launches, any) in cases {
+        let ring = 300;
+        let full = slots.min(blocks);
+        let own = slots;
+        let store = gpu.store(Place::Ram, blocks.div_ceil(EACH) * EACH * HALF * 2)?;
+        let base = store.address().expect("it is in RAM");
+        // SAFETY: `store` has that many bytes, and nobody else knows of them yet
+        let words = unsafe { std::slice::from_raw_parts_mut(base as *mut u32, store_words(blocks)) };
+        words.iter_mut().enumerate().for_each(|(i, w)| *w = i as u32);
+        // keys of a chunk, then its values
+        let right = |b: usize, values: bool, i: usize| ((b / EACH * 2 + values as usize) * EACH + b % EACH) * HALF / 4 + i;
+        let chunks: Vec<u64> = (0..blocks.div_ceil(EACH)).map(|c| base + (c * EACH * HALF * 2) as u64).collect();
+        let chunks = gpu.upload(&chunks)?;
+        // at the start the first blocks are in their own slots, and the newest in the ring
+        let place = |b: usize| if b < own { b } else { slots + (b - own) % ring };
+        let mut keys = vec![0u32; (slots + ring) * HALF / 4];
+        let mut values = keys.clone();
+        for b in (0..full).chain((own.max(blocks - ring.min(blocks)))..blocks) {
+            for i in 0..HALF / 4 {
+                keys[place(b) * HALF / 4 + i] = right(b, false, i) as u32;
+                values[place(b) * HALF / 4 + i] = right(b, true, i) as u32;
+            }
+        }
+        let (k, v) = (gpu.upload(&keys)?, gpu.upload(&values)?);
+        let start: Vec<u32> = (0..blocks as u32).map(|b| if (b as usize) < own { b } else { NONE }).collect();
+        let (table, owner) = (gpu.upload(&start)?, gpu.upload(&(0..slots as u32).map(|b| if (b as usize) < blocks { b } else { NONE }).collect::<Vec<_>>())?);
+        let (used, state) = (gpu.zeros(slots * 4)?, gpu.zeros(28)?);
+        let rows = tokens * KEEP;
+        let (places, missing, late) = (gpu.zeros(rows * 4)?, gpu.zeros(rows * 8)?, gpu.zeros(rows * 8)?);
+        let read = |b: &Buffer| -> Result<Vec<u32>> { Ok(b.read_f32(b.bytes / 4)?.iter().map(|v| v.to_bits()).collect()) };
+        // the longest unused, for comparison
+        let mut last: std::collections::BTreeMap<usize, usize> = (0..full).map(|b| (b, 0)).collect();
+        let (mut worst, mut count, mut times) = (0, 0, [vec![], vec![]]);
+        let mut now = start;
+        let mut hot: Vec<usize> = (0..KEEP * 3).map(|_| below(blocks)).collect();
+        for launch in 1..=launches {
+            // blocks that are wanted for a while, and some new ones
+            for _ in 0..60 {
+                let i = below(hot.len());
+                hot[i] = below(blocks);
+            }
+            let mut lists = vec![];
+            for _ in 0..tokens {
+                let mut list = std::collections::BTreeSet::new();
+                while list.len() < KEEP {
+                    list.insert(if below(20) < any { below(blocks) } else { hot[below(hot.len())] });
+                }
+                lists.extend(list.into_iter().map(|b| b as u32));
+            }
+            let on_gpu = gpu.upload(&lists)?;
+            let numbers = [rows, slots, ring, own, blocks, launch].map(|n| n as u64);
+            let args = [[&table, &owner, &used, &state, &on_gpu, &places, &missing, &late].map(|b| b.ptr).to_vec(), numbers.to_vec()].concat();
+            // SAFETY: slots.rs's parameters
+            times[0].push(gpu.time(|| unsafe { find.launch(rows / 256, (256, 1), 40, &args) })? * 1e3);
+            let args = [state.ptr, missing.ptr, chunks.ptr, 0, (EACH * HALF) as u64, k.ptr, v.ptr];
+            // SAFETY: the same
+            times[1].push(gpu.time(|| unsafe { fetch.launch(160, (256, 1), 0, &args) })? * 1e3);
+
+            let in_ring = |b: usize| b >= own && b + ring > blocks;
+            let wanted: std::collections::BTreeSet<usize> = lists.iter().map(|b| *b as usize).filter(|b| !in_ring(*b)).collect();
+            let should = wanted.iter().filter(|b| now[**b] == NONE).count();
+            let [_, got, _, short, 0, 0, 0] = read(&state)?[..] else { bail!("launch {launch}: the counters are not back at 0") };
+            ensure!(short == 0, "too few slots");
+            ensure!(got as usize == should, "launch {launch}: {got} missing blocks and not {should}");
+            count += should;
+            worst += wanted.iter().filter(|b| !last.contains_key(b)).count();
+            last.extend(wanted.iter().map(|b| (*b, launch)));
+            while last.len() > slots {
+                let old = *last.iter().min_by_key(|l| l.1).unwrap().0;
+                last.remove(&old);
+            }
+            now = read(&table)?;
+            let owners = read(&owner)?;
+            for (b, slot) in now.iter().enumerate().filter(|b| *b.1 != NONE) {
+                ensure!(owners.get(*slot as usize) == Some(&(b as u32)), "launch {launch}: block {b} is not in slot {slot}");
+            }
+            ensure!(now.iter().filter(|s| **s != NONE).count() == full, "launch {launch}: a slot is lost");
+            let found = read(&places)?;
+            let (k, v) = (read(&k)?, read(&v)?);
+            for (b, place) in lists.iter().zip(&found) {
+                let at = *place as usize * HALF / 4;
+                let same = |of: &[u32], values: bool| of.get(at..at + HALF / 4).is_some_and(|w| w.iter().enumerate().all(|(i, w)| *w as usize == right(*b as usize, values, i)));
+                ensure!(same(&k, false) && same(&v, true), "launch {launch}: block {b} is not at {place}");
+            }
+        }
+        let [a, b] = times.map(|mut t| { t.sort_unstable_by(f32::total_cmp); t[t.len() / 2] });
+        let n = launches as f64;
+        println!("{tokens:>6} {slots:>5} {blocks:>7}: {:>6.1} {:>6.1}; {a:>6.1} {b:>6.1}", count as f64 / n, worst as f64 / n);
+    }
+    Ok(())
+}
+fn store_words(blocks: usize) -> usize {
+    blocks.div_ceil(256) * 256 * 2048
 }
 
 /// The best of 5 runs after a first one, in ms.
@@ -374,7 +500,7 @@ fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
             let ptr = |b: &Buffer| b.ptr;
             let (args, blocks, shared);
             if i == 0 {
-                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(&single), KEEP as u64, position as u64];
+                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(&single), KEEP as u64, position as u64, 1 << 30, 1];
                 (blocks, shared) = (T * 2 * 33, 8 * 1280 + 64 * 264 * 2 + 16 * 72 * 2);
             } else {
                 let solo = name.contains("solo");

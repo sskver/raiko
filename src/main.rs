@@ -4,6 +4,7 @@ mod check;
 mod copy;
 mod dspine;
 mod engine;
+mod far;
 mod gguf;
 mod gpu;
 mod lab;
@@ -71,6 +72,7 @@ raiko work MODEL IDS:IDS -d DRAFTER [-n TOKENS]
                                       are, and where the time goes
 raiko heads MODEL TEXTS -d DRAFTER [-n LAST]
                                         does the 4-bit head find the same best tokens as the whole one?
+raiko far MODEL IDS [-d DRAFTER]      are old keys and values in RAM the same as on the card?
 raiko logits MODEL TEXTS --truth FILE [-n LAST]
                                       what comes after each token of texts, all of it, to FILE.0 ..
 raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
@@ -97,7 +99,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "cache"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
@@ -172,6 +174,9 @@ fn main() -> Result<()> {
             }
             if cmd == "judge" {
                 return check::judge(&mut e, &m, ids, known);
+            }
+            if cmd == "far" {
+                return check::far(&mut e, spine.as_ref(), &prompts[0]);
             }
             if cmd == "heads" {
                 return check::heads(&mut e, &prompts, n);

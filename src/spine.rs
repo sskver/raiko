@@ -1,6 +1,7 @@
 //! DSpine 2 on the GPU: kernels/dspine.rs for the steps between the matrices, dense.rs for those, recurrent.rs with the
 //! drafter's weights for what it does to the model's states. dspine.rs has the same steps in plain words.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -89,6 +90,8 @@ pub struct Inputs {
     /// for each of STATES the state and its log, of `logged` tokens
     states: Vec<[u64; 2]>,
     logged: usize,
+    /// where blocks are, see Engine::home
+    home: [u64; 2],
 }
 
 /// A matrix of 4 or 8 bits and its scales.
@@ -164,6 +167,9 @@ pub struct Spine<'a> {
     kept: Buffer,
     b: HashMap<&'static str, Buffer>,
     lists: Vec<Buffer>,
+    /// where those blocks are, if `moved` says that it is not at their number
+    places: Vec<Buffer>,
+    moved: [Cell<bool>; LAYERS],
     part: Buffer,
 }
 
@@ -302,6 +308,8 @@ impl<'a> Spine<'a> {
             kept: gpu.upload(KEPT.as_flattened())?,
             b: BUFFERS.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
             lists: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
+            places: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
+            moved: READS.map(|_| Cell::new(false)),
             part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
         })
     }
@@ -413,6 +421,7 @@ impl<'a> Spine<'a> {
             blocks: cells.div_ceil(POOL),
             states: own[..2].iter().map(|b| [b.ptr, log.ptr]).collect(),
             logged: 0,
+            home: [u32::MAX as u64, 1],
         };
         own.push(log);
         Ok((inputs, own))
@@ -438,11 +447,13 @@ impl<'a> Spine<'a> {
         let before = len.saturating_sub(NEAR) / POOL;
         let far = if before > FAR { FAR } else { 0 };
         if far > 0 {
-            (0..READS.len()).try_for_each(|i| e.best_blocks(i, before, FAR, &self.lists[i]))?;
+            for (i, moved) in self.moved.iter().enumerate() {
+                moved.set(e.best_blocks(i, before, FAR, &self.lists[i], &self.places[i])?);
+            }
         }
         let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged })
+        Ok(Inputs { size, len, kv: of(&READS), far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged, home: e.home() })
     }
     /// For checks: makes something of what `look` has found wrong.
     pub fn spoil(&self, e: &Engine, seen: &mut Inputs, what: Spoil) -> Result<()> {
@@ -665,7 +676,8 @@ impl<'a> Spine<'a> {
         let shares = (seen.blocks * POOL).div_ceil(SHARE);
         ensure!(shares <= SHARES, "too many cells");
         let [k, v] = seen.kv[l];
-        let which = [self.lists[l].ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64];
+        let list = if self.moved[l].get() { &self.places[l] } else { &self.lists[l] };
+        let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[0], seen.home[1]];
         self.run("spine_look", NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
         let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
         self.run("spine_gather", ROWS * NQH, 256, 256, &args)?;

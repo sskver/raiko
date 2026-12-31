@@ -570,3 +570,37 @@ pub fn stamp_after(i: usize, v: u32) {
 pub fn stamp(i: usize) {
     stamp_after(i, 0)
 }
+/// A load that sees what this kernel has stored: `load_u32` may not.
+#[inline(always)]
+pub unsafe fn read_u32(p: *const u32) -> u32 {
+    let v: u32;
+    unsafe { asm!("ld.global.u32 {}, [{}];", out(reg32) v, in(reg64) p, options(nostack)) };
+    v
+}
+/// Puts `new` where `old` is, if `yes`. Of all threads that try, one hears that it did.
+#[inline(always)]
+pub unsafe fn claim_if(yes: bool, p: *mut u32, old: u32, new: u32) -> bool {
+    let was: u32;
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {yes}, 0;", "mov.u32 {was}, {other};", "@yes atom.global.cas.b32 {was}, [{p}], {old}, {new};", "}}",
+            yes = in(reg32) yes as u32, was = out(reg32) was, other = in(reg32) !old, p = in(reg64) p, old = in(reg32) old, new = in(reg32) new, options(nostack));
+    }
+    yes && was == old
+}
+/// A load that sees what blocks on other cores have stored: it goes past the L1, which may still have what was there before.
+#[inline(always)]
+pub unsafe fn read_again(p: *const u32) -> u32 {
+    let v: u32;
+    unsafe { asm!("ld.global.cv.u32 {}, [{}];", out(reg32) v, in(reg64) p, options(nostack)) };
+    v
+}
+/// Counts one more, if `yes`, and says how many there were.
+#[inline(always)]
+pub unsafe fn next_global_if(yes: bool, p: *mut u32) -> u32 {
+    let was: u32;
+    unsafe {
+        asm!("{{", ".reg .pred yes;", "setp.ne.s32 yes, {yes}, 0;", "mov.u32 {was}, 0;", "@yes atom.global.add.u32 {was}, [{p}], 1;", "}}",
+            yes = in(reg32) yes as u32, was = out(reg32) was, p = in(reg64) p, options(nostack));
+    }
+    was
+}

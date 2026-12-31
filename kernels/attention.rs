@@ -3,6 +3,7 @@
 
 use crate::tensor::*;
 use crate::shape::{ATTENTION_ROWS as INPUT, HD as S, IXD as IS, IXH as IQ, NKV as KV, NQH as Q, NROT as ROTATED, PAIR_SHARES, POOL, RING, SHARES};
+use crate::slots::home;
 use crate::volta::*;
 
 const HEADS: usize = Q / KV; // query heads for each key/value head
@@ -21,17 +22,20 @@ unsafe fn prepare(
     ik_norm: *const f32, // [IS]
     rope: *const f32,    // [context][ROTATED]: cosines, then sines
     q: *mut f32,         // [T][Q][S]
-    k: *mut u16,         // f16 [context][KV][S]
+    k: *mut u16,         // f16 [cells][KV][S], a block where `home` says
     v: *mut u16,
     iq: *mut f32,        // [T][IQ][IS]
     raw: *mut f32,       // [RING][IS]
     pooled: *mut u16,    // f16 [context / POOL][IS]
     position: usize,
+    own: u32,
+    ring: u32,
 ) {
     unsafe {
         let (t, sm) = (thread(), shared());
         let (token, role) = (block() / ROLES, block() % ROLES);
         let p = position + token;
+        let cell = home(p / POOL, own, ring) * POOL + p % POOL;
         let input = input.add(token * INPUT);
         const STRIDE: usize = IQ * IS + IS;
         // the head's values, their number and norm weights, and the position it is rotated to
@@ -41,7 +45,7 @@ unsafe fn prepare(
         } else if role < Q + KV {
             let h = role - Q;
             (x, size, norm, at) = (load_f32(input.add(Q * 2 * S + h * S + t)), S, k_norm, p);
-            store_half_if(true, v.add((p * KV + h) * S + t), load_f32(input.add(Q * 2 * S + (KV + h) * S + t)));
+            store_half_if(true, v.add((cell * KV + h) * S + t), load_f32(input.add(Q * 2 * S + (KV + h) * S + t)));
         } else if role < Q + KV + IQ {
             (x, size, norm, at) = (load_f32(index.add(token * STRIDE + (role - Q - KV) * IS + t % IS)), IS, iq_norm, p);
         } else if role == ROLES - 2 {
@@ -81,7 +85,7 @@ unsafe fn prepare(
         if role < Q {
             store_if(true, q.add((token * Q + role) * S + t), x);
         } else if role < Q + KV {
-            store_half_if(true, k.add((p * KV + role - Q) * S + t), x);
+            store_half_if(true, k.add((cell * KV + role - Q) * S + t), x);
         } else if role < Q + KV + IQ {
             store_if(t < IS, iq.add((token * IQ + role - Q - KV) * IS + t % IS), x);
         } else {
@@ -95,6 +99,7 @@ unsafe fn prepare(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_attend(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, keep: u32, position: u32,
+    own: u32, ring: u32,
 ) {
     const CELLS: usize = 64;
     const LOADS: usize = CELLS * S / 8 / 256; // of 8 values, for each thread
@@ -141,7 +146,7 @@ pub unsafe extern "ptx-kernel" fn attention_attend(
             let row = if e / (S / 8) < count { e / (S / 8) } else { 0 };
             let cell = first + row;
             let cell = if cell >= kept {
-                finished * POOL + cell - kept
+                home(finished, own, ring) * POOL + cell - kept
             } else if chosen {
                 load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
             } else {
@@ -546,8 +551,9 @@ unsafe fn gather<const HALF: bool>(part: *const f32, sums: *const f32, input: *c
 pub unsafe extern "ptx-kernel" fn attention_prepare(
     input: *const f32, index: *const f32, q_norm: *const f32, k_norm: *const f32, iq_norm: *const f32, ik_norm: *const f32,
     rope: *const f32, q: *mut f32, k: *mut u16, v: *mut u16, iq: *mut f32, raw: *mut f32, pooled: *mut u16, position: u32,
+    own: u32, ring: u32,
 ) {
-    unsafe { prepare(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize) }
+    unsafe { prepare(input, index, q_norm, k_norm, iq_norm, ik_norm, rope, q, k, v, iq, raw, pooled, position as usize, own, ring) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn attention_gather(part: *const f32, sums: *const f32, input: *const f32, y: *mut i8, y_scale: *mut f32) {

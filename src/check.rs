@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::cache::{Cache, read_prompt};
 use crate::dspine::{READS, STATES};
+use crate::far::{Far, LEAST_RING};
 use crate::engine::{Engine, fit};
 use crate::gpu::{Launch, Place};
 use crate::model::*;
@@ -973,6 +974,60 @@ pub fn walk(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
     Ok(())
 }
 
+/// Old keys and values in RAM must change nothing: the same passes with wrong drafts taken back, with everything on the card, and
+/// with hardly more slots than a pass needs. Compares the 20 best logits of every token and what the drafter says.
+pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> {
+    // tokens in a pass, and how many of them are right. After wrong ones that began a new block, some passes end before that block: it has
+    // overwritten the oldest of the ring all the same
+    const PASSES: [(usize, usize); 13] = [(4, 1), (1, 1), (1, 1), (4, 4), (3, 1), (1, 1), (4, 2), (2, 2), (4, 1), (1, 1), (4, 3), (3, 3), (2, 1)];
+    const START: usize = 8800;
+    ensure!(text.len() > START + 100, "a text of more than {START} tokens");
+    let mut first: Vec<(Vec<_>, Vec<_>)> = vec![];
+    for (i, room) in [None, Some((2048, LEAST_RING)), Some((2300, 301))].into_iter().enumerate() {
+        e.reset()?;
+        if let Some((slots, ring)) = room {
+            e.use_ram(slots, ring)?;
+        }
+        crate::cache::read_prompt(e, None, &text[..START], &[], false)?;
+        let (mut passes, mut asked, mut by_drafter) = (0, 0, 0);
+        for (size, right) in PASSES.into_iter().cycle() {
+            let n = e.tokens.len();
+            if n + size >= text.len() {
+                break;
+            }
+            let tokens: Vec<_> = (0..size).map(|i| if i < right { text[n + i] } else { 1000 + passes }).collect();
+            e.forward(&tokens, size, None, None)?;
+            let mut best = e.top(size, 20)?;
+            best.truncate(right);
+            e.keep(right);
+            let mut drafts = vec![];
+            if let Some(spine) = spine.filter(|_| passes % 7 == 0) {
+                let before = e.far.as_ref().map_or(Ok(0), Far::fetched)?;
+                let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
+                let how = How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] };
+                drafts = spine.drafts(e, text[n + right], how)?.iter().map(|d| (d.token, d.sure.to_bits())).collect();
+                by_drafter += e.far.as_ref().map_or(Ok(0), Far::fetched)? - before;
+                asked += 1;
+            }
+            let now = (best, drafts);
+            if i == 0 {
+                first.push(now);
+            } else {
+                ensure!(first[passes].0 == now.0, "{room:?}: pass {passes}, after {n} tokens, makes other logits");
+                ensure!(first[passes].1 == now.1, "{room:?}: after {} tokens the drafter says something else", n + right);
+            }
+            passes += 1;
+        }
+        if let (Some((slots, ring)), Some(far)) = (room, &e.far) {
+            ensure!(far.full(), "everything fitted, so this checked nothing");
+            println!("{slots} slots, a ring of {ring}: {passes} passes, all the same; {:.1} blocks fetched a pass and layer, {by_drafter} for {asked} rounds of drafts", far.fetched()? as f64 / passes as f64 / 10.0);
+            ensure!(by_drafter == 0, "the drafter wants blocks that the model has not just used");
+        }
+        e.far = None;
+    }
+    e.reset()
+}
+
 /// Does the quick head find the same best tokens as the whole one, for the `last` tokens of each of these texts?
 pub fn heads(e: &mut Engine, texts: &[Vec<usize>], last: usize) -> Result<()> {
     ensure!(e.quick.is_some(), "this needs -d DRAFTER");
@@ -1150,6 +1205,7 @@ pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>
     if spine.is_some() {
         report("the quick head against the whole one", heads(e, &[prompt[..3003].to_vec()], 3003));
     }
+    report("old keys and values in RAM", far(e, spine, &prompt[..11_500]));
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));
     let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];

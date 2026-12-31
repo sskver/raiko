@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::dspine::{READS, STATES, TAPS};
+use crate::far::Far;
 use crate::model::*;
 use crate::read;
 use crate::pack::{Planes, planes, split_q8, to_bf16};
@@ -177,6 +178,8 @@ pub struct Engine<'a> {
     pub chunks: bool,
     /// what DSpine 2 wants to know of the last tokens, if it is there
     pub notes: Option<Notes>,
+    /// old keys and values in RAM, if the context may get longer than the card has room for
+    pub far: Option<Far>,
     /// the head in 4 bits, if the drafter has it: finds the candidates that the int8 rows then judge
     pub quick: Option<Rc<[Buffer; 2]>>,
     /// does `out` have the logits of all tokens? And the head's inputs for the pass, to make them
@@ -236,6 +239,11 @@ impl Kernels {
     fn of(&self, t: usize) -> &Sized {
         &self.sized[if t > MAXT { MAXT } else { t - 1 }]
     }
+}
+
+/// Which of the attention layers layer `l` is.
+fn attention(l: usize) -> usize {
+    l / (READS[1] - READS[0])
 }
 
 /// How many of `n` tokens a short pass takes.
@@ -508,7 +516,7 @@ impl<'a> Engine<'a> {
             likely: [floats(CANDIDATES)?, floats(CANDIDATES)?, floats(1)?],
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
-        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -539,6 +547,9 @@ impl<'a> Engine<'a> {
         if let Some(notes) = &self.notes {
             notes.rings.iter().try_for_each(Buffer::clear)?;
             notes.scored.set(false);
+        }
+        if let Some(far) = &mut self.far {
+            far.reset()?;
         }
         self.tokens.clear();
         self.broken = false;
@@ -583,6 +594,28 @@ impl<'a> Engine<'a> {
         parts.retain(|p| p.bytes > 0);
         parts
     }
+    /// From now on only `slots` old blocks of a layer and the newest `ring` stay on the card. To be called with no tokens in it.
+    pub fn use_ram(&mut self, slots: usize, ring: usize) -> Result<()> {
+        ensure!(self.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
+        let module = self.gpu.module(PTX, Some(64))?;
+        self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), self.context, self.keep, slots, ring)?);
+        Ok(())
+    }
+    /// slots.rs's `own` and `ring`: without RAM each block has the place of its own number.
+    pub fn home(&self) -> [u64; 2] {
+        self.far.as_ref().map_or([(self.context / POOL) as u64, 1], Far::home)
+    }
+    /// Keys and values of each attention layer.
+    fn attentions(&self) -> Vec<[&Buffer; 2]> {
+        self.layers.iter().filter_map(|l| if let Mixer::Attention { k, v, .. } = &l.mixer { Some([k, v]) } else { None }).collect()
+    }
+    /// What has to be done before a pass writes `t` tokens.
+    pub fn make_room(&mut self, t: usize) -> Result<()> {
+        let Some(mut far) = self.far.take() else { return Ok(()) };
+        let done = far.before(self.tokens.len(), t, &self.attentions());
+        self.far = Some(far);
+        done
+    }
     /// From now on it keeps notes.
     pub fn take_notes(&mut self) -> Result<()> {
         let row = |i: usize| if i < NOTES - READS.len() { N } else { IXH * IXD };
@@ -602,7 +635,8 @@ impl<'a> Engine<'a> {
         self.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, t))
     }
     /// Lists the `keep` best of the first `blocks` index blocks for the last token, in DSpine 2's READS[i].
-    pub fn best_blocks(&self, i: usize, blocks: usize, keep: usize, list: &Buffer) -> Result<()> {
+    /// Then `places` gets where they are on the card, if that is not the same.
+    pub fn best_blocks(&self, i: usize, blocks: usize, keep: usize, list: &Buffer, places: &Buffer) -> Result<bool> {
         let notes = self.notes.as_ref().context("nobody takes notes")?;
         let stride = self.context / POOL;
         let scores = if notes.scored.get() {
@@ -615,7 +649,10 @@ impl<'a> Engine<'a> {
         };
         ensure!(keep < blocks && list.bytes >= keep * 4, "{keep} of {blocks} blocks");
         // SAFETY: choose.rs's parameters
-        unsafe { self.k.choose.launch(1, (256, 1), 1024 + 64 + 16, &[scores, stride as u64, list.ptr, keep as u64, (blocks * POOL - 1) as u64]) }
+        unsafe { self.k.choose.launch(1, (256, 1), 1024 + 64 + 16, &[scores, stride as u64, list.ptr, keep as u64, (blocks * POOL - 1) as u64])? };
+        let Some(far) = self.far.as_ref().filter(|f| f.full()) else { return Ok(false) };
+        far.bring(attention(READS[i]), list, keep, places, self.memory(READS[i]))?;
+        Ok(true)
     }
     /// Keys and values of an attention layer, or the state and log of a recurrent one.
     pub fn memory(&self, l: usize) -> [&Buffer; 2] {
@@ -627,6 +664,7 @@ impl<'a> Engine<'a> {
 
     /// Says that the buffers now hold what `tokens` left behind.
     pub fn go_to(&mut self, tokens: &[usize], logged: usize) {
+        assert!(self.far.is_none(), "snapshots do not know of the slots yet");
         self.tokens = tokens.to_vec();
         self.broken = false;
         self.kept = logged;
@@ -705,13 +743,20 @@ impl<'a> Engine<'a> {
                     let mut args =
                         [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
+                    args.extend(self.home());
                     self.k.prepare.launch(t * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
                     let notes = self.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
                     let asked = self.choose(t, self.tokens.len(), s.iq.ptr, pooled, false, notes.map(|n| n.1))?;
                     if let Some((notes, _)) = notes {
                         notes.scored.set(asked);
                     }
-                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, self.long.1.list.ptr, self.keep as u64, pos];
+                    let mut list = &self.long.1.list;
+                    if let (true, Some(far)) = (asked, self.far.as_ref().filter(|f| f.full())) {
+                        far.bring(attention(l), list, t * self.keep, &far.places, [keys, values])?;
+                        list = &far.places;
+                    }
+                    let [own, ring] = self.home();
+                    let args = [s.q.ptr, keys.ptr, values.ptr, s.shares.ptr, s.sums.ptr, list.ptr, self.keep as u64, pos, own, ring];
                     self.k.attend.launch(t * NKV * SHARES, (256, 1), ATTEND_SHARED, &args)?;
                     let args = [&s.shares, &s.sums, &s.rows, &s.y, &s.ys].map(|b| b.ptr);
                     self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;
@@ -848,6 +893,7 @@ impl<'a> Engine<'a> {
         ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
         self.broken = true;
         self.w.streams.write(0, &streams)?;
+        self.make_room(t)?;
 
         // is there nothing left to add to the streams?
         let mut fresh = true;
