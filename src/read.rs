@@ -98,6 +98,8 @@ pub struct Work {
     /// for ATTEND tokens: how each index block suits them, and the best ones
     pub scores: Buffer,
     pub list: Buffer,
+    /// what the first half of the search leaves for the second, for the tokens of a short pass
+    pub some: Buffer,
     counts: Buffer,
 }
 
@@ -171,6 +173,7 @@ impl Work {
             picked: RefCell::new(gpu.store(Place::Ram, most * TOPK * 4)?),
             scores: gpu.alloc(ATTEND * context / POOL * 4)?,
             list: gpu.alloc(ATTEND * keep * 4)?,
+            some: gpu.alloc(WIDE * CHOOSERS * keep * 8)?,
             counts: gpu.zeros(ATTEND / 2 * 4)?,
         })
     }

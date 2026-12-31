@@ -111,7 +111,7 @@ raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       which index blocks attention looks at after each of STARTS, token by token, and what
                                       a cache for keys and values from RAM would have to fetch
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
-raiko lab [-g GPU] [-k limits|tile|few|attention|small|switch|load|copy|ram|slots|ties]
+raiko lab [-g GPU] [-k limits|tile|few|choose|attention|small|switch|load|copy|ram|slots|ties]
                                       experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
                                       times the kernels (dense, mix, experts, or all); -p adds others to compare with";

@@ -167,19 +167,15 @@ pub unsafe extern "ptx-kernel" fn choose_score_read(
     }
 }
 
-/// list: [tokens][keep]. A GPU block of 256 threads a token; nothing to do for those with no more than `keep` blocks.
-/// The scores are not negative, so their bits sort like the numbers: four rounds, a byte each, find the last one kept.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn choose_best(scores: *const f32, stride: u32, list: *mut u32, keep: u32, position: u32) {
+/// Finds the `keep` best of more scores than that, and gives them to `keep_it` in their own order: if a thread has one, its
+/// place among them, its number and its score. A GPU block of 256 threads. The scores are not negative, so their bits
+/// sort like the numbers: four rounds, a byte each, find the last one kept.
+#[inline(always)]
+unsafe fn best(scores: *const u32, blocks: usize, keep: usize, keep_it: impl Fn(bool, usize, usize, u32)) {
     const AHEAD: usize = 8;
     unsafe {
-        let (t, token, sm, keep) = (thread(), block(), shared(), keep as usize);
+        let (t, sm) = (thread(), shared());
         let warp = t / 32;
-        let blocks = (position as usize + token + 1) / POOL;
-        if blocks <= keep {
-            return;
-        }
-        let scores = scores.add(token * stride as usize) as *const u32;
         let counters = sm; // [256]
         let sums = counters + 1024; // [8][2], floats
         let found = sums + 64; // the byte, and how many are still to be kept in it
@@ -256,12 +252,59 @@ pub unsafe extern "ptx-kernel" fn choose_best(scores: *const f32, stride: u32, l
                 }
                 let kept = is_better || is_equal && before_equal < left;
                 let place = before + if before_equal < left { before_equal } else { left };
-                store_int_if(kept, list.add(token * keep + if kept { place as usize } else { 0 }) as *mut i32, b as i32);
+                keep_it(kept, if kept { place as usize } else { 0 }, b, v[i]);
                 barrier();
                 i += 1;
             }
             start += AHEAD * 256;
         }
+    }
+}
+
+/// list: [tokens][keep]. A GPU block a token; nothing to do for those with no more than `keep` blocks.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_best(scores: *const f32, stride: u32, list: *mut u32, keep: u32, position: u32) {
+    unsafe {
+        let (token, keep) = (block(), keep as usize);
+        let blocks = (position as usize + token + 1) / POOL;
+        if blocks <= keep {
+            return;
+        }
+        let list = list.add(token * keep);
+        best(scores.add(token * stride as usize) as *const u32, blocks, keep, |yes, place, b, _| store_int_if(yes, list.add(place) as *mut i32, b as i32));
+    }
+}
+
+/// The same on many cores, first half: each of a token's `parts` GPU blocks finds the best of its share of the scores. All
+/// that `choose_best` would keep are among them, of equal ones too. some: [tokens][parts][keep] scores, then as many
+/// numbers. A share must have more than `keep`.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_some(scores: *const f32, stride: u32, some: *mut u32, tokens: u32, keep: u32, position: u32, parts: u32) {
+    unsafe {
+        let (keep, parts) = (keep as usize, parts as usize);
+        core::hint::assert_unchecked(parts > 0);
+        let (token, part) = (block() / parts, block() % parts);
+        let blocks = (position as usize + token + 1) / POOL;
+        let (first, end) = (blocks * part / parts, blocks * (part + 1) / parts);
+        let to = some.add(block() * keep);
+        let numbers = to.add(tokens as usize * parts * keep);
+        best(scores.add(token * stride as usize + first) as *const u32, end - first, keep, |yes, place, b, v| {
+            store_int_if(yes, to.add(place) as *mut i32, v as i32);
+            store_int_if(yes, numbers.add(place) as *mut i32, (first + b) as i32);
+        });
+    }
+}
+
+/// Second half: the best of those, as `choose_best` lists them.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_final(some: *const u32, list: *mut u32, tokens: u32, keep: u32, parts: u32) {
+    unsafe {
+        let (token, keep) = (block(), keep as usize);
+        let all = parts as usize * keep;
+        let from = some.add(token * all);
+        let numbers = from.add(tokens as usize * all);
+        let list = list.add(token * keep);
+        best(from, all, keep, |yes, place, b, _| store_int_if(yes, list.add(place) as *mut i32, load_u32(numbers.add(if yes { b } else { 0 })) as i32));
     }
 }
 

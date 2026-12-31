@@ -16,6 +16,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     if only.is_none_or(|o| o == "limits") {
         limits(gpu)?;
     }
+    if only == Some("choose") {
+        choose(gpu)?;
+    }
     if only == Some("few") {
         few(gpu)?;
     }
@@ -579,6 +582,56 @@ fn few(gpu: &Gpu) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// The search for the best index blocks: one core a token, and many.
+fn choose(gpu: &Gpu) -> Result<()> {
+    const KEEP: usize = 512;
+    const T: usize = 8;
+    let module = gpu.module(PTX, Some(64))?;
+    let (one, some, last) = (module.kernel("choose_best")?, module.kernel("choose_some")?, module.kernel("choose_final")?);
+    let most = 1 << 18;
+    let (list, room) = (gpu.zeros(T * KEEP * 4)?, gpu.alloc(T * 32 * KEEP * 8)?);
+    let mut x = 7u32;
+    // many scores are 0, as real ones are; and once only 50 different ones, so that ties decide
+    for (what, kinds) in [("scores", 0), ("50 different scores", 50)] {
+        let v: Vec<f32> = (0..T * most).map(|_| {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            let v = (x as f32 / u32::MAX as f32 - 0.4).max(0.0);
+            if kinds > 0 { (v * kinds as f32).floor() } else { v }
+        }).collect();
+        let scores = gpu.upload(&v)?;
+        for blocks in [2048usize, 4100, 8192, 16384, 53001, 126003, 248000] {
+            for t in [1usize, 5, 8] {
+                // the tokens stand at different places of their block
+                let position = (blocks * 4 - 3) as u64;
+                let shared = 1024 + 64 + 16;
+                list.clear()?;
+                // SAFETY: choose.rs's parameters, as in engine.rs
+                let old = best(gpu, || unsafe { one.launch(t, (256, 1), shared, &[scores.ptr, most as u64, list.ptr, KEEP as u64, position]) })?;
+                let read = || -> Result<Vec<u32>> { Ok(list.read_f32(t * KEEP)?.iter().map(|v| v.to_bits()).collect()) };
+                let want = read()?;
+                ensure!(want.iter().any(|b| *b > 0), "nothing chosen");
+                print!("{what:<20} {:>8} tokens {t} a pass, us: {:>7.1}", blocks * 4, old * 1e3);
+                for parts in [4usize, 8, 16, 32] {
+                    if (blocks - 1) / parts <= KEEP {
+                        continue;
+                    }
+                    list.clear()?;
+                    // SAFETY: the same
+                    let ms = best(gpu, || unsafe {
+                        some.launch(t * parts, (256, 1), shared, &[scores.ptr, most as u64, room.ptr, t as u64, KEEP as u64, position, parts as u64])?;
+                        last.launch(t, (256, 1), shared, &[room.ptr, list.ptr, t as u64, KEEP as u64, parts as u64])
+                    })?;
+                    ensure!(read()? == want, "{blocks} blocks, {t} tokens, {parts} parts: other blocks");
+                    print!("  {parts:>2}: {:>6.1}", ms * 1e3);
+                }
+                println!();
+            }
+        }
+    }
+    println!("all lists the same");
     Ok(())
 }
 

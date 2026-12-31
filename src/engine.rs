@@ -24,6 +24,8 @@ pub const ATTEND_SHARED: usize = 8 * 1280 + 64 * (HD + 8) * 2 + 16 * 72 * 2;
 /// The hyper-connection read's weights: norm, down with its inject rows, up; and the inject rows once more for long
 /// passes, as f16 [D][HC].
 pub struct Mix(pub [Buffer; 6]);
+/// The most GPU blocks that look for a token's best index blocks.
+pub const CHOOSERS: usize = 16;
 /// The quick head is for at most so many tokens, and its 4 bits are off by less than MARGIN: by 1.94 at most in 88.9 million logits
 /// near the top (LAB.md).
 const CERTAIN: usize = 20;
@@ -99,6 +101,8 @@ pub struct Kernels {
     pub score: Kernel,
     pub score_read: Kernel,
     pub choose: Kernel,
+    choose_some: Kernel,
+    choose_final: Kernel,
     gather: Kernel,
     pub ngram_gate: Kernel,
     pub ngram_conv: Kernel,
@@ -228,6 +232,8 @@ fn kernels(gpu: &Gpu) -> Result<(Kernels, read::Kernels)> {
         score: large.kernel("choose_score")?,
         score_read: large.kernel("choose_score_read")?,
         choose: large.kernel("choose_best")?,
+        choose_some: large.kernel("choose_some")?,
+        choose_final: large.kernel("choose_final")?,
         gather: large.kernel("attention_gather")?,
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
@@ -695,8 +701,7 @@ impl<'a> Engine<'a> {
             self.long.1.scores.ptr
         };
         ensure!(keep < blocks && list.bytes >= keep * 4, "{keep} of {blocks} blocks");
-        // SAFETY: choose.rs's parameters
-        unsafe { self.k.choose.launch(1, (256, 1), 1024 + 64 + 16, &[scores, stride as u64, list.ptr, keep as u64, (blocks * POOL - 1) as u64])? };
+        self.choose_from(1, blocks * POOL - 1, scores, list, keep)?;
         let Some(far) = self.far.as_ref().filter(|f| f.full()) else { return Ok(false) };
         far.bring(attention(READS[i]), list, None, keep, places, self.memory(READS[i]))?;
         Ok(true)
@@ -855,11 +860,26 @@ impl<'a> Engine<'a> {
         let asked = self.score(t, position, iq, pooled, long, to)?;
         if asked {
             let s = &self.long.1;
-            let args = [to.unwrap_or(&s.scores).ptr, (self.context / POOL) as u64, s.list.ptr, self.keep as u64, position as u64];
-            // SAFETY: choose.rs's parameters
-            unsafe { self.k.choose.launch(t, (256, 1), 1024 + 64 + 16, &args)? };
+            self.choose_from(t, position, to.unwrap_or(&s.scores).ptr, &s.list, self.keep)?;
         }
         Ok(asked)
+    }
+    /// The same from their scores. Among many blocks several GPU blocks look for a token, and then one among what they found.
+    fn choose_from(&self, t: usize, position: usize, scores: u64, list: &Buffer, keep: usize) -> Result<()> {
+        const SHARED: usize = 1024 + 64 + 16;
+        let (stride, some) = ((self.context / POOL) as u64, &self.long.1.some);
+        let blocks = (position + 1) / POOL;
+        // from `raiko lab -k choose`
+        let parts = match blocks { 0..8192 => 1, 8192..32768 => 4, 32768..98304 => 8, _ => CHOOSERS };
+        // SAFETY: choose.rs's parameters
+        unsafe {
+            if parts == 1 || blocks / parts <= keep || t * parts * keep * 8 > some.bytes {
+                return self.k.choose.launch(t, (256, 1), SHARED, &[scores, stride, list.ptr, keep as u64, position as u64]);
+            }
+            let [t64, keep, parts64] = [t, keep, parts].map(|n| n as u64);
+            self.k.choose_some.launch(t * parts, (256, 1), SHARED, &[scores, stride, some.ptr, t64, keep, position as u64, parts64])?;
+            self.k.choose_final.launch(t, (256, 1), SHARED, &[some.ptr, list.ptr, t64, keep, parts64])
+        }
     }
 
     fn experts(&self, t: usize, l: &Layer) -> Result<()> {
