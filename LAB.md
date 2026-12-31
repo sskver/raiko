@@ -589,8 +589,35 @@ Where the original is sure, 6 bits choose the same token in 1,619 of 1,619 place
 the times of a pass alone it would be 299. The three rows below it were fast for the same reason, or not faster at all.
 
 - The scale is the best of 4 by squared error. Of 48 it was no better (0.0090 and 0.0173), and loading took 105 s, not 32.
-- Long passes still read with 8 bits, so both are on the card: 1 GB less for keys and values. Kernels that read 6 bits would give it back.
+- Long passes read with 8 bits at first, so both were on the card. They read the 6 bits now, see below.
 - Not tried: 5 or 6 bits made from the original bf16 weights, not from the 8 bits.
+
+### Long passes read the 6 bits too
+
+`tile_six` and `few_six_*` take the planes that short passes use, so the 8 bits are no longer on the card. A block loads two halves of 512
+values at once and unpacks one after the other.
+
+| | 6 bits for writing only | 6 bits for all |
+|---|---|---|
+| 59,140 tokens | 5,214 tok/s | 5,185 tok/s |
+| 128 tokens | 79-85 ms | 80-87 ms |
+| KL, agent steps | 0.0088 | 0.0095 |
+| KL, code, documents | 0.0173 | 0.0193 |
+
+Tokens for which keys and values have room beside the drafter, with a context of 1M asked for, and 9K more in the ring:
+
+| | f16 | int8 |
+|---|---|---|
+| before | 134K | 268K |
+| 6 bits for all | 201K | 397K |
+| and the drafter's embeddings in RAM (`--embed-in ram`) | 226K | 449K |
+
+With 786K asked for it is 429K in int8. The embeddings in RAM: a kernel gets a row of 2 KB for each draft, 0.01 ms a draft in all, and writing
+367 -> 363 tok/s.
+
+A bug to remember: the first version stood still in every long prompt, at 100% and 54 W. `few_six_*` had an `if` around the loads for tokens
+that are not there. With a count that 8 does not divide, a warp takes both ways, LLVM had copied `bar.arrive` into both, and all wait forever.
+The lab had only tried multiples of 8, and the last layer of a long pass has a single token. It tries 1, 8, 21, 28, 53, 60 and 200 now.
 
 ### Five ideas that were right and did not help
 

@@ -52,7 +52,8 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 | `-c` | tokens there is room for, prompt and answer together, up to 1048576 | what fits into half of `--cache`, at least 131072 |
 | `--kv-vram` | GB of the GPU for keys and values. If the context needs more, the old ones are in RAM | all, or as much as is free |
 | `--kv` | keys and values in `f16`, or in `int8`, which takes half the memory and rounds a little. `auto` takes f16 if all of the context fits on the GPU with it, otherwise int8 | auto |
-| `--mixers` | bits of the matrices around attention and the recurrent layers while it writes. `6` is faster, `8` is what the file has. 6 needs 1 GB more of the GPU | 6 |
+| `--mixers` | bits of the matrices around attention and the recurrent layers. `6` is faster and leaves 0.3 GB more of the GPU, `8` is what the file has | 6 |
+| `--embed-in` | where the drafter's table of embeddings is, 540 MB. `ram` costs 1% of writing speed. `auto` does so only if all of the context fits on the GPU then | auto |
 | `--cache` | GB of RAM for conversations | 8 |
 | `--host`, `--port` | where it listens | 127.0.0.1, 8090 |
 | `--key-file` | a file with the API key. needed if others than this machine can reach it | |
