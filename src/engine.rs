@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::dspine::{READS, STATES, TAPS};
+use crate::cache::Shelf;
 use crate::far::Far;
 use crate::model::*;
 use crate::read;
@@ -602,10 +603,11 @@ impl<'a> Engine<'a> {
         parts
     }
     /// From now on only `slots` old blocks of a layer and the newest `ring` stay on the card. To be called with no tokens in it.
-    pub fn use_ram(&mut self, slots: usize, ring: usize) -> Result<()> {
+    /// The others are in the shelf, see `Cache::shelf`.
+    pub fn use_ram(&mut self, slots: usize, ring: usize, shelf: Rc<RefCell<Shelf>>) -> Result<()> {
         ensure!(self.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
         let module = self.gpu.module(PTX, Some(64))?;
-        self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), self.context, self.keep, slots, ring)?);
+        self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), [self.context, self.keep, slots, ring], shelf)?);
         self.lay_out(slots);
         Ok(())
     }
@@ -637,7 +639,8 @@ impl<'a> Engine<'a> {
     /// What has to be done before a pass writes `t` tokens.
     pub fn make_room(&mut self, t: usize) -> Result<()> {
         let Some(mut far) = self.far.take() else { return Ok(()) };
-        let done = far.before(self.tokens.len(), t, &self.attentions());
+        let rows: Vec<_> = self.token_rows().chunks(3).map(|r| [r[0].0, r[1].0, r[2].0]).collect();
+        let done = far.before(&self.tokens, t, &rows);
         self.far = Some(far);
         done
     }
@@ -697,6 +700,17 @@ impl<'a> Engine<'a> {
         if let Some(notes) = &self.notes {
             notes.scored.set(false);
         }
+    }
+
+    /// The same with old keys and values in RAM. See `Far::take_over` for what has to be on the card.
+    pub fn take_over(&mut self, tokens: &[usize], logged: usize) -> Result<()> {
+        let mut far = self.far.take();
+        let done = far.as_mut().map_or(Ok(()), |f| f.take_over(tokens));
+        if done.is_ok() {
+            self.go_to(tokens, logged);
+        }
+        self.far = far;
+        done
     }
 
     /// Of the last pass, only the first `n` tokens stay.

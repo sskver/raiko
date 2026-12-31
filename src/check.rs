@@ -987,7 +987,8 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
     for (i, room) in [None, Some((2048, LEAST_RING)), Some((2300, 301))].into_iter().enumerate() {
         e.reset()?;
         if let Some((slots, ring)) = room {
-            e.use_ram(slots, ring)?;
+            let shelf = Cache::new(&e.gpu, Place::Ram, usize::MAX).shelf(e);
+            e.use_ram(slots, ring, shelf)?;
         }
         crate::cache::read_prompt(e, None, &text[..START], &[], false)?;
         let (mut passes, mut asked, mut by_drafter) = (0, 0, 0);
@@ -1062,7 +1063,8 @@ pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usi
     for with in [false, true] {
         e.reset()?;
         if with {
-            e.use_ram(slots, ring)?;
+            let shelf = Cache::new(&e.gpu, Place::Ram, usize::MAX).shelf(e);
+            e.use_ram(slots, ring, shelf)?;
             e.far.iter_mut().for_each(|f| f.whole_from = whole_from);
         }
         let mut seen: Vec<Vec<u32>> = vec![];
