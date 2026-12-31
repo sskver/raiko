@@ -166,11 +166,13 @@ unsafe fn attend<const INT8: bool>(
             let to = queries + (e / S * PITCH + e % S) * 2;
             put(to, pack(x[0], x[1]));
             put(to + 4, pack(x[2], x[3]));
-            put(to + HEADS * PITCH * 2, 0);
-            put(to + HEADS * PITCH * 2 + 4, 0);
+            if i < (16 - HEADS) * S / 1024 {
+                put(to + HEADS * PITCH * 2, 0);
+                put(to + HEADS * PITCH * 2 + 4, 0);
+            }
             i += 1;
         }
-        if t < HEADS * CELLS / 2 {
+        if t < (16 - HEADS) * CELLS / 2 {
             put(weights + ((HEADS + t / (CELLS / 2)) * WEIGHTS + t % (CELLS / 2) * 2) * 2, 0);
         }
         let to = |i: usize| rows + ((i * 256 + t) / (S / 8) * PITCH + (i * 256 + t) % (S / 8) * 8) * 2;
@@ -195,20 +197,26 @@ unsafe fn attend<const INT8: bool>(
         store_sums(own, s);
         barrier();
 
-        // a warp a head, 2 cells a lane
+        // a warp a head, 2 cells a lane. With more than 8 heads some warps have two
         let cell = lane * 2;
-        let score = |c: usize| {
-            let at = results + c / 16 * 1280 + (warp * 20 + c % 16) * 4;
-            if c < count { (get_f32(at) + get_f32(at + 4 * 1280)) * (1.0 / 16.0) } else { -1e30 }
-        };
-        let (a, b) = (score(cell), score(cell + 1));
-        let most = lane_max(larger(a, b));
-        let weight = |c: usize, s: f32| if c < count { exp(s - most) } else { 0.0 };
-        let (a, b) = (weight(cell, a), weight(cell + 1, b));
-        let total = lane_sum(a + b, 32);
-        put(weights + (warp * WEIGHTS + cell) * 2, pack(a, b));
-        store_if(lane == 0, sums.add((place + warp) * 2), most);
-        store_if(lane == 0, sums.add((place + warp) * 2 + 1), total);
+        let mut round = 0;
+        while round < HEADS.div_ceil(8) {
+            let live = HEADS == 8 || round * 8 + warp < HEADS;
+            let head = if live { round * 8 + warp } else { warp };
+            let score = |c: usize| {
+                let at = results + c / 16 * 1280 + (head * 20 + c % 16) * 4;
+                if c < count { (get_f32(at) + get_f32(at + 4 * 1280)) * (1.0 / 16.0) } else { -1e30 }
+            };
+            let (a, b) = (score(cell), score(cell + 1));
+            let most = lane_max(larger(a, b));
+            let weight = |c: usize, s: f32| if c < count { exp(s - most) } else { 0.0 };
+            let (a, b) = (weight(cell, a), weight(cell + 1, b));
+            let total = lane_sum(a + b, 32);
+            put(weights + (head * WEIGHTS + cell) * 2, pack(a, b));
+            store_if(live && lane == 0, sums.add((place + head) * 2), most);
+            store_if(live && lane == 0, sums.add((place + head) * 2 + 1), total);
+            round += 1;
+        }
         let mut i = 0;
         while i < LOADS {
             put4(to(i), cells::open::<INT8>(values[i]));
@@ -232,6 +240,12 @@ unsafe fn attend<const INT8: bool>(
             warp_sync();
             let v = get4_f32(own + lane / 4 * 80 + lane % 4 * 16);
             store4(part.add((place + lane / 4) * S + warp * 32 + i * 16 + lane % 4 * 4), v);
+            if HEADS > 8 {
+                let v = get4_f32(own + (8 + lane / 4) * 80 + lane % 4 * 16);
+                if lane / 4 < HEADS - 8 {
+                    store4(part.add((place + 8 + lane / 4) * S + warp * 32 + i * 16 + lane % 4 * 4), v);
+                }
+            }
             warp_sync();
             i += 1;
         }

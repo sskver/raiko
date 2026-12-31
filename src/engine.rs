@@ -470,6 +470,7 @@ impl Loader<'_> {
 impl<'a> Engine<'a> {
     /// `small`: keys and values in int8, which take half the memory and round.
     pub fn new(gpu: Gpu, m: &'a Model, context: usize, keep: usize, most: usize, small: bool) -> Result<Self> {
+        ensure!(!cfg!(feature = "flash"), "the kernels cannot run Qwen3.8-Flash-Next yet");
         let context = context.next_multiple_of(POOL);
         let (k, long) = kernels(&gpu, small)?;
         let long = (long, read::Work::new(&gpu, context, keep, most)?);

@@ -29,6 +29,10 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + rest
 }
 
+fn in_halves(v: &mut [f32]) {
+    v.iter_mut().for_each(|v| *v = half::f16::from_f32(*v).to_f32());
+}
+
 pub fn inv_rms(x: &[f32], eps: f32) -> f32 {
     1.0 / (dot(x, x) / x.len() as f32 + eps).sqrt()
 }
@@ -67,6 +71,8 @@ fn rounded(v: &mut [f32]) {
 /// Sees every intermediate result a kernel can be compared with: name, layer, values.
 pub type Tap<'a> = Box<dyn FnMut(&str, usize, &[f32]) + 'a>;
 
+pub type From<'a> = Box<dyn Fn(usize, usize) -> Vec<f32> + 'a>;
+
 pub struct Reference<'a> {
     m: &'a Model,
     tokens: Vec<usize>,
@@ -78,6 +84,13 @@ pub struct Reference<'a> {
     pub keep: usize,
     /// keys and values are rounded to int8, as kernels/cells.rs does
     pub small: bool,
+    /// inputs of matrices, and the weights that src/flash.rs packs anew, are rounded to int8 where the GPU does it: what is left of the
+    /// difference is not from rounding
+    pub rounds: bool,
+    /// only these layers are done, for which `from` has to say what they start from
+    pub only: Option<Vec<usize>>,
+    /// what a layer starts from, by layer and token, instead of what the one before left
+    pub from: Option<From<'a>>,
     /// every layer's results are made wrong by about this part of them, to see what small errors grow into
     pub noise: f32,
     random: u32,
@@ -89,7 +102,7 @@ impl<'a> Reference<'a> {
             Kind::Attention => State::default(),
             Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, noise: 0.0, random: 1 }
+        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
     }
 
     /// The logits after one more token.
@@ -101,12 +114,19 @@ impl<'a> Reference<'a> {
             g.row(g.tensor("token_embd.weight")?, token, s);
         }
         for l in 0..self.m.layers.len() {
+            if self.only.as_ref().is_some_and(|o| !o.contains(&l)) {
+                continue;
+            }
+            if let Some(from) = &self.from {
+                self.streams = from(l, self.tokens.len() - 1);
+            }
             if l == self.m.ngram_layer {
                 self.ngram()?;
             }
             for (half, input, output) in [("attn", "mixer_in", "mixer_out"), ("ffn", "ffn_in", "ffn_out")] {
                 let t = |name: &str| self.m.layer(l, &format!("hc_{half}_{name}.weight"));
-                let (x, inject) = self.mix(&self.streams, t("norm")?, t("down_inject")?, t("up")?);
+                let down = self.m.joined(l, &format!("hc_{half}_down_inject.weight"))?;
+                let (x, inject) = self.mix(&self.streams, t("norm")?, &down, t("up")?);
                 self.see(input, l, &x);
                 let mut y = match half {
                     "ffn" => self.experts(l, &x)?,
@@ -132,7 +152,7 @@ impl<'a> Reference<'a> {
                 tap("streams", l, &self.streams);
             }
         }
-        let (x, _) = self.mix(&self.streams, g.tensor("output_hc_norm.weight")?, g.tensor("output_hc_down.weight")?, g.tensor("output_hc_up.weight")?);
+        let (x, _) = self.mix(&self.streams, g.tensor("output_hc_norm.weight")?, &[g.tensor("output_hc_down.weight")?], g.tensor("output_hc_up.weight")?);
         self.see("final", self.m.layers.len(), &x);
         Ok(self.matvec(g.tensor("output.weight")?, &x))
     }
@@ -152,6 +172,39 @@ impl<'a> Reference<'a> {
     }
     pub fn matvec(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
         self.matvec_rows(t, 0, t.rows(), x)
+    }
+    /// The same as the GPU does it with int8 on both sides. `packed`: the weights are used as the file has them.
+    fn rounded_rows(&self, t: &Tensor, first: usize, rows: usize, x: &[f32], packed: bool) -> Vec<f32> {
+        if !self.rounds {
+            return self.matvec_rows(t, first, rows, x);
+        }
+        let x: Vec<f32> = x.chunks(32).flat_map(|x| {
+            let s = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            x.iter().map(move |v| if s > 0.0 { (v / s).round_ties_even() * s } else { 0.0 })
+        }).collect();
+        if packed {
+            return self.matvec_rows(t, first, rows, &x);
+        }
+        self.packed_rows(t, first, rows, &x)
+    }
+    fn rounded(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
+        self.rounded_rows(t, 0, t.rows(), x, false)
+    }
+    /// Only the weights in int8.
+    fn packed(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
+        if self.rounds { self.packed_rows(t, 0, t.rows(), x) } else { self.matvec(t, x) }
+    }
+    fn packed_rows(&self, t: &Tensor, first: usize, rows: usize, x: &[f32]) -> Vec<f32> {
+        (0..rows).into_par_iter().map(|r| {
+            let mut w = vec![0.0; t.ne[0]];
+            self.m.gguf.row(t, first + r, &mut w);
+            let [q, s] = crate::pack::quantize_q8(&w);
+            w.iter_mut().enumerate().for_each(|(i, w)| *w = q[i] as i8 as f32 * half::f16::from_le_bytes([s[i / 32 * 2], s[i / 32 * 2 + 1]]).to_f32());
+            dot(&w, x)
+        }).collect()
+    }
+    fn joined(&self, parts: &[&Tensor], x: &[f32]) -> Vec<f32> {
+        parts.iter().flat_map(|t| self.packed(t, x)).collect()
     }
     fn values(&self, l: usize, name: &str) -> Result<Vec<f32>> {
         self.floats(self.m.layer(l, name)?)
@@ -175,20 +228,20 @@ impl<'a> Reference<'a> {
     }
 
     /// Hyper-connection read: the streams mixed into one input, and how strongly each stream takes the output.
-    pub fn mix(&self, streams: &[f32], norm: &Tensor, down: &Tensor, up: &Tensor) -> (Vec<f32>, [f32; HC]) {
+    pub fn mix(&self, streams: &[f32], norm: &Tensor, down: &[&Tensor], up: &Tensor) -> (Vec<f32>, [f32; HC]) {
         let mut xn = vec![0.0; D];
         self.m.gguf.row(norm, 0, &mut xn);
         for (xn, s) in xn.chunks_exact_mut(N).zip(streams.chunks_exact(N)) {
             let k = inv_rms(s, self.m.eps);
             xn.iter_mut().zip(s).for_each(|(x, s)| *x *= s * k);
         }
-        let low = self.matvec(down, &xn);
+        let low = self.joined(down, &xn);
         let mut inject = [0.0; HC];
         if let Some(i) = low.get(LR..LR + HC) {
             inject.copy_from_slice(i);
         }
         let low: Vec<f32> = low[..LR].iter().map(|v| silu(v / HC as f32)).collect();
-        let gate = self.matvec(up, &low);
+        let gate = self.packed(up, &low);
         let x = (0..N).map(|i| (0..HC).map(|c| xn[c * N + i] * sigmoid(gate[c * N + i])).sum::<f32>() / HC as f32);
         (x.collect(), inject)
     }
@@ -225,8 +278,8 @@ impl<'a> Reference<'a> {
 
     /// Gated DeltaNet.
     fn recurrent(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let input = self.matvec(self.m.layer(l, "attn_qkv_gate.weight")?, x);
-        let beta_alpha = self.matvec(self.m.layer(l, "ssm_beta_alpha.weight")?, x);
+        let input: Vec<f32> = self.m.joined(l, "attn_qkv_gate.weight")?.iter().flat_map(|t| self.rounded(t, x)).collect();
+        let beta_alpha = self.joined(&self.m.joined(l, "ssm_beta_alpha.weight")?, x);
         let conv = self.values(l, "ssm_conv1d.weight")?;
         let (a, dt, norm) = (self.values(l, "ssm_a")?, self.values(l, "ssm_dt.bias")?, self.values(l, "ssm_norm.weight")?);
         let (beta, alpha) = beta_alpha.split_at(NVH);
@@ -266,15 +319,15 @@ impl<'a> Reference<'a> {
                 y[c] *= r * norm[c] * sigmoid(gate[h * HS + c]);
             }
         });
-        Ok(self.matvec(self.m.layer(l, "ssm_out.weight")?, &y))
+        Ok(self.rounded(self.m.layer(l, "ssm_out.weight")?, &y))
     }
 
     /// Gated attention over the unfinished block and the best KEEP finished blocks of POOL tokens.
     fn attention(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
         let pos = self.tokens.len() - 1;
-        let mut q = self.matvec(self.m.layer(l, "attn_q.weight")?, x);
-        let mut k = self.matvec(self.m.layer(l, "attn_k.weight")?, x);
-        let mut v = self.matvec(self.m.layer(l, "attn_v.weight")?, x);
+        let mut q = self.rounded(self.m.layer(l, "attn_q.weight")?, x);
+        let mut k = self.rounded(self.m.layer(l, "attn_k.weight")?, x);
+        let mut v = self.rounded(self.m.layer(l, "attn_v.weight")?, x);
         let (qn, kn) = (self.values(l, "attn_q_norm.weight")?, self.values(l, "attn_k_norm.weight")?);
         q.chunks_exact_mut(2 * HD).for_each(|h| self.norm_rope(&mut h[..HD], &qn, pos));
         k.chunks_exact_mut(HD).for_each(|h| self.norm_rope(h, &kn, pos));
@@ -283,6 +336,13 @@ impl<'a> Reference<'a> {
         }
         let raw = self.matvec(self.m.layer(l, "indexer.k_proj.weight")?, x);
 
+        // the tensor cores take f16
+        let rounds = self.rounds;
+        if rounds {
+            q.chunks_exact_mut(2 * HD).for_each(|h| in_halves(&mut h[..HD]));
+            in_halves(&mut k);
+            in_halves(&mut v);
+        }
         let mut st = std::mem::take(&mut self.layers[l]);
         st.k.extend(k);
         st.v.extend(v);
@@ -313,13 +373,16 @@ impl<'a> Reference<'a> {
             let max = w.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             w.iter_mut().for_each(|w| *w = (*w - max).exp());
             let sum: f32 = w.iter().sum();
+            if rounds {
+                in_halves(&mut w);
+            }
             for (&c, w) in cells.iter().zip(&w) {
                 y.iter_mut().zip(&st.v[at(c)..]).for_each(|(y, v)| *y += w / sum * v);
             }
             y.iter_mut().zip(gate).for_each(|(y, g)| *y *= sigmoid(*g));
         });
         self.layers[l] = st;
-        Ok(self.matvec(self.m.layer(l, "attn_output.weight")?, &y))
+        Ok(self.rounded(self.m.layer(l, "attn_output.weight")?, &y))
     }
 
     fn experts(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
@@ -334,10 +397,10 @@ impl<'a> Reference<'a> {
         let routed = picks.iter().zip(weight).map(|(&e, w)| ("exps", e, w / sum));
         for (kind, e, w) in routed.chain([("shexp", 0, shared)]) {
             let t = |part: &str| self.m.layer(l, &format!("ffn_{part}_{kind}.weight"));
-            let gate = self.matvec_rows(t("gate")?, e * FF, FF, x);
-            let up = self.matvec_rows(t("up")?, e * FF, FF, x);
+            let gate = self.rounded_rows(t("gate")?, e * FF, FF, x, kind == "exps");
+            let up = self.rounded_rows(t("up")?, e * FF, FF, x, kind == "exps");
             let h: Vec<f32> = gate.iter().zip(up).map(|(g, u)| silu(*g) * u).collect();
-            let out = self.matvec_rows(t("down")?, e * N, N, &h);
+            let out = self.rounded_rows(t("down")?, e * N, N, &h, kind == "exps");
             y.iter_mut().zip(out).for_each(|(y, o)| *y += w * o);
         }
         Ok(y)

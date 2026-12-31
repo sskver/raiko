@@ -1,14 +1,17 @@
 //! What a long pass does between its matrices, which kernels/tile.rs multiplies. The hyper-connection read is taken
 //! apart here: `streams`, down, `low`, up, `mixed`.
 
-use crate::shape::{D, FF, HC, LR, N, PICKS};
+use crate::shape::{D, FF, HC, LOW_ROWS, LR, N, PICKS};
 use crate::volta::*;
 
-/// Every stream starts as the token's embedding. Grid tokens * 8, block 256.
+/// Blocks of 256 threads for a value each of N.
+const BLOCKS: usize = N / 256;
+
+/// Every stream starts as the token's embedding. Grid tokens * BLOCKS, block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn read_start(e: *const f32, r: *mut f32) {
     unsafe {
-        let (token, c) = (block() / 8, block() % 8 * 256 + thread());
+        let (token, c) = (block() / BLOCKS, block() % BLOCKS * 256 + thread());
         let v = load_f32(e.add(token * N + c));
         let mut s = 0;
         while s < HC {
@@ -29,10 +32,10 @@ pub unsafe extern "ptx-kernel" fn read_streams(
         let (t, sm) = (thread(), shared());
         let (token, stream) = (block() / HC, block() % HC);
         let gain = if write != 0 { 2.0 * sigmoid(load_f32(inject.add(token * HC + stream)) * (1.0 / HC as f32)) } else { 0.0 };
-        let mut v = [0f32; 8];
+        let mut v = [0f32; BLOCKS];
         let mut gates = [0f32; HC];
         let (mut sum, mut i) = (0.0, 0);
-        while i < 8 {
+        while i < BLOCKS {
             let c = i * 256 + t;
             let at = r.add(token * D + stream * N + c);
             v[i] = read(at);
@@ -70,7 +73,7 @@ pub unsafe extern "ptx-kernel" fn read_streams(
         let k = inverse_sqrt(fma(sum, 1.0 / N as f32, 1e-6));
         store_if(t < HC, parts.add((token * HC + stream) * HC + j), gate * k);
         let mut i = 0;
-        while i < 8 {
+        while i < BLOCKS {
             let c = stream * N + i * 256 + t;
             store_half_if(true, x.add(token * D + c), v[i] * k);
             i += 1;
@@ -78,12 +81,12 @@ pub unsafe extern "ptx-kernel" fn read_streams(
     }
 }
 
-/// low: [tokens][LR]; parts from `read_streams`. Grid tokens, block 256.
+/// low: [tokens][LOW_ROWS]; parts from `read_streams`. Grid tokens, block LR.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn read_low(low: *const f32, x: *mut u16, inject: *mut f32, parts: *const f32) {
     unsafe {
         let (t, token) = (thread(), block());
-        let low = low.add(token * LR);
+        let low = low.add(token * LOW_ROWS);
         store_half_if(true, x.add(token * LR + t), silu(load_f32(low.add(t)) * (1.0 / HC as f32)));
         let c = t % HC;
         let (mut gate, mut s) = (0.0, 0);
@@ -95,11 +98,11 @@ pub unsafe extern "ptx-kernel" fn read_low(low: *const f32, x: *mut u16, inject:
     }
 }
 
-/// The gated mean of the streams, as f32 and f16. Grid tokens * 8, block 256.
+/// The gated mean of the streams, as f32 and f16. Grid tokens * BLOCKS, block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn read_mixed(streams: *const u16, gate: *const u16, x: *mut f32, half_x: *mut u16) {
     unsafe {
-        let (token, c) = (block() / 8, block() % 8 * 256 + thread());
+        let (token, c) = (block() / BLOCKS, block() % BLOCKS * 256 + thread());
         let (mut sum, mut s) = (0.0, 0);
         while s < HC {
             let at = token * D + s * N + c;
@@ -112,22 +115,22 @@ pub unsafe extern "ptx-kernel" fn read_mixed(streams: *const u16, gate: *const u
     }
 }
 
-/// h = silu(gate) * up for rows of [gate FF | up FF]. Grid rows * 2, block 256.
+/// h = silu(gate) * up for rows of [gate FF | up FF]. Grid rows * 2, block FF / 2.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn read_gate(rows: *const f32, h: *mut u16) {
     unsafe {
-        let (row, c) = (block() / 2, block() % 2 * 256 + thread());
+        let (row, c) = (block() / 2, block() % 2 * (FF / 2) + thread());
         let at = rows.add(row * 2 * FF + c);
         store_half_if(true, h.add(row * FF + c), silu(load_f32(at)) * load_f32(at.add(FF)));
     }
 }
 
 /// y = the weighted sum of a token's picks. place: [tokens][PICKS][2], a row of `rows` and the rank whose weight it has.
-/// Grid tokens * 8, block 256.
+/// Grid tokens * BLOCKS, block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn read_sum(rows: *const f32, place: *const u32, weight: *const f32, y: *mut f32) {
     unsafe {
-        let (token, c) = (block() / 8, block() % 8 * 256 + thread());
+        let (token, c) = (block() / BLOCKS, block() % BLOCKS * 256 + thread());
         let (mut sum, mut i) = (0.0, 0);
         while i < PICKS {
             let p = load2(place.add((token * PICKS + i) * 2));

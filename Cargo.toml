@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 description = "Qwen4-35B-A3B inference engine for one Tesla V100"
 
+[features]
+# the sizes of Qwen3.8-Flash-Next. So far only the slow version on the CPU knows them (`raiko truth`), there are no kernels
+flash = []
+
 [dependencies]
 anyhow = "1"
 half = "2"

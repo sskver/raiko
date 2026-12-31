@@ -4,9 +4,11 @@
 use crate::shape::{D, HC, N, RING};
 use crate::volta::*;
 
-const THREADS: usize = 1024;
+pub const THREADS: usize = if N == 2048 { 1024 } else { 640 };
+/// Values of a stream for each thread.
+const EACH: usize = N / THREADS;
 
-/// A block of 1024 threads for each token and stream. Also does the write the last layer left to do.
+/// A block of THREADS for each token and stream. Also does the write the last layer left to do.
 #[inline(always)]
 unsafe fn gate(
     r: *mut f32,             // [T][D]
@@ -28,7 +30,7 @@ unsafe fn gate(
             put_f32(sm + slot * 128 + t / 32 * 4, lane_sum(v, 32));
             barrier();
             let (mut s, mut i) = (0.0, 0);
-            while i < 8 {
+            while i < THREADS / 128 {
                 let v = get4_f32(sm + slot * 128 + i * 16);
                 s += v[0] + v[1] + v[2] + v[3];
                 i += 1;
@@ -36,32 +38,40 @@ unsafe fn gate(
             s
         };
         let input = input.add(token * (D + N));
-        let (mut x, mut key, mut value) = ([0f32; 2], [0f32; 2], [0f32; 2]);
+        let (mut x, mut key, mut value) = ([0f32; EACH], [0f32; EACH], [0f32; EACH]);
         let mut i = 0;
-        while i < 2 {
+        while i < EACH {
             let c = i * THREADS + t;
             x[i] = fma(load_f32(last.add(token * N + c)), gain, read(r.add(token * D + stream * N + c)));
             key[i] = load_f32(input.add(stream * N + c));
             value[i] = load_f32(input.add(D + c));
             i += 1;
         }
+        let square = |v: &[f32; EACH]| {
+            let (mut s, mut i) = (v[0] * v[0], 1);
+            while i < EACH {
+                s += v[i] * v[i];
+                i += 1;
+            }
+            s
+        };
         let rms = |v: f32| inverse_sqrt(fma(v, 1.0 / N as f32, 1e-6));
-        let nk = rms(sum(key[0] * key[0] + key[1] * key[1], 0));
-        let nx = rms(sum(x[0] * x[0] + x[1] * x[1], 1));
+        let nk = rms(sum(square(&key), 0));
+        let nx = rms(sum(square(&x), 1));
         let (mut dot, mut i) = (0.0, 0);
-        while i < 2 {
+        while i < EACH {
             let c = stream * N + i * THREADS + t;
             dot = fma(key[i] * nk * load_f32(key_norm.add(c)), x[i] * nx * load_f32(query_norm.add(c)), dot);
             i += 1;
         }
-        const ROOT: f32 = 0.022_097_087; // 1 / sqrt(N)
+        const ROOT: f32 = if N == 2048 { 0.022_097_087 } else { 0.019_764_235 }; // 1 / sqrt(N)
         let like = sum(dot, 2) * ROOT;
         let size = larger(abs(like), 1e-6);
         let root = size * inverse_sqrt(size);
         let open = sigmoid(if like < 0.0 { -root } else { root });
-        let nv = rms(sum((value[0] * value[0] + value[1] * value[1]) * open * open, 3));
+        let nv = rms(sum(square(&value) * open * open, 3));
         let mut i = 0;
-        while i < 2 {
+        while i < EACH {
             let c = stream * N + i * THREADS + t;
             let v = value[i] * open;
             store_if(true, r.add(token * D + c), x[i] + v);
@@ -71,11 +81,11 @@ unsafe fn gate(
     }
 }
 
-/// 32 blocks of 256 threads for each token, a value each.
+/// D / 256 blocks of 256 threads for each token, a value each.
 #[inline(always)]
 unsafe fn conv(r: *mut f32, history: *const f32, weights: *const f32, position: usize) {
     unsafe {
-        let (token, c) = (block() / 32, block() % 32 * 256 + thread());
+        let (token, c) = (block() / (D / 256), block() % (D / 256) * 256 + thread());
         let (mut sum, mut j) = (0.0, 0);
         while j < 4 {
             let row = (position + token + RING - (3 - j) * 3) % RING;

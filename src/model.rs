@@ -1,8 +1,8 @@
-//! Qwen4-35B-A3B, and nothing else.
+//! Qwen4-35B-A3B, or Qwen3.8-Flash-Next if raiko was built for that, and nothing else.
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
 use crate::gguf::{Gguf, Tensor};
 
@@ -13,7 +13,7 @@ pub const KEEP: usize = 512;
 
 // n-gram embedding
 pub const PLE_HEADS: usize = 16;
-pub const PLE_DIM: usize = 128;
+pub const PLE_DIM: usize = N / PLE_HEADS;
 
 /// Tokens in the longest n-gram.
 pub const NGRAM: usize = 3;
@@ -39,7 +39,7 @@ impl Model {
     pub fn open(path: &str) -> Result<Self> {
         let gguf = Gguf::open(path)?;
         let arch = gguf.str("general.architecture")?;
-        ensure!(arch == "qwen4exp", "a {arch} model, raiko only runs Qwen4-35B-A3B");
+        ensure!(arch == "qwen4exp", "a {arch} model, raiko only runs Qwen4-35B-A3B and Qwen3.8-Flash-Next");
         for (key, want) in [
             ("embedding_length", N),
             ("attention.head_count", NQH),
@@ -69,10 +69,20 @@ impl Model {
             ensure!(gguf.ints(&format!("qwen4exp.ple.{key}"))?.len() == want, "ple.{key} does not hold {want} values");
         }
         // the last layers are for MTP, which raiko does not use
-        let count = (gguf.num("qwen4exp.block_count")? - gguf.num("qwen4exp.nextn_predict_layers")?) as usize;
-        let recurrent = gguf.ints("qwen4exp.attention.recurrent_layers")?;
-        ensure!(count > 0 && recurrent.len() >= count, "recurrent_layers says nothing about some of the {count} layers");
-        let layers: Vec<Kind> = recurrent[..count].iter().map(|r| if *r != 0 { Kind::Recurrent } else { Kind::Attention }).collect();
+        let count = (gguf.num("qwen4exp.block_count")? - gguf.num("qwen4exp.nextn_predict_layers").unwrap_or(0.0)) as usize;
+        let layers: Vec<Kind> = match gguf.ints("qwen4exp.attention.recurrent_layers") {
+            Ok(r) => {
+                ensure!(r.len() >= count, "recurrent_layers says nothing about some of the {count} layers");
+                r[..count].iter().map(|r| if *r != 0 { Kind::Recurrent } else { Kind::Attention }).collect()
+            }
+            // older files say that every so many layers the last one is attention
+            Err(_) => {
+                let every = gguf.num("qwen4exp.full_attention_interval")? as usize;
+                ensure!(every > 0, "full_attention_interval is 0");
+                (1..=count).map(|l| if l.is_multiple_of(every) { Kind::Attention } else { Kind::Recurrent }).collect()
+            }
+        };
+        ensure!(count > 0, "a model without layers");
         for (l, ratio) in gguf.ints("qwen4exp.attention.compress_ratios")?.iter().enumerate().take(count) {
             ensure!(layers[l] == Kind::Recurrent || *ratio == POOL as u64, "layer {l} has index blocks of {ratio} tokens, raiko needs {POOL}");
         }
@@ -91,6 +101,21 @@ impl Model {
 
     pub fn layer(&self, l: usize, name: &str) -> Result<&Tensor> {
         self.gguf.tensor(&format!("blk.{l}.{name}"))
+    }
+
+    /// A matrix whose outputs are those of two others, one after the other. Older files have the two instead.
+    pub fn joined(&self, l: usize, name: &str) -> Result<Vec<&Tensor>> {
+        if let Ok(t) = self.layer(l, name) {
+            return Ok(vec![t]);
+        }
+        let two = match name {
+            "attn_qkv_gate.weight" => ["attn_qkv.weight", "attn_gate.weight"],
+            "ssm_beta_alpha.weight" => ["ssm_beta.weight", "ssm_alpha.weight"],
+            "hc_attn_down_inject.weight" => ["hc_attn_down.weight", "hc_attn_inject.weight"],
+            "hc_ffn_down_inject.weight" => ["hc_ffn_down.weight", "hc_ffn_inject.weight"],
+            _ => bail!("missing tensor blk.{l}.{name}"),
+        };
+        two.iter().map(|name| self.layer(l, name)).collect()
     }
 
     /// The n-gram embedding of the last token, for which NGRAM tokens are enough: 2- and 3-grams, hashed into rows of a table.
@@ -185,7 +210,20 @@ impl Model {
                 ]);
             }
             for (name, a, b, c) in want {
-                check(self.layer(l, name)?, [a, b, c])?;
+                let parts = self.joined(l, name)?;
+                match parts[..] {
+                    [t] => check(t, [a, b, c])?,
+                    // the second part's rows: the gate's, the alphas or the inject weights
+                    _ => {
+                        let second = match name {
+                            "attn_qkv_gate.weight" => NVH * HS,
+                            "ssm_beta_alpha.weight" => NVH,
+                            _ => HC,
+                        };
+                        check(parts[0], [a, b - second, c])?;
+                        check(parts[1], [a, second, c])?;
+                    }
+                }
             }
         }
         Ok(())

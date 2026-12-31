@@ -95,7 +95,7 @@ pub fn run(gpu: &Gpu, m: &Model, ours: &Module, other: Option<&Module>) -> Resul
         for (i, s) in s.iter_mut().enumerate() {
             *s += last[t * N + i % N] * 2.0 * sigmoid(inject[t * HC + i / N] / HC as f32);
         }
-        let (x, i) = r.mix(s, hc(0, "norm")?, hc(0, "down_inject")?, hc(0, "up")?);
+        let (x, i) = r.mix(s, hc(0, "norm")?, &m.joined(0, "hc_attn_down_inject.weight")?, hc(0, "up")?);
         want_x.extend(x);
         want_i.extend(i);
     }

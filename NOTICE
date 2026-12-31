@@ -19,3 +19,6 @@ recurrent state through 64 tokens at a time on the tensor cores. None of its cod
 
 src/dspine.rs follows the code of DSpine (https://github.com/Tencent/DSpine, Apache License 2.0) for the drafter DSpine 2, and is
 checked against it. None of its code is here.
+
+llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors:
+- src/grids.rs: the code books of IQ2_S, IQ3_XXS and IQ3_S, packed more tightly; src/quant.rs decodes what ggml-quants.c writes

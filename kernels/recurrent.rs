@@ -11,6 +11,11 @@ use crate::volta::*;
 
 /// Columns of the state in a block.
 const COLUMNS: usize = S / 2;
+/// Warps that share a row of beta or alpha, and the first of the 16 that does it.
+const SHARE: usize = N / 512;
+const FIRST: usize = 16 - 2 * SHARE;
+/// Floats of shared memory for a token's.
+const GATES: usize = (2 * SHARE).next_multiple_of(4);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -29,7 +34,7 @@ pub struct Args {
     y_scale: *mut f32,
     log: *mut f32,         // [tokens][VALUES][LOG], of the pass before, then of this one
     squares: *mut f32,     // [T][VALUES][4], for the two halves of a head to add up
-    counter: *mut u32,     // grid_barrier's
+    counter: *mut u32,     // grid_barrier's, with more than 32 value heads one for each
     kept: usize,           // logged tokens that the state has yet to learn of
     first: usize,          // the second half of a pass starts there, and leaves the state as it was before the pass
     position: usize,       // of the first token
@@ -93,12 +98,14 @@ unsafe fn store_state(state: *mut f32, h: usize, column: usize, s: &[[f32; 4]; 4
 /// What `recurrent_prepare` leaves of a token: q (normed, and divided by the root of S), k (normed) and v of all heads,
 /// then k . q of each key head, beta and the keep factor of each value head.
 const READY: usize = CHANNELS + 128;
+/// Blocks of `recurrent_prepare` that share the heads.
+const PREPARE: usize = (KEYS + VALUES / 2) / 8;
 const BETA: usize = CHANNELS + KEYS;
 const KEEP: usize = BETA + VALUES;
 const ROOT: f32 = 0.088_388_35; // 1 / sqrt(S)
 
 /// Everything of a long pass that no token has to wait for: the convolution, silu, the norms of q and k, the gates. A
-/// warp takes q and k of a key head, or v of two value heads, a lane 4 values of each. Grid 4 for every CHUNK tokens,
+/// warp takes q and k of a key head, or v of two value heads, a lane 4 values of each. Grid PREPARE for every CHUNK tokens,
 /// block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn recurrent_prepare(
@@ -111,8 +118,8 @@ pub unsafe extern "ptx-kernel" fn recurrent_prepare(
 ) {
     const CHUNK: usize = 32;
     unsafe {
-        let (unit, lane) = (block() % 4 * 8 + thread() / 32, thread() % 32);
-        let (tokens, position, first) = (tokens as usize, position as usize, block() / 4 * CHUNK);
+        let (unit, lane) = (block() % PREPARE * 8 + thread() / 32, thread() % 32);
+        let (tokens, position, first) = (tokens as usize, position as usize, block() / PREPARE * CHUNK);
         let end = if first + CHUNK < tokens { first + CHUNK } else { tokens };
         let keys = unit < KEYS;
         let head = if keys { 0 } else { (unit - KEYS) * 2 };
@@ -278,8 +285,8 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let qk = sm; // [T][2][S]
         let v = qk + T * 2 * S * 4; // [T][COLUMNS]
         let sums = v + T * COLUMNS * 4; // [T][4][4]: a warp's part of q.q, k.k and q.k
-        let gates = sums + T * 64; // [T][8]: beta in 4 parts, alpha in 4
-        let each = gates + T * 32; // [T][8]: what scales q.s, k.s and the change, and the factor
+        let gates = sums + T * 64; // [T][GATES]: beta in parts, then alpha
+        let each = gates + T * GATES * 4; // [T][8]: what scales q.s, k.s and the change, and the factor
         let out = each + T * 32; // [T][COLUMNS]
 
         stamp(1);
@@ -329,9 +336,9 @@ unsafe fn recurrent<const T: usize>(g: Args) {
             }
         }
         stamp(3);
-        // beta and alpha of this head, a warp for a quarter row
-        if hidden(warp) >= 8 {
-            let at = (h + (warp - 8) / 4 * VALUES) * N + warp % 4 * 512 + lane * 16;
+        // beta and alpha of this head, a warp for 512 values of a row
+        if hidden(warp) >= FIRST {
+            let at = (h + (warp - FIRST) / SHARE * VALUES) * N + (warp - FIRST) % SHARE * 512 + lane * 16;
             let (w, s) = (load4(g.gates_q.byte_add(at)), load_half(g.gates_s.add(at / 32)));
             let fetch = |k: usize| {
                 let x = |i: usize| load4(g.x.add(k * N + at % N + i * 4) as *const u32).map(f32::from_bits);
@@ -351,7 +358,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
                     }
                     i += 1;
                 }
-                put_f32(gates + (k * 8 + warp - 8) * 4, lane_sum(sum * s, 32));
+                put_f32(gates + (k * GATES + warp - FIRST) * 4, lane_sum(sum * s, 32));
                 k += 1;
             }
         }
@@ -359,8 +366,9 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         stamp(4);
         if hidden(t) < T {
             let (a, dt) = (load_f32(g.a.add(h)), load_f32(g.dt.add(h)));
-            let beta = sigmoid(four(gates + t * 32));
-            let keep = keep_factor(four(gates + t * 32 + 16) + dt, a);
+            let parts = |at: usize| if SHARE == 4 { four(at) } else { four(at) + get_f32(at + 16) };
+            let beta = sigmoid(parts(gates + t * GATES * 4));
+            let keep = keep_factor(parts(gates + (t * GATES + SHARE) * 4) + dt, a);
             let sum = |i: usize| {
                 let at = sums + (t * 16 + i) * 4;
                 get_f32(at) + get_f32(at + 16) + get_f32(at + 32) + get_f32(at + 48)
@@ -428,7 +436,12 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         let sum = lane_sum(o * o, 32);
         let squares = g.squares.add((k * VALUES + h) * 4);
         store_if(live && lane == 0, squares.add(half * 2 + c / 32), sum);
-        grid_barrier(g.counter, blocks() as u32);
+        if VALUES == 32 {
+            grid_barrier(g.counter, blocks() as u32);
+        } else {
+            // not all blocks fit the card at once, but the two of a head do: they are started one after the other
+            grid_barrier(g.counter.add(h * 2), 2);
+        }
         stamp(7);
         // and the other half has read the old log
         let logs = half == 0 && t < T * 64;

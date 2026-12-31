@@ -308,6 +308,35 @@ pub unsafe fn grid_barrier(counter: *mut u32, n: u32) {
     }
     barrier();
 }
+/// The same for any number of blocks. Then no launch of another number may use the counter, and somebody has to reset it before
+/// it is full.
+#[inline(always)]
+pub unsafe fn grid_barrier_any(counter: *mut u32, n: u32) {
+    barrier();
+    if hidden(thread()) == 0 {
+        unsafe {
+            let old: u32;
+            asm!("membar.gl;", "atom.global.add.u32 {}, [{}], 1;", out(reg32) old, in(reg64) counter, options(nostack));
+            core::hint::assert_unchecked(n > 0);
+            let base = old - old % n;
+            let mut tries = 0u32;
+            loop {
+                let now: u32;
+                asm!("ld.volatile.global.u32 {}, [{}];", out(reg32) now, in(reg64) counter, options(nostack));
+                if now.wrapping_sub(base) >= n {
+                    break;
+                }
+                tries += 1;
+                if tries == 1 << 22 {
+                    asm!("st.global.u32 [{}], {};", in(reg64) counter.add(1), in(reg32) 1, options(nostack));
+                    break;
+                }
+            }
+            asm!("membar.gl;", options(nostack));
+        }
+    }
+    barrier();
+}
 
 #[inline(always)]
 pub unsafe fn load2(p: *const u32) -> [u32; 2] {

@@ -1,4 +1,5 @@
 mod bench;
+mod books;
 mod cache;
 mod chat;
 mod check;
@@ -7,8 +8,11 @@ mod copy;
 mod dspine;
 mod engine;
 mod far;
+#[cfg(feature = "flash")]
+mod flash;
 mod gguf;
 mod gpu;
+mod grids;
 mod http;
 mod lab;
 mod look;
@@ -111,6 +115,9 @@ raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       which index blocks attention looks at after each of STARTS, token by token, and what
                                       a cache for keys and values from RAM would have to fetch
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
+raiko layers MODEL IDS [-n N] [-k BLOCKS] [-l LAYERS] [--truth FILE] [--slots N] [--from ram|file]  only with the feature flash: its
+                                      layers, CPU and GPU
+raiko write MODEL IDS|text:FILE [-n N] [-k BLOCKS] [-t SIZE] [--truth FILE] [--slots N] [--from ram|file]  the same for all of it, and text
 raiko lab [-g GPU] [-k limits|tile|few|choose|attention|small|switch|load|copy|ram|slots|ties]
                                       experiments that need no model, see LAB.md
 raiko bench MODEL [-g GPU] [-k NAME] [-p PTX]
@@ -437,6 +444,49 @@ fn main() -> Result<()> {
             let ids = numbers(ids)?;
             check::write_truth(&Model::open(path)?, &ids[..n.min(ids.len())], keep, noise, file)
         }
+        #[cfg(feature = "flash")]
+        ["layers", path, ids, ref rest @ ..] => {
+            let (mut n, mut gpu, mut keep, mut only, mut known, mut slots, mut home) = (24, 0, model::KEEP, None, None, model::NEXP, flash::Home::Ram);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-n", v] => n = v.parse().context("-n")?,
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-k", v] => keep = v.parse().context("-k")?,
+                    ["-l", v] => only = Some(numbers(v)?),
+                    ["--slots", v] => slots = v.parse().context("--slots")?,
+                    ["--from", "ram"] => home = flash::Home::Ram,
+                    ["--from", "file"] => home = flash::Home::File,
+                    ["--truth", v] => known = Some(*v),
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            let ids = numbers(ids)?;
+            flash::layers(&Gpu::open(gpu)?, &Model::open(path)?, &ids[..n.min(ids.len())], keep, only, known, (slots, home))
+        }
+        #[cfg(feature = "flash")]
+        ["write", path, ids, ref rest @ ..] => {
+            let (mut n, mut gpu, mut keep, mut known, mut slots, mut home, mut size) = (32, 0, model::KEEP, None, model::NEXP / 2, flash::Home::Ram, shape::MAXT);
+            for o in rest.chunks(2) {
+                match o {
+                    ["-n", v] => n = v.parse().context("-n")?,
+                    ["-g", v] => gpu = v.parse().context("-g")?,
+                    ["-k", v] => keep = v.parse().context("-k")?,
+                    ["-t", v] => size = v.parse().context("-t")?,
+                    ["--truth", v] => known = Some(*v),
+                    ["--slots", v] => slots = v.parse().context("--slots")?,
+                    ["--from", "ram"] => home = flash::Home::Ram,
+                    ["--from", "file"] => home = flash::Home::File,
+                    _ => bail!("{USAGE}"),
+                }
+            }
+            let (gpu, m) = (Gpu::open(gpu)?, Model::open(path)?);
+            // numbers, or a file with a text
+            let ids = match ids.strip_prefix("text:") {
+                Some(path) => tokens::Tokens::new(&m.gguf)?.encode(&std::fs::read_to_string(path).with_context(|| path.to_string())?),
+                None => numbers(ids)?,
+            };
+            write_flash(&mut flash::Flash::new(&gpu, &m, 4096, keep, slots, home)?, &m, &ids, n, size, known)
+        }
         ["lab", ref rest @ ..] => {
             let (mut gpu, mut only) = (0, None);
             for o in rest.chunks(2) {
@@ -518,6 +568,43 @@ fn work(e: &mut Engine, m: &Model, prompts: &[Vec<usize>], o: &mut Options, spin
     println!("a round: drafts {draft:.3} ms, launching the pass {launch:.3}, waiting for it {wait:.3}, choosing {choose:.3}; all {:.3}", time * 1e3 / rounds.len() as f64);
     let (d, p) = (mean(&watched, &|r| r.busy[0]), mean(&watched, &|r| r.busy[1]));
     println!("the GPU, from first to last: drafts {d:.3} ms, pass {p:.3}");
+    Ok(())
+}
+
+/// Reads tokens in passes of `size`, then writes `n` more, always the likeliest. `known`: what `raiko truth` wrote for the same tokens.
+#[cfg(feature = "flash")]
+fn write_flash(e: &mut flash::Flash, m: &Model, prompt: &[usize], n: usize, size: usize, known: Option<&str>) -> Result<()> {
+    let want = known.map(std::fs::read).transpose()?.unwrap_or_default();
+    let want: Vec<f32> = want.chunks_exact(4).skip(1).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let (start, mut errors) = (Instant::now(), vec![]);
+    for part in prompt.chunks(size) {
+        let at = e.tokens.len();
+        e.forward(part)?;
+        for (got, want) in e.hidden(part.len())?.chunks_exact(shape::N).zip(want.chunks_exact(shape::N + 1).skip(at)) {
+            let sum = |f: &dyn Fn(usize) -> f32| (0..shape::N).map(|i| (f(i) as f64).powi(2)).sum::<f64>();
+            errors.push((sum(&|i| got[i] - want[i + 1]) / sum(&|i| want[i + 1])).sqrt());
+        }
+    }
+    println!("tokens: {prompt:?}");
+    println!("read {} tokens in {:.1} s, {} experts fetched", prompt.len(), start.elapsed().as_secs_f64(), e.missed()?);
+    if !errors.is_empty() {
+        println!("last hidden states against the CPU's: {:.3?}", errors);
+        errors.sort_by(f64::total_cmp);
+        println!("middle {:.4}, 90% {:.4}, worst {:.4}", errors[errors.len() / 2], errors[errors.len() * 9 / 10], errors[errors.len() - 1]);
+    }
+    let words = tokens::Tokens::new(&m.gguf)?;
+    let (start, before, mut text, mut wrote) = (Instant::now(), e.missed()?, vec![], vec![]);
+    for i in 0..n {
+        let token = argmax(&e.logits()?);
+        text.extend_from_slice(words.bytes(token));
+        wrote.push(token);
+        if i + 1 < n {
+            e.forward(&[token])?;
+        }
+    }
+    println!("wrote {n} tokens at {:.2} tok/s, {:.1} experts fetched for each", n as f64 / start.elapsed().as_secs_f64(), (e.missed()? - before) as f64 / n as f64);
+    println!("wrote: {wrote:?}");
+    println!("{}", String::from_utf8_lossy(&text));
     Ok(())
 }
 

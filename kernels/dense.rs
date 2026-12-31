@@ -5,6 +5,7 @@
 //! scales, and sit in shared memory. A row belongs to one warp, and a block goes on through the rows until none are
 //! left. Every weight of R rows is asked for before the first one is used.
 
+use crate::shape::N;
 use crate::volta::*;
 
 /// Bytes one warp loads at once.
@@ -94,6 +95,7 @@ macro_rules! dense {
 }
 
 // dense_WIDTH_INPUTS; rows must be a multiple of R (of 2R at width 256)
+#[cfg(not(feature = "flash"))]
 dense! {
     dense_256_1: 1, 4, 1, true;
     dense_256_2: 1, 4, 2, true;
@@ -125,6 +127,26 @@ dense! {
     dense_8192_2: 16, 1, 2, false;
     dense_8192_3: 16, 1, 3, false;
     dense_8192_4: 16, 1, 4, false;
+}
+
+#[cfg(feature = "flash")]
+dense! {
+    dense_2560_1: 5, 2, 1, false;
+    dense_6144_1: 12, 1, 1, false;
+    dense_2560_2: 5, 2, 2, false;
+    dense_6144_2: 12, 1, 2, false;
+    dense_2560_3: 5, 2, 3, false;
+    dense_6144_3: 12, 1, 3, false;
+    dense_2560_4: 5, 2, 4, false;
+    dense_6144_4: 12, 1, 4, false;
+    dense_2560_5: 5, 2, 5, false;
+    dense_6144_5: 12, 1, 5, false;
+    dense_2560_6: 5, 2, 6, false;
+    dense_6144_6: 12, 1, 6, false;
+    dense_2560_7: 5, 2, 7, false;
+    dense_6144_7: 12, 1, 7, false;
+    dense_2560_8: 5, 2, 8, false;
+    dense_6144_8: 12, 1, 8, false;
 }
 
 /// `dense` for rows of 4 bits: a byte has a value of an even chunk above and its neighbour's of the next chunk below. Either
@@ -214,10 +236,12 @@ macro_rules! coarse_after {
         }
     )*};
 }
+#[cfg(not(feature = "flash"))]
 coarse_after! {
     coarse_after_2048: 2, 4, 2;
     coarse_after_4096: 4, 8, 1;
 }
+#[cfg(not(feature = "flash"))]
 coarse! {
     coarse_2048_1: 2, 4, 2, 1;
     coarse_2048_2: 2, 4, 2, 2;
@@ -272,14 +296,19 @@ unsafe fn load_bf16_row(w: *const u32, row: usize, lane: usize) -> [[u32; 4]; 8]
     }
 }
 
-/// The products of 8 bf16 rows of 2048 from `first` on, if they are there, with the float inputs of T tokens: `done` gets the
-/// token, the row and the sum. A block of 256 threads; `parts`: T * 256 bytes of its shared memory.
+/// Threads of a block of `bf16_rows`, and bytes of its shared memory for a token.
+pub const EXACT_THREADS: usize = N / 8;
+pub const EXACT_PARTS: usize = 8 * EXACT_WARPS * 4;
+const EXACT_WARPS: usize = EXACT_THREADS / 32;
+
+/// The products of 8 bf16 rows of N from `first` on, if they are there, with the float inputs of T tokens: `done` gets the
+/// token, the row and the sum. A block of EXACT_THREADS; `parts`: T * EXACT_PARTS bytes of its shared memory.
 ///
 /// A thread has the same 8 inputs for all 8 rows. With a row a warp each warp reads all of the input, and that is more than the
 /// L1 cache can give.
 #[inline(always)]
 pub unsafe fn bf16_rows<const T: usize>(w: *const u32, first: usize, there: impl Fn(usize) -> bool, x: *const f32, parts: usize, done: impl Fn(usize, usize, f32)) {
-    const WIDTH: usize = 2048;
+    const WIDTH: usize = N;
     unsafe {
         let (t, warp, lane) = (thread(), thread() / 32, thread() % 32);
         let (mut rows, mut r) = ([[0; 4]; 8], 0);
@@ -305,14 +334,25 @@ pub unsafe fn bf16_rows<const T: usize>(w: *const u32, first: usize, there: impl
                 r += 1;
             }
             let (r, sum) = lane_sums(sums, lane, 32);
-            put_f32_if(lane % 4 == 0, parts + ((k * 8 + r) * 8 + warp) * 4, sum);
+            put_f32_if(lane % 4 == 0, parts + ((k * 8 + r) * EXACT_WARPS + warp) * 4, sum);
             k += 1;
         }
         barrier();
         if hidden(t) < T * 8 {
-            let (a, b) = (get4_f32(parts + t * 32), get4_f32(parts + t * 32 + 16));
-            if there(first + t % 8) {
-                done(t / 8, first + t % 8, a[0] + a[1] + (a[2] + a[3]) + (b[0] + b[1] + (b[2] + b[3])));
+            if EXACT_WARPS == 8 {
+                let (a, b) = (get4_f32(parts + t * 32), get4_f32(parts + t * 32 + 16));
+                if there(first + t % 8) {
+                    done(t / 8, first + t % 8, a[0] + a[1] + (a[2] + a[3]) + (b[0] + b[1] + (b[2] + b[3])));
+                }
+            } else {
+                let (mut sum, mut i) = (0.0, 0);
+                while i < EXACT_WARPS {
+                    sum += get_f32(parts + (t * EXACT_WARPS + i) * 4);
+                    i += 1;
+                }
+                if there(first + t % 8) {
+                    done(t / 8, first + t % 8, sum);
+                }
             }
         }
     }

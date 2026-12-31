@@ -23,13 +23,16 @@ pub struct Tokens {
     merges: HashMap<(u32, u32), (u32, u32)>,
     /// all others by name
     controls: HashMap<String, usize>,
+    /// a word that is a token becomes that one, whatever the merges say. So for Qwen4, not for Qwen3.8
+    whole: bool,
 }
 
 impl Tokens {
     pub fn new(g: &Gguf) -> Result<Self> {
         let kind = (g.str("tokenizer.ggml.model")?, g.str("tokenizer.ggml.pre")?);
-        ensure!(kind == ("gpt2", "qwen4"), "a {kind:?} tokenizer, raiko only knows Qwen4's");
-        Self::from_lists(g.list("tokenizer.ggml.tokens")?, g.ints("tokenizer.ggml.token_type")?, g.list("tokenizer.ggml.merges")?)
+        ensure!(matches!(kind, ("gpt2", "qwen4" | "qwen35")), "a {kind:?} tokenizer, raiko only knows Qwen4's and Qwen3.8's");
+        let t = Self::from_lists(g.list("tokenizer.ggml.tokens")?, g.ints("tokenizer.ggml.token_type")?, g.list("tokenizer.ggml.merges")?)?;
+        Ok(Self { whole: kind.1 == "qwen4", ..t })
     }
 
     fn from_lists(names: &[String], types: &[u64], merges: &[String]) -> Result<Self> {
@@ -37,7 +40,7 @@ impl Tokens {
         // the file has a printable character for each byte
         let bytes: HashMap<char, u8> = (0..=255).map(|b| (printable(b), b)).collect();
         let raw = |s: &str| s.chars().map(|c| bytes.get(&c).copied()).collect::<Option<Vec<u8>>>().with_context(|| format!("a token with {s:?}"));
-        let mut t = Self { pieces: vec![], ids: HashMap::new(), merges: HashMap::new(), controls: HashMap::new() };
+        let mut t = Self { pieces: vec![], ids: HashMap::new(), merges: HashMap::new(), controls: HashMap::new(), whole: true };
         for (i, (name, ty)) in names.iter().zip(types).enumerate() {
             let piece = if *ty == NORMAL { raw(name)? } else { name.clone().into_bytes() };
             if *ty == NORMAL {
@@ -71,7 +74,7 @@ impl Tokens {
         let mut rest = text;
         while !rest.is_empty() {
             let (word, after) = rest.split_at(word(rest));
-            match self.ids.get(word.as_bytes()) {
+            match self.ids.get(word.as_bytes()).filter(|_| self.whole) {
                 Some(id) => out.push(*id as usize),
                 None => self.merge(word.as_bytes(), &mut out),
             }

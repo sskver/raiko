@@ -27,13 +27,13 @@ pub struct Weights {
 
 /// What `route` leaves for the others, in ints.
 #[repr(C)]
-struct Plan {
-    jobs: i32,
+pub struct Plan {
+    pub jobs: i32,
     /// so that four picks can be loaded at once
     pad: [i32; PLAN - 1],
-    expert: [i32; WIDE * TOPK],
+    pub expert: [i32; WIDE * TOPK],
     /// [job][token]: which pick of that token it is, as token * TOPK + pick, or -1
-    pick: [[i32; WIDE]; WIDE * TOPK],
+    pub pick: [[i32; WIDE]; WIDE * TOPK],
 }
 
 /// One group of weights, a byte a value. Unpacked as soon as it is loaded: unpacked again for each token, the compiler
@@ -48,7 +48,7 @@ const NONE: Group = Group { q: [0; 8], scale: [0.0; 2], min: 0.0 };
 
 /// The picks of a job, one for each token, -1 if it has none. At once: one after the other, each is a wait.
 #[inline(always)]
-unsafe fn picks_of<const T: usize>(plan: *const Plan, job: usize) -> [i32; WIDE] {
+pub unsafe fn picks_of<const T: usize>(plan: *const Plan, job: usize) -> [i32; WIDE] {
     unsafe {
         let at = (&raw const (*plan).pick).cast::<u32>().add(job * WIDE);
         let mut picks = [-1; WIDE];
@@ -179,7 +179,7 @@ unsafe fn store_h(v: f32, h: *mut i8, hs: *mut f32, p: usize, at: usize) {
 
 /// A token's 8 best experts, a warp's work: `found` gets each by its rank, `weight` how much each counts.
 #[inline(always)]
-unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u32)) {
+pub unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u32)) {
     unsafe {
         let lane = thread() % 32;
         let mut v = [0f32; EXPERTS / 32];
@@ -560,6 +560,7 @@ macro_rules! kernels {
         }
     };
 }
+#[cfg(not(feature = "flash"))]
 kernels! {
     1: route_1 gate_up_4_1 gate_up_5_1 down_5_1 down_6_1;
     2: route_2 gate_up_4_2 gate_up_5_2 down_5_2 down_6_2;

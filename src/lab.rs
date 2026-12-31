@@ -47,6 +47,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     if only.is_none_or(|o| o == "slots") {
         slots(gpu)?;
     }
+    if only == Some("books") {
+        crate::books::run(gpu, PTX)?;
+    }
     if only.is_none_or(|o| o == "ties") {
         ties(gpu)?;
     }

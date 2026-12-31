@@ -9,24 +9,30 @@
 
 // ---- the model ----
 
-pub const N: usize = 2048; // width
+// Qwen4-35B-A3B, or Qwen3.8-Flash-Next with the feature `flash`
+const FLASH: bool = cfg!(feature = "flash");
+const fn size(small: usize, flash: usize) -> usize {
+    if FLASH { flash } else { small }
+}
+
+pub const N: usize = size(2048, 2560); // width
 pub const HC: usize = 4; // hyper-connection streams
 pub const D: usize = N * HC;
-pub const LR: usize = 256; // the hyper-connections' low rank
+pub const LR: usize = size(256, 320); // the hyper-connections' low rank
 pub const VOCAB: usize = 248320;
 
-pub const NEXP: usize = 256;
-pub const TOPK: usize = 8;
-pub const FF: usize = 512;
+pub const NEXP: usize = size(256, 512);
+pub const TOPK: usize = size(8, 10);
+pub const FF: usize = size(512, 640);
 
 // recurrent layers: key heads, value heads, head size, convolution channels (q, k, v)
 pub const NKH: usize = 16;
-pub const NVH: usize = 32;
+pub const NVH: usize = size(32, 48);
 pub const HS: usize = 128;
 pub const NCH: usize = (2 * NKH + NVH) * HS;
 
 // attention layers: query heads, key/value heads, head size, rotated values
-pub const NQH: usize = 16;
+pub const NQH: usize = size(16, 24);
 pub const NKV: usize = 2;
 pub const HD: usize = 256;
 pub const NROT: usize = 64;
@@ -110,10 +116,13 @@ pub const TILE_GAIN: f32 = 64.0;
 /// The most tokens of a block of kernels/few.rs.
 pub const FEW: usize = 32;
 /// Rows of beta and alpha, and of the router, with the empty ones that fill the tile.
+/// Rows of a hyper-connection's down matrix in long passes, the same way.
+pub const LOW_ROWS: usize = LR.next_multiple_of(TILE_ROWS);
 pub const GATE_ROWS: usize = (2 * NVH).next_multiple_of(TILE_ROWS);
 pub const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);
 
 // What the kernels take for granted, and would silently get wrong with other sizes.
+#[cfg(not(feature = "flash"))]
 const _: () = {
     assert!(N.is_multiple_of(1024) && FF.is_multiple_of(256), "rows are split into chunks of 512 and 32 values");
     assert!(HC == 4 && LR.is_multiple_of(TILE_ROWS), "kernels/read.rs reads 4 inject weights at once, and tiles do the rest of down");
