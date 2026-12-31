@@ -22,7 +22,7 @@ use engine::{cache, read, spine, write};
 use lab::{bench, check, comeback, picks};
 use model::Model;
 use model::reference::Reference;
-use model::{dspine, gguf, tensors, tokens};
+use model::{dspine, gguf, image, tensors, tokens};
 use serve::{chat, look, mock, turns};
 #[cfg(feature = "flash")]
 use engine::flash;
@@ -98,6 +98,7 @@ raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       which index blocks attention looks at after each of STARTS, token by token, and what
                                       a cache for keys and values from RAM would have to fetch
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
+raiko image MMPROJ CASES               compares the image part on the CPU with what its authors' code makes of saved images
 raiko layers MODEL IDS [-n N] [-k BLOCKS] [-l LAYERS] [--truth FILE] [--slots N] [--from ram|file]  only with the feature flash: its
                                       layers, CPU and GPU
 raiko write MODEL IDS|text:FILE [-n N] [-k BLOCKS] [-t SIZE] [--truth FILE] [--slots N] [--from ram|file]  the same for all of it, and text
@@ -431,6 +432,10 @@ fn main() -> Result<()> {
             e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in)).transpose()?;
             check::all(&mut e, &m, known, spine.as_ref())
+        }
+        ["image", path, ref cases @ ..] => {
+            let eye = image::Eye::open(path)?;
+            cases.iter().try_for_each(|case| image::compare(&eye, case))
         }
         ["spine", path, file, ref cases @ ..] => {
             let m = Model::open(path)?;

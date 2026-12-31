@@ -3,6 +3,7 @@
 pub mod dspine;
 pub mod gguf;
 pub mod grids;
+pub mod image;
 pub mod pack;
 pub mod quant;
 pub mod reference;

@@ -12,6 +12,7 @@ flash = []
 [dependencies]
 anyhow = "1"
 half = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 libloading = "0.8"
 memmap2 = "0.9"
 rayon = "1"

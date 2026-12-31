@@ -1,0 +1,437 @@
+//! The model's image part: a picture becomes patches of 16x16 pixels, 27 layers look at them, and each 2x2 of them end as a
+//! token's embedding. The slow, plain version, that the GPU is checked against.
+
+use std::f32::consts::{FRAC_2_SQRT_PI, SQRT_2};
+use std::io::Cursor;
+
+use anyhow::{Context, Result, ensure};
+use image::{DynamicImage, ImageDecoder, ImageReader};
+use rayon::prelude::*;
+
+use crate::model::N;
+use crate::model::gguf::{Gguf, Tensor};
+use crate::model::reference::dot;
+
+/// Pixels along a patch, and along a token.
+pub const PATCH: usize = 16;
+const SIDE: usize = 2 * PATCH;
+/// Values of a patch.
+const RAW: usize = 3 * PATCH * PATCH;
+/// Width of the image part, and its heads.
+const W: usize = 1152;
+const HEADS: usize = 16;
+const HEAD: usize = W / HEADS;
+const FF: usize = 4304;
+const DEPTH: usize = 27;
+/// The learnt positions are a square of so many.
+const GRID: usize = 48;
+const EPS: f32 = 1e-6;
+/// Tokens of an image: the model's own limits, and what we shrink to if not told otherwise.
+pub const FEWEST: usize = 64;
+pub const MOST: usize = 16384;
+pub const USUAL: usize = 2048;
+/// No picture is longer than so many times its other side: the model's own limit.
+const LONGEST: usize = 200;
+
+/// A picture as the model gets it.
+pub struct Picture {
+    /// in patches, both even
+    pub high: usize,
+    pub wide: usize,
+    /// [patches][RAW], a token's four patches together
+    pub patches: Vec<f32>,
+}
+
+impl Picture {
+    /// From the bytes of a PNG, JPEG, WebP or GIF, shrunk to `most` tokens.
+    pub fn open(bytes: &[u8], most: usize) -> Result<Self> {
+        let mut decoder = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+        let turned = decoder.orientation()?;
+        let mut picture = DynamicImage::from_decoder(decoder)?;
+        picture.apply_orientation(turned);
+        // what is see-through gets white behind it
+        let picture = picture.into_rgba8();
+        let (wide, high) = (picture.width() as usize, picture.height() as usize);
+        let rgb = picture.pixels().flat_map(|p| [0, 1, 2].map(|c| {
+            let (v, a) = (p[c] as u32, p[3] as u32);
+            ((v * a + 255 * (255 - a) + 127) / 255) as u8
+        }));
+        Self::from_rgb(&rgb.collect::<Vec<_>>(), high, wide, most)
+    }
+
+    pub fn from_rgb(rgb: &[u8], high: usize, wide: usize, most: usize) -> Result<Self> {
+        ensure!(high > 0 && wide > 0 && rgb.len() == high * wide * 3, "an image of {wide}x{high} pixels");
+        let (h, w) = fit(high, wide, most);
+        let rgb = resize(rgb, high, wide, h, w);
+        let mut patches = Vec::with_capacity(h * w * 3);
+        for (row, col) in places(h / PATCH, w / PATCH) {
+            for c in 0..3 {
+                for y in 0..PATCH {
+                    let at = (row * PATCH + y) * w + col * PATCH;
+                    patches.extend(rgb[at * 3..(at + PATCH) * 3].chunks_exact(3).map(|p| p[c] as f32 / 127.5 - 1.0));
+                }
+            }
+        }
+        Ok(Self { high: h / PATCH, wide: w / PATCH, patches })
+    }
+    pub fn tokens(&self) -> usize {
+        self.high * self.wide / 4
+    }
+}
+
+/// The size in pixels that an image is brought to, high and wide: whole tokens, the model's limits, and `most` tokens.
+pub fn fit(high: usize, wide: usize, most: usize) -> (usize, usize) {
+    // the model's authors refuse longer ones. We squeeze them
+    let (high, wide) = (high.max(wide.div_ceil(LONGEST)), wide.max(high.div_ceil(LONGEST)));
+    let side = SIDE as f64;
+    let most = (most.clamp(FEWEST, MOST) * SIDE * SIDE) as f64;
+    let fewest = (FEWEST * SIDE * SIDE) as f64;
+    let (h, w) = (high as f64, wide as f64);
+    let size = [h, w].map(|v| (v / side).round_ties_even() * side);
+    let area = size[0] * size[1];
+    let [h, w] = if area > most {
+        let by = (h * w / most).sqrt();
+        [h, w].map(|v| ((v / by / side).floor() * side).max(side))
+    } else if area < fewest {
+        let by = (fewest / (h * w)).sqrt();
+        [h, w].map(|v| (v * by / side).ceil() * side)
+    } else {
+        size
+    };
+    (h as usize, w as usize)
+}
+
+/// Row and column of each patch, in the model's order: the four of a token one after the other.
+pub fn places(high: usize, wide: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..high * wide).map(move |i| {
+        let (token, y, x) = (i / 4, i / 2 % 2, i % 2);
+        (token / (wide / 2) * 2 + y, token % (wide / 2) * 2 + x)
+    })
+}
+
+/// What each of `to` pixels is made of: the first of `from` pixels, and the weights from there on. Bicubic, and as wide as the
+/// picture shrinks. As Pillow does it, in whole numbers.
+fn weights(from: usize, to: usize) -> Vec<(usize, Vec<i64>)> {
+    let cubic = |x: f64| match x.abs() {
+        x if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
+        x if x < 2.0 => ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0,
+        _ => 0.0,
+    };
+    let scale = from as f64 / to as f64;
+    let wide = scale.max(1.0);
+    (0..to).map(|i| {
+        let center = (i as f64 + 0.5) * scale;
+        let first = (center - 2.0 * wide + 0.5).max(0.0) as usize;
+        let end = ((center + 2.0 * wide + 0.5) as usize).min(from);
+        let w: Vec<f64> = (first..end).map(|j| cubic((j as f64 + 0.5 - center) / wide)).collect();
+        let sum: f64 = w.iter().sum();
+        (first, w.iter().map(|w| (w / sum * (1 << BITS) as f64).round() as i64).collect())
+    }).collect()
+}
+const BITS: usize = 22;
+
+fn resize(rgb: &[u8], high: usize, wide: usize, h: usize, w: usize) -> Vec<u8> {
+    let mix = |weights: &[i64], at: &dyn Fn(usize) -> u8| {
+        let sum: i64 = weights.iter().enumerate().map(|(j, w)| w * at(j) as i64).sum();
+        ((sum + (1 << (BITS - 1))) >> BITS).clamp(0, 255) as u8
+    };
+    let mut rows = rgb.to_vec();
+    if w != wide {
+        let to = weights(wide, w);
+        rows = vec![0; high * w * 3];
+        rows.par_chunks_exact_mut(w * 3).zip(rgb.par_chunks_exact(wide * 3)).for_each(|(out, row)| {
+            for (out, (first, ws)) in out.chunks_exact_mut(3).zip(&to) {
+                (0..3).for_each(|c| out[c] = mix(ws, &|j| row[(first + j) * 3 + c]));
+            }
+        });
+    }
+    if h == high {
+        return rows;
+    }
+    let mut out = vec![0; h * w * 3];
+    out.par_chunks_exact_mut(w * 3).zip(weights(high, h)).for_each(|(out, (first, ws))| {
+        out.iter_mut().enumerate().for_each(|(x, out)| *out = mix(&ws, &|j| rows[(first + j) * w * 3 + x]));
+    });
+    out
+}
+
+/// A matrix and what is added after it.
+struct Dense {
+    /// [outputs][inputs]
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Dense {
+    fn run(&self, x: &[f32]) -> Vec<f32> {
+        let (n, m) = (self.w.len() / self.b.len(), self.b.len());
+        let mut out = vec![0.0; x.len() / n * m];
+        // a few rows at a time, so that they stay in the CPU's cache while the matrix goes by
+        out.par_chunks_mut(m * 32).zip(x.par_chunks(n * 32)).for_each(|(out, x)| {
+            for (i, (w, b)) in self.w.chunks_exact(n).zip(&self.b).enumerate() {
+                for (out, x) in out.chunks_exact_mut(m).zip(x.chunks_exact(n)) {
+                    out[i] = dot(w, x) + b;
+                }
+            }
+        });
+        out
+    }
+}
+
+struct Norm {
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Norm {
+    fn run(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = x.to_vec();
+        out.par_chunks_exact_mut(W).for_each(|x| {
+            let mean = x.iter().sum::<f32>() / W as f32;
+            x.iter_mut().for_each(|x| *x -= mean);
+            let by = 1.0 / (dot(x, x) / W as f32 + EPS).sqrt();
+            x.iter_mut().zip(&self.w).zip(&self.b).for_each(|((x, w), b)| *x = *x * by * w + b);
+        });
+        out
+    }
+}
+
+struct Layer {
+    norms: [Norm; 2],
+    qkv: Dense,
+    out: Dense,
+    up: Dense,
+    down: Dense,
+}
+
+/// The image part's weights, as floats.
+pub struct Eye {
+    patch: Dense,
+    positions: Vec<f32>,
+    layers: Vec<Layer>,
+    norm: Norm,
+    merge: [Dense; 2],
+}
+
+fn gelu_tanh(x: f32) -> f32 {
+    0.5 * x * (1.0 + (FRAC_2_SQRT_PI / SQRT_2 * (x + 0.044715 * x * x * x)).tanh())
+}
+
+/// The exact one, that only the end has.
+fn gelu(x: f32) -> f32 {
+    // Abramowitz and Stegun 7.1.26: the error function to 1.5e-7
+    let z = x.abs() as f64 / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = [1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592].iter().fold(0.0, |s, c| (s + c) * t);
+    let below = 0.5 * poly * (-z * z).exp();
+    (x as f64 * if x > 0.0 { 1.0 - below } else { below }) as f32
+}
+
+impl Eye {
+    pub fn open(path: &str) -> Result<Self> {
+        let g = Gguf::open(path)?;
+        let expect = [
+            ("clip.vision.embedding_length", W), ("clip.vision.feed_forward_length", FF), ("clip.vision.block_count", DEPTH),
+            ("clip.vision.attention.head_count", HEADS), ("clip.vision.patch_size", PATCH), ("clip.vision.projection_dim", N),
+            ("clip.vision.spatial_merge_size", 2),
+        ];
+        for (key, n) in expect {
+            ensure!(g.num(key)? == n as f64, "{path}: {key} is {}, not {n}", g.num(key)?);
+        }
+        let floats = |name: &str, ne: &[usize]| -> Result<Vec<f32>> {
+            let t: &Tensor = g.tensor(name)?;
+            ensure!(t.ne[..ne.len()] == *ne && t.ne[ne.len()..].iter().all(|n| *n == 1), "{name} is {:?}, not {ne:?}", t.ne);
+            let mut v = vec![0.0; ne.iter().product()];
+            v.par_chunks_exact_mut(ne[0]).enumerate().for_each(|(r, row)| g.row(t, r, row));
+            Ok(v)
+        };
+        let dense = |name: &str, n: usize, m: usize| anyhow::Ok(Dense { w: floats(&format!("{name}.weight"), &[n, m])?, b: floats(&format!("{name}.bias"), &[m])? });
+        let norm = |name: &str| anyhow::Ok(Norm { w: floats(&format!("{name}.weight"), &[W])?, b: floats(&format!("{name}.bias"), &[W])? });
+        // for a video's two frames. An image is there twice
+        let mut patch = floats("v.patch_embd.weight", &[PATCH, PATCH, 3, W])?;
+        patch.iter_mut().zip(floats("v.patch_embd.weight.1", &[PATCH, PATCH, 3, W])?).for_each(|(a, b)| *a += b);
+        let layers = (0..DEPTH).map(|l| {
+            let t = |name: &str| format!("v.blk.{l}.{name}");
+            Ok(Layer {
+                norms: [norm(&t("ln1"))?, norm(&t("ln2"))?],
+                qkv: dense(&t("attn_qkv"), W, 3 * W)?,
+                out: dense(&t("attn_out"), W, W)?,
+                up: dense(&t("ffn_up"), W, FF)?,
+                down: dense(&t("ffn_down"), FF, W)?,
+            })
+        });
+        Ok(Self {
+            patch: Dense { w: patch, b: floats("v.patch_embd.bias", &[W])? },
+            positions: floats("v.position_embd.weight", &[W, GRID * GRID])?,
+            layers: layers.collect::<Result<_>>()?,
+            norm: norm("v.post_ln")?,
+            merge: [dense("mm.0", 4 * W, 4 * W)?, dense("mm.2", 4 * W, N)?],
+        })
+    }
+
+    /// The embeddings of a picture's tokens. `tap` sees the patches, and what each layer makes of them.
+    pub fn look(&self, p: &Picture, tap: &mut dyn FnMut(&str, &[f32]) -> Result<()>) -> Result<Vec<f32>> {
+        let mut x = self.patch.run(&p.patches);
+        tap("patches", &x)?;
+        // the learnt positions, stretched over the picture so that the corners meet
+        let on = |at: usize, of: usize| {
+            let at = if of > 1 { at as f32 * (GRID - 1) as f32 / (of - 1) as f32 } else { 0.0 };
+            let first = (at as usize).min(GRID - 2);
+            [(first, 1.0 - (at - first as f32)), (first + 1, at - first as f32)]
+        };
+        for (x, (row, col)) in x.chunks_exact_mut(W).zip(places(p.high, p.wide)) {
+            for (r, a) in on(row, p.high) {
+                for (c, b) in on(col, p.wide) {
+                    let from = &self.positions[(r * GRID + c) * W..][..W];
+                    x.iter_mut().zip(from).for_each(|(x, v)| *x += a * b * v);
+                }
+            }
+        }
+        // the first half of a head's angles goes by the row, the second by the column
+        let turns: Vec<(f32, f32)> = places(p.high, p.wide)
+            .flat_map(|(row, col)| {
+                (0..HEAD / 2).map(move |i| {
+                    let (at, i) = if i < HEAD / 4 { (row, i) } else { (col, i - HEAD / 4) };
+                    let (sin, cos) = (at as f32 * 1e4f32.powf(-2.0 * i as f32 / (HEAD / 2) as f32)).sin_cos();
+                    (cos, sin)
+                })
+            })
+            .collect();
+        for (l, layer) in self.layers.iter().enumerate() {
+            let y = layer.out.run(&attention(&layer.qkv.run(&layer.norms[0].run(&x)), &turns));
+            x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+            let mut h = layer.up.run(&layer.norms[1].run(&x));
+            h.par_iter_mut().for_each(|h| *h = gelu_tanh(*h));
+            x.iter_mut().zip(layer.down.run(&h)).for_each(|(x, y)| *x += y);
+            tap(&format!("block.{l}"), &x)?;
+        }
+        let mut h = self.merge[0].run(&self.norm.run(&x));
+        h.par_iter_mut().for_each(|h| *h = gelu(*h));
+        let out = self.merge[1].run(&h);
+        tap("embeds", &out)?;
+        Ok(out)
+    }
+}
+
+/// Every patch looks at every other. qkv: [patches][queries, keys, values].
+fn attention(qkv: &[f32], turns: &[(f32, f32)]) -> Vec<f32> {
+    let n = qkv.len() / (3 * W);
+    let mut out = vec![0.0; n * W];
+    for h in 0..HEADS {
+        let part = |which: usize| -> Vec<f32> { qkv.chunks_exact(3 * W).flat_map(|row| &row[which * W + h * HEAD..][..HEAD]).copied().collect() };
+        let [mut q, mut k, v] = [part(0), part(1), part(2)];
+        for x in [&mut q, &mut k] {
+            for (x, turns) in x.chunks_exact_mut(HEAD).zip(turns.chunks_exact(HEAD / 2)) {
+                let (a, b) = x.split_at_mut(HEAD / 2);
+                for ((a, b), (cos, sin)) in a.iter_mut().zip(b).zip(turns) {
+                    (*a, *b) = (*a * cos - *b * sin, *a * sin + *b * cos);
+                }
+            }
+        }
+        out.par_chunks_exact_mut(W).zip(q.par_chunks_exact(HEAD)).for_each(|(out, q)| {
+            let mut score: Vec<f32> = k.chunks_exact(HEAD).map(|k| dot(q, k) / (HEAD as f32).sqrt()).collect();
+            let most = score.iter().copied().fold(f32::MIN, f32::max);
+            score.iter_mut().for_each(|s| *s = (*s - most).exp());
+            let sum: f32 = score.iter().sum();
+            let out = &mut out[h * HEAD..][..HEAD];
+            for (v, s) in v.chunks_exact(HEAD).zip(&score) {
+                out.iter_mut().zip(v).for_each(|(out, v)| *out += s / sum * v);
+            }
+        });
+    }
+    out
+}
+
+/// How far `ours` is off, as part of the whole.
+fn off(ours: &[f32], right: &[f32]) -> f64 {
+    let sum = |v: &mut dyn Iterator<Item = f64>| v.map(|v| v * v).sum::<f64>().sqrt();
+    sum(&mut ours.iter().zip(right).map(|(a, b)| (a - b) as f64)) / sum(&mut right.iter().map(|v| *v as f64))
+}
+
+/// Compares with what the authors' code has made of DIR/NAME-0.png ..: `case` is DIR/NAME.safetensors.
+pub fn compare(eye: &Eye, case: &str) -> Result<()> {
+    const PIXELS: f64 = 0.004;
+    const LAYERS: f64 = 1e-3;
+    let right = crate::model::tensors::Tensors::open(case)?;
+    let stem = case.strip_suffix(".safetensors").context("a case is NAME.safetensors")?;
+    let grid = right.numbers("grid")?;
+    let pixels = right.floats("pixels")?;
+    let mut at = 0;
+    for (i, g) in grid.chunks_exact(3).enumerate() {
+        let path = format!("{stem}-{i}.png");
+        let mut p = Picture::open(&std::fs::read(&path).with_context(|| path.clone())?, USUAL)?;
+        ensure!([1, p.high, p.wide] == *g, "{path} is {}x{} patches, not {g:?}", p.high, p.wide);
+        let count = p.high * p.wide;
+        // the authors' has two frames of each channel: both are the picture
+        let theirs: Vec<f32> = pixels[at * RAW * 2..(at + count) * RAW * 2].chunks_exact(2 * PATCH * PATCH).flat_map(|c| &c[..PATCH * PATCH]).copied().collect();
+        let most = p.patches.iter().zip(&theirs).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let pixels_off = off(&p.patches, &theirs);
+        ensure!(pixels_off < PIXELS, "{path}: pixels are {pixels_off:.5} off");
+        // the layers get the same pixels, so that only they are compared
+        p.patches = theirs;
+        let start = std::time::Instant::now();
+        let (mut worst, mut last) = ((0.0, String::new()), 0.0);
+        eye.look(&p, &mut |name, ours| {
+            let width = ours.len() * if name == "embeds" { 4 } else { 1 } / count;
+            let from = if name == "embeds" { at / 4 } else { at };
+            let right = &right.floats(name)?[from * width..][..ours.len()];
+            last = off(ours, right);
+            if last > worst.0 {
+                worst = (last, name.to_string());
+            }
+            ensure!(last < LAYERS, "{path}: {name} is {last:.5} off");
+            Ok(())
+        })?;
+        println!(
+            "{path}: {} tokens, pixels {pixels_off:.5} off (one by {:.0} of 255), worst layer {:.6} ({}), embeddings {last:.6}, {:.1} s",
+            count / 4, most * 127.5, worst.0, worst.1, start.elapsed().as_secs_f64()
+        );
+        at += count;
+    }
+    ensure!(at * RAW * 2 == pixels.len(), "{case} has more images than {at} patches");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_the_models() {
+        // what Qwen2VLImageProcessor makes of them
+        assert_eq!(fit(800, 1280, USUAL), (800, 1280));
+        assert_eq!(fit(14, 20, USUAL), (224, 320));
+        assert_eq!(fit(2000, 3000, USUAL), (1152, 1760));
+        assert_eq!(fit(120, 1600, USUAL), (128, 1600));
+    }
+
+    #[test]
+    fn any_size_fits() {
+        for (h, w) in [(1, 1), (1, 9000), (30000, 2), (17, 17), (5000, 5000), (33, 6600), (100_000, 100_000)] {
+            for most in [0, 100, USUAL, usize::MAX / SIDE / SIDE] {
+                let (a, b) = fit(h, w, most);
+                assert!(a > 0 && b > 0 && a % SIDE == 0 && b % SIDE == 0, "{h}x{w}: {a}x{b}");
+                assert!(a * b <= (most.clamp(FEWEST, MOST) + LONGEST * 2) * SIDE * SIDE, "{h}x{w} in {most}: {a}x{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn four_patches_a_token() {
+        let p: Vec<_> = places(4, 4).collect();
+        assert_eq!(p[..6], [(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3)]);
+        assert_eq!(p[8], (2, 0));
+    }
+
+    #[test]
+    fn one_color_stays() {
+        let p = Picture::from_rgb(&[200; 50 * 90 * 3], 50, 90, USUAL).unwrap();
+        assert!(p.patches.iter().all(|v| *v == 200.0 / 127.5 - 1.0));
+    }
+
+    #[test]
+    fn broken_ones_are_errors() {
+        assert!(Picture::open(b"", USUAL).is_err());
+        assert!(Picture::open(b"\x89PNG\r\n\x1a\nno more", USUAL).is_err());
+    }
+}
