@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use crate::engine::write::{Ask, News, Writer};
+use crate::model::image::plain;
 use crate::model::tokens::{Decoder, Tokens};
 
 const THOUGHTS: &str = "They want to see whether the server works. I only play a text.";
@@ -52,7 +53,7 @@ impl Mock {
         let end = self.t.control("</think>")?;
         let before = &prompt[..prompt.len() - 3.min(prompt.len())];
         let from = before.iter().rposition(|t| *t == end).unwrap_or(0);
-        Ok(Decoder::default().push(&before[from..].iter().flat_map(|t| self.t.bytes(*t)).copied().collect::<Vec<_>>()))
+        Ok(Decoder::default().push(&before[from..].iter().flat_map(|t| self.t.bytes(plain(*t))).copied().collect::<Vec<_>>()))
     }
 }
 

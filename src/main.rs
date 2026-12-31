@@ -42,7 +42,7 @@ blocks attention looks at (512; fewer only for tests), [--cache GB], room for co
 [--mixers 6|8], the bits of the mixers' matrices (8, but 6 for `serve`);
 [--mixers-file FILE], pre-packed 6-bit mixer planes (safetensors) instead of quantizing Q8_0;
 [--embed-in ram|vram], where the drafter's 540 MB embedding table lives (vram, or auto for `serve`)
-raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--mixers-file FILE] [--embed-in auto|ram|vram] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--mixers-file FILE] [--embed-in auto|ram|vram] [--kv-vram GB] [--mmproj FILE] [--image-tokens N] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
@@ -273,6 +273,7 @@ fn main() -> Result<()> {
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
             let (mut stats, mut effort, mut small, mut six, mut mixers_file, mut embed_in) = (false, "high", None, true, None, None);
             let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
+            let (mut mmproj, mut image_tokens) = (None, image::USUAL);
             for o in rest.chunks(2) {
                 match o {
                     ["--host", v] => host = v,
@@ -292,6 +293,8 @@ fn main() -> Result<()> {
                     ["--effort", v] => effort = ["low", "high", "xhigh"].into_iter().find(|e| e == v).context("--effort low, high or xhigh")?,
                     ["--turn", v] => turn = v.parse::<f64>().context("--turn")?,
                     ["--parallel", v] => parallel = v.parse::<usize>().context("--parallel")?,
+                    ["--mmproj", v] => mmproj = Some(*v),
+                    ["--image-tokens", v] => image_tokens = v.parse::<usize>().context("--image-tokens")?,
                     ["--thoughts", v] => thoughts = v.parse::<usize>().context("--thoughts")?,
                     ["--stats", v] => stats = *v == "yes",
                     ["--reads", v] => reads = v.parse().context("--reads")?,
@@ -300,6 +303,7 @@ fn main() -> Result<()> {
                 }
             }
             ensure!((0.0..=3600.0).contains(&turn) && parallel > 0, "--turn takes seconds, up to an hour, and --parallel at least 1");
+            ensure!((image::FEWEST..=image::MOST).contains(&image_tokens), "--image-tokens: the model takes {} to {}", image::FEWEST, image::MOST);
             ensure!(reads > 0.0 && writes > 0.0, "--reads and --writes have to be more than 0");
             ensure!(key.as_ref().is_none_or(|k| !k.is_empty()), "the key file is empty");
             let listener = std::net::TcpListener::bind((host, port)).with_context(|| format!("cannot listen on {host}:{port}"))?;
@@ -314,7 +318,7 @@ fn main() -> Result<()> {
             };
             let options = |g: &gguf::Gguf| {
                 let or = |name: &str, other: f64| g.num(&format!("general.sampling.{name}")).unwrap_or(other);
-                let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, effort };
+                let o = serve::Options { key, temperature: or("temp", 1.0) as f32, top_p: or("top_p", 0.95) as f32, top_k: or("top_k", 20.0) as usize, effort, images: mmproj.map(|_| image_tokens) };
                 look::say("server", &format!("unless a request says otherwise: temperature {}, top_p {}, top_k {}", o.temperature, o.top_p, o.top_k));
                 o
             };
@@ -337,6 +341,8 @@ fn main() -> Result<()> {
             ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
             let mixers = match mixers_file { Some(p) => Mixers::File(std::rc::Rc::new(tensors::Tensors::open(p)?)), None if six => Mixers::Six, None => Mixers::Eight };
             let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true), mixers).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
+            // before anybody asks how much room is left
+            e.eye = mmproj.map(|path| engine::eye::Eye::new(&gpu, path, image_tokens)).transpose()?;
             let mut spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in.unwrap_or(Place::Vram))).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             // blocks of keys and values that each attention layer has on the GPU, if not all
@@ -460,7 +466,7 @@ fn main() -> Result<()> {
         ["pictures", path, ref cases @ ..] => {
             let m = Model::open(path)?;
             let gpu = Gpu::open(0)?;
-            let mut e = Engine::new(gpu, &m, 8192, model::KEEP, read::MOST, false, false)?;
+            let mut e = Engine::new(gpu, &m, 8192, model::KEEP, read::MOST, false, Mixers::Eight)?;
             e.use_card()?;
             lab::pictures::compare(&mut e, cases)
         }

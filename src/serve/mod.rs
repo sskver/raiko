@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::engine::sample::Sampler;
 use crate::engine::write::{Ask, News, Writer};
 use crate::model::tokens::Tokens;
-use crate::serve::chat::{Answer, Event, Memory, Request};
+use crate::serve::chat::{Album, Answer, Event, Memory, Request};
 use crate::serve::http::{Call, Reply};
 use crate::serve::turns::{Job, Rules};
 
@@ -36,6 +36,8 @@ pub struct Options {
     pub top_k: usize,
     /// for requests that think and name no effort, or "medium", which the model does not have
     pub effort: &'static str,
+    /// the most tokens of an image, if the model may see any
+    pub images: Option<usize>,
 }
 
 struct Server<'a> {
@@ -44,6 +46,7 @@ struct Server<'a> {
     context: usize,
     jobs: Mutex<Sender<Job>>,
     memory: Mutex<Memory>,
+    album: Mutex<Album>,
     count: AtomicU64,
     start: u64,
 }
@@ -52,7 +55,7 @@ struct Server<'a> {
 pub fn serve(writer: &mut dyn Writer, t: &Tokens, listener: &TcpListener, o: Options, rules: Rules) -> Result<()> {
     let (jobs, queue) = channel::<Job>();
     let start = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let s = Server { t, o, context: writer.context(), jobs: jobs.into(), memory: Mutex::default(), count: 0.into(), start };
+    let s = Server { t, o, context: writer.context(), jobs: jobs.into(), memory: Mutex::default(), album: Mutex::default(), count: 0.into(), start };
     std::thread::scope(|threads| {
         threads.spawn(|| http::listen(listener, &|call, reply| s.answer(&call, reply), &|e| error("invalid_request_error", e)));
         turns::run(writer, &queue, &rules);
@@ -104,6 +107,9 @@ impl Server<'_> {
                     if r.effort != "off" && matches!(r.asked.as_deref(), None | Some("medium")) {
                         r.effort = self.o.effort;
                     }
+                    if let Some(most) = self.o.images {
+                        r.look(most, &self.album);
+                    }
                     r
                 });
                 let (r, prompt) = match read.and_then(|r| r.tokens(self.t, &self.memory()).map(|p| (r, p))) {
@@ -134,7 +140,7 @@ impl Server<'_> {
             "capabilities": {
                 "effort": {"supported": true, "low": yes, "medium": no, "high": yes, "xhigh": yes, "max": no},
                 "thinking": {"supported": true, "types": {"adaptive": yes, "enabled": yes, "disabled": yes, "between_tools": yes}},
-                "image_input": no, "pdf_input": no, "batch": no, "citations": no, "code_execution": no, "structured_outputs": no,
+                "image_input": is(self.o.images.is_some()), "pdf_input": no, "batch": no, "citations": no, "code_execution": no, "structured_outputs": no,
                 "context_management": no, "server_tools": {"supported": false, "web_search": no, "code_execution": no},
             },
         })
@@ -149,8 +155,9 @@ impl Server<'_> {
         if r.most == Some(0) {
             return reply.json(400, &error("invalid_request_error", "max_tokens: has to be at least 1"));
         }
-        if r.images > 0 {
-            look::say("server", &format!("left out {} images: raiko reads text only", r.images));
+        if r.left_out() > 0 {
+            let why = if self.o.images.is_some() { "they could not be read" } else { "without --mmproj raiko reads text only" };
+            look::say("server", &format!("left out {} images: {why}", r.left_out()));
         }
         if let Some(asked) = r.asked.as_ref().filter(|a| *a != r.effort) {
             static ONCE: Once = Once::new();
@@ -172,7 +179,7 @@ impl Server<'_> {
         };
         let (news, hears) = channel();
         let most = r.most.unwrap_or(usize::MAX).min(self.context - size);
-        let job = Job { ask: Ask { prompt, most, sampler }, news, whole: most, known: None, thoughts: (r.effort != "off").then_some(0), budget: r.budget };
+        let job = Job { ask: Ask { prompt, images: r.shots(), most, sampler }, news, whole: most, known: None, thoughts: (r.effort != "off").then_some(0), budget: r.budget };
         // the other end is there as long as the program runs, and nobody panics with the lock
         self.jobs.lock().map_err(|_| std::io::ErrorKind::Other)?.send(job).map_err(|_| std::io::ErrorKind::Other)?;
 

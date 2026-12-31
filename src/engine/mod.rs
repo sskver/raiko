@@ -26,9 +26,10 @@ use crate::engine::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 use crate::model::dspine::{READS, STATES, TAPS};
 use crate::model::gguf::Tensor;
-use crate::model::image::{Site, Views, turns};
+use crate::model::image::{PATCH, Site, Views, turns};
 use crate::model::pack::{Planes, planes, quantize_q6, split_q8, to_bf16};
 use crate::model::tensors::Tensors;
+use crate::serve::look;
 
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
@@ -223,6 +224,8 @@ pub struct Engine<'a> {
     pub rope: Buffer,
     /// the images among the tokens
     pub views: Views,
+    /// what looks at images, if they are wanted
+    pub eye: Option<eye::Eye>,
     /// what each row of `rope` is for now, and how many of them are right for `tokens`. Only images change them
     places: Vec<Site>,
     placed: usize,
@@ -633,7 +636,7 @@ impl<'a> Engine<'a> {
         // `lay_out` gives it memory
         let kv = gpu.alloc(4)?.into();
         let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
-        Ok(Self { kv, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, rope, views: Views::default(), places, placed: 0, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { kv, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, rope, views: Views::default(), eye: None, places, placed: 0, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -872,6 +875,13 @@ impl<'a> Engine<'a> {
 
     /// Checks `tokens` that a pass is about to take, and makes `rope` right for them and those before.
     fn settle(&mut self, tokens: &[usize]) -> Result<()> {
+        let eye = &mut self.eye;
+        self.views.see(tokens, &mut |p| {
+            let start = Instant::now();
+            let out = eye.as_mut().context("an image, and nothing to look at it with")?.look(p, None)?;
+            look::detail(&format!("looked at an image of {}x{} pixels, {} tokens: {:.0} ms", p.wide * PATCH, p.high * PATCH, p.tokens(), start.elapsed().as_secs_f64() * 1e3));
+            Ok(out)
+        })?;
         tokens.iter().try_for_each(|&t| self.views.check(t))?;
         let known = self.tokens.len();
         let at = |i: usize| if i < known { self.tokens[i] } else { tokens[i - known] };

@@ -201,7 +201,7 @@ mod tests {
         let hear: Vec<_> = prompts.iter().map(|(prompt, most)| {
             let (news, hears) = channel();
             let sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 1, seed: 0 };
-            jobs.send(Job { ask: Ask { prompt: prompt.clone(), most: *most, sampler }, news, whole: *most, known: None, thoughts: Some(0), budget }).unwrap();
+            jobs.send(Job { ask: Ask { prompt: prompt.clone(), images: vec![], most: *most, sampler }, news, whole: *most, known: None, thoughts: Some(0), budget }).unwrap();
             hears
         }).collect();
         drop(jobs);

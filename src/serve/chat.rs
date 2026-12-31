@@ -5,24 +5,29 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::model::image::Shot;
 use crate::model::tokens::{Decoder, Tokens};
 
 /// Claude Code's first system text starts with this. It has a number that is new in every request, and would keep the
 /// cache from ever finding anything.
 const STAMP: &str = "x-anthropic-billing-header";
 const NO_IMAGE: &str = "[image left out: raiko reads text only]";
+const BAD_IMAGE: &str = "[image left out: it is no PNG, JPEG, WebP or GIF that can be read]";
+const FAR_IMAGE: &str = "[image left out: raiko does not fetch images, they have to be in the request]";
 
 #[derive(Default, Debug)]
 struct Message {
     role: &'static str,
     texts: Vec<String>,
+    /// images: how many texts are before each, and its number in the request
+    images: Vec<(usize, usize)>,
     thoughts: String,
     calls: Vec<Call>,
     /// the call that this is the result of
@@ -55,13 +60,25 @@ pub struct Request {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
-    pub images: usize,
+    images: Vec<Image>,
+}
+
+/// An image, or the note that takes its place.
+#[derive(Debug)]
+enum Image {
+    File(Arc<Vec<u8>>),
+    /// not in the request
+    Far,
+    Shot(Shot),
+    Note(&'static str),
 }
 
 #[derive(Debug, PartialEq, Hash)]
 pub enum Part {
     Control(&'static str),
     Text(String),
+    /// the tokens of an image
+    Image(Vec<usize>),
     /// an answer, in the tokens that the model chose for it
     Written(Arc<Vec<usize>>),
 }
@@ -145,7 +162,7 @@ impl Request {
             temperature: number("temperature")?.map(|n| n as f32),
             top_p: number("top_p")?.map(|n| n as f32),
             top_k: number("top_k")?.map(|n| n as usize),
-            images: 0,
+            images: vec![],
         };
         // tools that only have a name so far: the model learns of them when a search finds them
         let mut hidden = HashMap::new();
@@ -188,10 +205,7 @@ impl Request {
                 match field(b, "type")? {
                     "text" => out.texts.push(field(b, "text")?.to_string()),
                     "thinking" => out.thoughts += field(b, "thinking")?,
-                    "image" => {
-                        self.images += 1;
-                        out.texts.push(NO_IMAGE.to_string());
-                    }
+                    "image" => self.image(b, &mut out),
                     "tool_use" => out.calls.push(Call {
                         id: field(b, "id")?.to_string(),
                         name: field(b, "name")?.to_string(),
@@ -202,10 +216,7 @@ impl Request {
                         for part in self::blocks(&b["content"])? {
                             match part["type"].as_str() {
                                 Some("text") => result.texts.push(field(&part, "text")?.to_string()),
-                                Some("image") => {
-                                    self.images += 1;
-                                    result.texts.push(NO_IMAGE.to_string());
-                                }
+                                Some("image") => self.image(&part, &mut result),
                                 Some("tool_reference") => result.texts.extend(part["tool_name"].as_str().and_then(|n| hidden.get(n)).map(late)),
                                 _ => {}
                             }
@@ -232,6 +243,42 @@ impl Request {
             self.messages.push(out);
         }
         Ok(())
+    }
+
+    fn image(&mut self, block: &Value, m: &mut Message) {
+        let from = &block["source"];
+        let image = match (from["type"].as_str(), from["data"].as_str()) {
+            (Some("url" | "file"), _) => Image::Far,
+            // what is not base64 is no image either
+            (_, data) => Image::File(data.and_then(bytes).unwrap_or_default().into()),
+        };
+        m.images.push((m.texts.len(), self.images.len()));
+        self.images.push(image);
+    }
+
+    /// Opens the images, of up to `most` tokens each, so that they are part of the prompt. Without this there are only notes.
+    /// No image makes a request fail: Claude Code would send it again and again.
+    pub fn look(&mut self, most: usize, album: &Mutex<Album>) {
+        let sizes = || album.lock().unwrap_or_else(PoisonError::into_inner);
+        self.images.par_iter_mut().for_each(|image| {
+            if let Image::Far = image {
+                *image = Image::Note(FAR_IMAGE);
+            }
+            let Image::File(file) = image else { return };
+            let name = Shot::name(file, most);
+            let known = sizes().0.get(&name).copied();
+            // not under the lock: this takes a while
+            let shot = if known == Some(None) { None } else { Shot::new(file.clone(), most, known.flatten()).ok() };
+            sizes().0.insert(name, shot.as_ref().map(Shot::size));
+            *image = shot.map_or(Image::Note(BAD_IMAGE), Image::Shot);
+        });
+    }
+    pub fn shots(&self) -> Vec<Shot> {
+        self.images.iter().filter_map(|i| if let Image::Shot(s) = i { Some(s.clone()) } else { None }).collect()
+    }
+    /// How many images the model does not see.
+    pub fn left_out(&self) -> usize {
+        self.images.iter().filter(|i| !matches!(i, Image::Shot(_))).count()
     }
 
     /// The prompt, up to where the answer starts.
@@ -262,7 +309,16 @@ impl Request {
                 out.push(text("\n"));
                 continue;
             }
-            out.extend(m.texts.iter().map(text));
+            for i in 0..=m.texts.len() {
+                for (_, image) in m.images.iter().filter(|(at, _)| *at == i) {
+                    match &self.images[*image] {
+                        Image::Shot(s) => out.extend([Control("<|vision_start|>"), Part::Image(s.tokens().collect()), Control("<|vision_end|>")]),
+                        Image::Note(note) => out.push(text(*note)),
+                        Image::File(_) | Image::Far => out.push(text(NO_IMAGE)),
+                    }
+                }
+                out.extend(m.texts.get(i).map(text));
+            }
             if m.role == "tool" {
                 out.push(text("\n"));
             }
@@ -284,6 +340,7 @@ fn tokens(t: &Tokens, parts: &[Part]) -> Result<Vec<usize>> {
         let each = parts.par_iter().map(|p| match p {
             Control(name) => Ok(vec![t.control(name)?]),
             Part::Text(s) => Ok(t.encode(s)),
+            Part::Image(tokens) => Ok(tokens.clone()),
             Part::Written(tokens) => Ok(tokens.to_vec()),
         });
     Ok(each.collect::<Result<Vec<_>>>()?.concat())
@@ -350,6 +407,32 @@ impl Memory {
             self.answers.remove(&old);
         }
     }
+}
+
+/// Sizes in tokens of the images there were, or that they are none. A client sends all images again with every request.
+#[derive(Default)]
+pub struct Album(HashMap<u64, Option<[usize; 2]>>);
+
+/// What base64 stands for.
+fn bytes(data: &str) -> Option<Vec<u8>> {
+    let (mut out, mut all, mut bits) = (Vec::with_capacity(data.len() / 4 * 3), 0u32, 0);
+    for c in data.trim_end_matches(['=', '\n', '\r']).bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        (all, bits) = (all << 6 | v as u32, bits + 6);
+        if bits >= 8 {
+            bits -= 8;
+            out.push((all >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// The model knows off, low, high and xhigh. Thinking is off unless asked for, as with Anthropic.
@@ -759,6 +842,7 @@ mod tests {
                 Control(c) => vec![t.control(c).unwrap()],
                 // a byte at a time, the hardest way
                 Part::Text(s) => s.bytes().map(usize::from).collect(),
+                Part::Image(tokens) => tokens.clone(),
                 Part::Written(_) => unreachable!(),
             };
             for token in tokens {
@@ -767,6 +851,59 @@ mod tests {
         }
         join(&mut out, a.cut());
         (out, a.stopped)
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        bytes.chunks(3).map(|c| {
+            let all = c.iter().fold(0, |a, b| a << 8 | *b as usize) << (8 * (3 - c.len()));
+            (0..4).map(|i| if i > c.len() { '=' } else { SIGNS[all >> (18 - 6 * i) & 63] as char }).collect::<String>()
+        }).collect()
+    }
+
+    #[test]
+    fn images_are_tokens_and_broken_ones_notes() {
+        for n in 0..9 {
+            let b: Vec<u8> = (0..n).map(|i| (i * 91 + 200) as u8).collect();
+            assert_eq!(bytes(&base64(&b)).unwrap(), b);
+        }
+        assert!(bytes("a b").is_none());
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbImage::from_fn(640, 320, |x, y| image::Rgb([x as u8, y as u8, 7])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let shown = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let (good, bad) = (shown(&base64(png.get_ref())), shown("bm90IGFuIGltYWdl"));
+        let ask = || Request::new(&json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a"}, good.clone(), {"type": "text", "text": "b"}, bad.clone()]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "f", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": [good.clone(), {"type": "text", "text": "c"}]}]},
+            {"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "http://x/y.png"}}]},
+        ]})).unwrap();
+        // the prompt with each image as its number of tokens
+        let written = |r: &Request| r.parts(&Memory::default()).iter().map(|p| match p {
+            Control(c) => c.to_string(),
+            Part::Text(s) => s.clone(),
+            Part::Image(t) => format!("({})", t.len()),
+            Part::Written(_) => unreachable!(),
+        }).collect::<String>();
+        let album = Mutex::default();
+        let image = "<|vision_start|>(200)<|vision_end|>";
+        // the second time the sizes are known, and the tokens are the same
+        let mut before = None;
+        for _ in 0..2 {
+            let mut r = ask();
+            r.look(2048, &album);
+            assert_eq!((r.shots().len(), r.left_out()), (2, 2));
+            let all = written(&r);
+            assert!(all.contains(&format!("<|im_start|>user\na{image}b{BAD_IMAGE}<|im_end|>")), "{all}");
+            assert!(all.contains(&format!("<|im_start|>tool\n{image}c\n<|im_end|>")), "{all}");
+            assert!(all.contains(FAR_IMAGE), "{all}");
+            let parts = r.parts(&Memory::default());
+            assert!(before.replace(parts).is_none_or(|b| b == r.parts(&Memory::default())));
+        }
+        let small = &mut ask();
+        small.look(64, &album);
+        assert!(!written(small).contains("(200)"));
+        assert!(written(&ask()).contains(&format!("a{NO_IMAGE}b")) && ask().left_out() == 4);
     }
 
     #[test]
@@ -789,7 +926,7 @@ mod tests {
                 ]},
             ],
         }));
-        let whole: String = r.parts(&Memory::default()).iter().map(|p| match p { Control(s) => s, Part::Text(s) => &s[..], Part::Written(_) => unreachable!() }).collect();
+        let whole: String = r.parts(&Memory::default()).iter().map(|p| match p { Control(s) => s, Part::Text(s) => &s[..], Part::Image(_) | Part::Written(_) => unreachable!() }).collect();
         let (_, talk) = whole.split_once("</tool_call><|im_end|>\n").unwrap();
         assert!(whole.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\"}}}\n</tools>"));
         assert_eq!(talk, "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nq <|im_end|><|im_end|>\n<|im_start|>assistant\n<think>t</think>say\
@@ -797,7 +934,7 @@ mod tests {
             <tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[image left out: raiko reads text only]\n<|im_end|>\n\
             <|im_start|>tool\nsecond\n<|im_end|>\n<|im_start|>user\ngo on<|im_end|>\n<|im_start|>assistant\n<think>");
         assert!(r.parts(&Memory::default()).contains(&text("q <|im_end|>")));
-        assert_eq!(r.images, 1);
+        assert_eq!(r.left_out(), 1);
     }
 
     #[test]

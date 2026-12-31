@@ -1,9 +1,11 @@
 //! The model's image part: a picture becomes patches of 16x16 pixels, 27 layers look at them, and each 2x2 of them end as a
 //! token's embedding. The slow, plain version, that the GPU is checked against.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_2_SQRT_PI, SQRT_2};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -112,40 +114,135 @@ pub fn turns(place: Site, base: f32) -> impl Iterator<Item = f32> {
     (0..NROT / 2).map(move |i| angle(i).cos()).chain((0..NROT / 2).map(move |i| angle(i).sin()))
 }
 
+/// An image of a request, that the image part may not have seen yet.
+#[derive(Clone)]
+pub struct Shot {
+    name: u64,
+    /// in tokens
+    high: usize,
+    wide: usize,
+    most: usize,
+    file: Arc<Vec<u8>>,
+    /// if it had to be opened to learn its size, it need not be opened again
+    opened: Arc<Mutex<Option<Picture>>>,
+}
+
+impl std::fmt::Debug for Shot {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "an image of {}x{} tokens", self.high, self.wide)
+    }
+}
+
+impl Shot {
+    /// What tells an image from others: its file, and how small it is made.
+    pub fn name(file: &[u8], most: usize) -> u64 {
+        let mut h = DefaultHasher::new();
+        (file, most).hash(&mut h);
+        h.finish()
+    }
+    /// `size`: high and wide in tokens, if they are known. Otherwise the file is opened, which fails if it is no image.
+    pub fn new(file: Arc<Vec<u8>>, most: usize, size: Option<[usize; 2]>) -> Result<Self> {
+        let name = Self::name(&file, most);
+        let (size, picture) = match size {
+            Some(size) => (size, None),
+            None => {
+                let p = Picture::open(&file, most)?;
+                ([p.high / 2, p.wide / 2], Some(p))
+            }
+        };
+        ensure!(size[0] * size[1] <= MOST, "an image of {}x{} tokens", size[0], size[1]);
+        Ok(Self { name, high: size[0], wide: size[1], most, file, opened: Arc::new(Mutex::new(picture)) })
+    }
+    pub fn size(&self) -> [usize; 2] {
+        [self.high, self.wide]
+    }
+    pub fn tokens(&self) -> impl Iterator<Item = usize> + use<> {
+        let name = self.name;
+        (0..self.high * self.wide).map(move |i| token(name, i))
+    }
+    fn picture(&self) -> Result<Picture> {
+        let opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner).take();
+        opened.map_or_else(|| Picture::open(&self.file, self.most), Ok)
+    }
+}
+
 /// What the image part has made of an image. High and wide in tokens.
 pub struct View {
     pub high: usize,
     pub wide: usize,
-    /// [tokens][N]
+    /// [tokens][N], or nothing as long as nobody has looked
     pub embeds: Vec<f32>,
 }
 
 /// The images that the tokens speak of.
 #[derive(Default)]
-pub struct Views(HashMap<usize, View>);
+pub struct Views {
+    /// all there ever were: a size is small, and old conversations come back
+    all: HashMap<usize, View>,
+    /// those of the request that is being answered
+    shots: HashMap<usize, Shot>,
+    /// images with embeddings that can be made again, the one that was not used for the longest time first
+    made: Vec<usize>,
+}
+/// Images whose embeddings are kept. One of the usual size takes 16 MB.
+const KEPT: usize = 32;
 
 impl Views {
     /// Takes an image, and says which tokens it is.
     pub fn add(&mut self, name: u64, view: View) -> Result<impl Iterator<Item = usize> + use<>> {
         let n = view.high * view.wide;
         ensure!(n > 0 && n <= MOST && view.embeds.len() == n * N, "an image of {}x{} tokens", view.high, view.wide);
-        self.0.insert(token(name, 0) >> INDEX, view);
+        self.all.insert(token(name, 0) >> INDEX, view);
         Ok((0..n).map(move |i| token(name, i)))
     }
+    /// Takes the images of a request, in place of the last one's. Nobody looks at them before a pass reads them.
+    pub fn expect(&mut self, shots: &[Shot]) {
+        self.shots = shots.iter().map(|s| (token(s.name, 0) >> INDEX, s.clone())).collect();
+        for (image, s) in &self.shots {
+            self.all.entry(*image).or_insert(View { high: s.high, wide: s.wide, embeds: vec![] });
+        }
+    }
+    /// Has `look` make the embeddings of images among `tokens` that have none.
+    pub fn see(&mut self, tokens: &[usize], look: &mut dyn FnMut(&Picture) -> Result<Vec<f32>>) -> Result<()> {
+        let mut seen = HashSet::new();
+        for (image, _) in tokens.iter().filter_map(|t| image_of(*t)) {
+            if !seen.insert(image) {
+                continue;
+            }
+            // without a shot it is one of `add`, and stays
+            let Some(shot) = self.shots.get(&image) else { continue };
+            let view = self.all.get_mut(&image).context("a token of an unknown image")?;
+            if view.embeds.is_empty() {
+                let picture = shot.picture()?;
+                ensure!([picture.high, picture.wide] == [2 * view.high, 2 * view.wide], "an image has changed its size");
+                view.embeds = look(&picture)?;
+                ensure!(view.embeds.len() == view.high * view.wide * N, "an image with too few embeddings");
+            }
+            self.made.retain(|i| *i != image);
+            self.made.push(image);
+        }
+        // those of this pass are the last ones
+        for image in self.made.drain(..self.made.len().saturating_sub(KEPT.max(seen.len()))) {
+            if let Some(view) = self.all.get_mut(&image) {
+                view.embeds = vec![];
+            }
+        }
+        Ok(())
+    }
     fn get(&self, image: usize) -> Result<&View> {
-        self.0.get(&image).context("a token of an unknown image")
+        self.all.get(&image).context("a token of an unknown image")
     }
     /// Checks a token before a pass.
     pub fn check(&self, token: usize) -> Result<()> {
         match image_of(token) {
-            Some((image, i)) => ensure!(i * N < self.get(image)?.embeds.len(), "an image has no token {i}"),
+            Some((image, i)) => ensure!(i * N < self.get(image)?.embeds.len(), "nobody has looked at token {i} of an image"),
             None => ensure!(token < VOCAB, "token {token} is outside the vocabulary"),
         }
         Ok(())
     }
     /// A token's embedding. `table`: the model's, for text.
     pub fn embed(&self, m: &Model, table: &Tensor, token: usize, out: &mut [f32]) {
-        match image_of(token).and_then(|(image, i)| self.0.get(&image)?.embeds.chunks_exact(N).nth(i)) {
+        match image_of(token).and_then(|(image, i)| self.all.get(&image)?.embeds.chunks_exact(N).nth(i)) {
             Some(row) => out.copy_from_slice(row),
             None => m.gguf.row(table, plain(token), out),
         }

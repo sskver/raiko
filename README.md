@@ -55,6 +55,8 @@ the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent
 | `--mixers` | bits of the matrices around attention and the recurrent layers. `6` is faster and leaves 0.3 GB more of the GPU, `8` is what the file has | 6 |
 | `--mixers-file` | pre-packed 6-bit mixer planes from bf16 (safetensors, made with `mixers.py`), closer to the original model and faster to load than re-quantizing Q8_0 | |
 | `--embed-in` | where the drafter's table of embeddings is, 540 MB. `ram` costs 1% of writing speed. `auto` does so only if all of the context fits on the GPU then | auto |
+| `--mmproj` | the image part, a GGUF of its own (take the one in BF16): the model sees images then. 0.27 GB of the GPU, 0.9 GB of RAM | |
+| `--image-tokens` | larger images are made smaller, to so many tokens. one is 32x32 pixels, 1280x800 are 1000 | 2048 |
 | `--cache` | GB of RAM for conversations | 8 |
 | `--host`, `--port` | where it listens | 127.0.0.1, 8090 |
 | `--key-file` | a file with the API key. needed if others than this machine can reach it | |
@@ -81,7 +83,8 @@ good to know:
 
 - one answer is written at a time, and others wait for it unless `--turn` is set. changing between long conversations takes some 0.2 s, so
   turns should be a few seconds long
-- images are left out, with a note in the prompt that says so
+- images (PNG, JPEG, WebP, the first picture of a GIF) need `--mmproj`. they have to be in the request, raiko fetches nothing. one that
+  cannot be read, or all of them without `--mmproj`, are left out with a note in the prompt that says so
 - the model thinks at effort `low`, `high` or `xhigh`. `medium`, or none at all, becomes what `--effort` says, `max` becomes `xhigh`
 
 `raiko` alone lists the other commands: checks against a slow reference on the CPU, benchmarks, and experiments. `raiko analyze` shows for each

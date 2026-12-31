@@ -10,12 +10,15 @@ use crate::engine::copy::Copies;
 use crate::engine::sample::Sampler;
 use crate::engine::spine::{How, Spine};
 use crate::model::Model;
+use crate::model::image::Shot;
 use crate::serve::look;
 use crate::shape;
 
 #[derive(Clone)]
 pub struct Ask {
     pub prompt: Vec<usize>,
+    /// the images in it
+    pub images: Vec<Shot>,
     /// tokens to write at most
     pub most: usize,
     pub sampler: Sampler,
@@ -52,6 +55,7 @@ impl Writer for Raiko<'_> {
     }
 
     fn write(&mut self, ask: Ask, tell: &mut dyn FnMut(News) -> bool) -> Result<()> {
+        self.e.views.expect(&ask.images);
         let end = self.m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
         // the tools and the system prompt end with the first two messages: new conversations start with the same
         let marks = ask.prompt.iter().enumerate().filter(|(_, t)| **t == end).map(|(i, _)| i + 1).take(2).filter(|m| m + ANSWER < ask.prompt.len()).collect();
