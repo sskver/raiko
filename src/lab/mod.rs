@@ -1,5 +1,6 @@
 //! Experiments on the GPU that need no model. LAB.md says what came of them.
 
+pub mod analyze;
 pub mod bench;
 pub mod books;
 pub mod check;

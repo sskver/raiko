@@ -671,6 +671,18 @@ fn known(e: &mut Engine, prompt: &[usize], n: usize, sizes: &[usize]) -> Result<
     e.read(&prompt[..n], None)
 }
 
+/// What a kernel does, without the tokens of its pass and the bits of its weights. `many`: it runs in as many blocks as the head.
+pub fn kind(name: &str, many: bool, t: usize) -> &str {
+    // a wide pass does some things in halves
+    let name = [t, MAXT].iter().find_map(|t| name.strip_suffix(&format!("_{t}"))).unwrap_or(name);
+    match name {
+        "dense_2048" if many => "head",
+        _ if name.starts_with("gate_up") => "gate_up",
+        _ if name.starts_with("down") => "down",
+        _ => name,
+    }
+}
+
 /// What short passes of 1 to WIDE tokens spend their time on, after a prompt. No check, but it belongs to them.
 pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     const TIMES: usize = 20;
@@ -699,15 +711,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
             for (name, ms) in gpu.watch(|| pass(e))? {
                 // the size is part of many names, and the bits of some
                 let (name, blocks) = name.split_once(" in ").unwrap_or((&name, ""));
-                // a wide pass does some things in halves
-                let name = [t, MAXT].iter().find_map(|t| name.strip_suffix(&format!("_{t}"))).unwrap_or(name);
-                let name = match name {
-                    "dense_2048" if blocks == "640" => "head",
-                    _ if name.starts_with("gate_up") => "gate_up",
-                    _ if name.starts_with("down") => "down",
-                    _ => name,
-                };
-                let name = name.to_string();
+                let name = kind(name, blocks == "640", t).to_string();
                 let at = rows.iter().position(|r| r.0 == name).unwrap_or_else(|| {
                     rows.push((name, 0, vec![0.0; sizes.len()]));
                     rows.len() - 1

@@ -69,6 +69,8 @@ raiko pairs MODEL IDS, raiko chunks MODEL IDS
                                       compare the kernels for many tokens with those for one, and with f64
 raiko passes MODEL IDS [-d DRAFTER]
                                       what the passes that write text spend their time on, or what its drafts do
+raiko analyze MODEL IDS [-t SIZES] [-d DRAFTER]     where the time of such passes is lost: what each kernel takes, how much of it is
+                                      reading, how many cores have work, and how long they wait for the last one
 raiko replay MODEL IDS [-t SIZES]     the same passes with their kernels in another order: what does it cost that all is cold?
 raiko stamps MODEL IDS [-t SIZES] [-d DRAFTER]     the clock at each step of some kernels, in all their blocks
 raiko walk MODEL TEXTS -d DRAFTER
@@ -123,7 +125,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache" | "picks"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "analyze" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache" | "picks"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
@@ -194,6 +196,9 @@ fn main() -> Result<()> {
             if let ("walk" | "spoil", spine) = (cmd, &spine) {
                 let spine = spine.as_ref().context("this needs -d DRAFTER")?;
                 return if cmd == "walk" { check::walk(&mut e, spine, &prompts) } else { check::spoil(&mut e, spine, &prompts) };
+            }
+            if cmd == "analyze" {
+                return lab::analyze::run(&mut e, ids, &sizes, spine.as_ref());
             }
             if cmd == "passes" {
                 if let Some(spine) = &spine {
