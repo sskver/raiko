@@ -2,6 +2,7 @@ mod bench;
 mod cache;
 mod chat;
 mod check;
+mod comeback;
 mod copy;
 mod dspine;
 mod engine;
@@ -101,8 +102,9 @@ raiko logits MODEL TEXTS --truth FILE [-n LAST]
                                       what comes after each token of texts, all of it, to FILE.0 ..
 raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
 raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects that to cost drafts
-raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU]
-                                      leaves conversations, comes back, and expects the same to the last bit
+raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU] [-t SLOTS,RING] [--cache GB]
+                                      leaves conversations, comes back, and expects the same to the last bit. With SLOTS and
+                                      RING: long ones, with old keys and values in RAM
 raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       which index blocks attention looks at after each of STARTS, token by token, and what
                                       a cache for keys and values from RAM would have to fetch
@@ -174,6 +176,10 @@ fn main() -> Result<()> {
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, place, (room * 1e9) as usize));
             if cmd == "cache" {
+                if let [slots @ (1024..), ring] = sizes[..] {
+                    let room = if room > 0.0 { (room * 1e9) as usize } else { 8 << 30 };
+                    return comeback::run(&mut e, spine.as_ref(), &prompts, [slots, ring], room);
+                }
                 return check::cache(&mut e, spine.as_ref(), &prompts, place);
             }
             if cmd == "picks" {

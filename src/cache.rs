@@ -5,6 +5,7 @@
 //! The GPU holds one conversation, the last. Its rows are saved when a snapshot needs them.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
@@ -65,6 +66,9 @@ pub struct Shelf<M = Store> {
     free: Vec<M>,
     /// chunks of the conversation on the GPU, as far as they were saved
     live: Vec<Rc<Chunk<M>>>,
+    /// so many tokens of it have the rows in there that the GPU has too. The chunks may know more, and the same tokens, but of
+    /// another time: the last bits depend on where the passes ended
+    own: usize,
     clock: u64,
 }
 
@@ -97,7 +101,7 @@ impl<M> Snapshot<M> {
 
 impl<M: Memory> Shelf<M> {
     fn new(limit: usize, get: Box<dyn Fn(usize) -> Result<M>>, wait: Box<dyn Fn() -> Result<()>>) -> Self {
-        Self { get, wait, limit, taken: 0, rows: vec![], snapshots: vec![], free: vec![], live: vec![], clock: 0 }
+        Self { get, wait, limit, taken: 0, rows: vec![], snapshots: vec![], free: vec![], live: vec![], own: 0, clock: 0 }
     }
     /// Bytes of a chunk.
     fn size(&self) -> usize {
@@ -146,7 +150,7 @@ impl<M: Memory> Shelf<M> {
         let mut known = 0;
         if let Some(chunk) = self.live.get(i) {
             let has = chunk.tokens.borrow();
-            known = common(&has, tokens);
+            known = common(&has, tokens).min(self.own.saturating_sub(i * CHUNK));
             if known == tokens.len() || known == has.len() {
                 return Ok(Some((chunk.clone(), known)));
             }
@@ -159,6 +163,7 @@ impl<M: Memory> Shelf<M> {
         let Some((chunk, known)) = self.part(first, known / POOL * POOL)? else {
             return Ok(None);
         };
+        self.own = self.own.min(i * CHUNK + known);
         self.live.push(chunk.clone());
         Ok(Some((chunk, known)))
     }
@@ -169,6 +174,7 @@ impl<M: Memory> Shelf<M> {
         ensure!(tokens.len() <= CHUNK && common(&has, tokens) == has.len().min(tokens.len()), "chunk {i} is another conversation's");
         let new = has.len().min(tokens.len());
         has.extend_from_slice(&tokens[new..]);
+        self.own = self.own.max(i * CHUNK + tokens.len());
         Ok(())
     }
 
@@ -224,9 +230,34 @@ impl<M: Memory> Shelf<M> {
         let chunks = self.live[..len.div_ceil(CHUNK)].to_vec();
         self.snapshots.push(Snapshot { len, chunks, state, logged, minor, used: self.clock });
     }
+    /// For checks: drops all snapshots, and writes over all memory that nobody uses.
+    fn spoil(&mut self) -> Result<()> {
+        for s in std::mem::take(&mut self.snapshots) {
+            self.free.push(s.state);
+            self.release(s.chunks);
+        }
+        (self.wait)()?;
+        for (at, bytes) in self.free.iter().filter_map(|m| Some((m.at()?, m.size()))) {
+            // SAFETY: that many bytes that nobody uses, and no copy is in flight
+            unsafe { at.write_bytes(0x35, bytes) };
+        }
+        Ok(())
+    }
     /// The one that has the most of `prompt` behind it.
     fn best(&self, prompt: &[usize]) -> Option<usize> {
         (0..self.snapshots.len()).filter(|&i| self.snapshots[i].fits(prompt)).max_by_key(|&i| self.snapshots[i].len)
+    }
+    /// Of the first `same` tokens, that the GPU has in common with a snapshot, those that have the snapshot's rows there.
+    fn still(&self, i: usize, same: usize) -> usize {
+        let s = &self.snapshots[i];
+        let shared = s.chunks.iter().zip(&self.live).take_while(|(a, b)| Rc::ptr_eq(a, b)).count() * CHUNK;
+        same.min(self.own).min(shared).min(s.len)
+    }
+    /// The GPU starts anew.
+    fn forget(&mut self) {
+        let old = std::mem::take(&mut self.live);
+        self.release(old);
+        self.own = 0;
     }
     /// The conversation on the GPU goes on from this one now. The chunks it shares may know more tokens than it, of a
     /// conversation that went on: `find` sees that.
@@ -234,6 +265,7 @@ impl<M: Memory> Shelf<M> {
         self.clock += 1;
         let s = &mut self.snapshots[i];
         (s.used, s.minor) = (self.clock, false);
+        self.own = s.len;
         let old = std::mem::replace(&mut self.live, s.chunks.clone());
         self.release(old);
     }
@@ -251,6 +283,10 @@ impl Cache {
     /// Bytes it has.
     pub fn taken(&self) -> usize {
         self.shelf.borrow().taken
+    }
+    /// For checks: leaves only the conversation on the GPU, and writes over all other memory.
+    pub fn spoil(&mut self) -> Result<()> {
+        self.shelf.borrow_mut().spoil()
     }
     /// For an engine that writes finished blocks by itself.
     pub fn shelf(&self, e: &Engine) -> Rc<RefCell<Shelf>> {
@@ -309,7 +345,7 @@ impl Cache {
     /// Never between a pass and its draft: the drafter reads what the pass has left.
     pub fn resume(&mut self, e: &mut Engine, prompt: &[usize]) -> Result<usize> {
         let before = &prompt[..prompt.len() - 1];
-        // rows of tokens that were there before a failed pass are still good
+        // what was there before a failed pass is still good
         let same = common(&e.tokens, before);
         let mut shelf = self.shelf.borrow_mut();
         let best = shelf.best(before);
@@ -319,22 +355,29 @@ impl Cache {
             return Ok(same);
         }
         let Some(best) = best else {
+            shelf.forget();
             drop(shelf);
             e.reset()?;
             return Ok(0);
         };
+        // rows that the GPU still has
+        let same = shelf.still(best, same) / POOL;
         shelf.go_on(best);
         let s = &shelf.snapshots[best];
-        // rows that the GPU still has
-        let same = same.min(s.len) / POOL * POOL;
-        for (i, chunk) in s.chunks.iter().enumerate().skip(same / CHUNK) {
-            let first = same.saturating_sub(i * CHUNK);
-            let last = (s.len - i * CHUNK).min(CHUNK).next_multiple_of(POOL);
-            let mut at = 0;
-            for (buffer, row, _) in e.token_rows() {
-                chunk.store.load(at + first * row, buffer, (i * CHUNK + first) * row, (last - first) * row)?;
-                at += CHUNK * row;
+        let end = s.len.div_ceil(POOL);
+        // the index always stays where it was, keys and values only as long as nothing had to leave
+        let blocks = match &e.far {
+            Some(far) if far.full() || !far.fits(s.len) => far.wanted(s.len),
+            _ => same..end,
+        };
+        // if this fails halfway, what the GPU has is neither the old conversation nor the new one
+        e.broken = true;
+        let mut at = 0;
+        for (n, (buffer, row, shared)) in e.token_rows().into_iter().enumerate() {
+            for (chunk, from, to, count) in runs(e, n, shared, if shared == 1 { blocks.clone() } else { same..end }) {
+                s.chunks[chunk].store.load(at + from * row, buffer, to * row, count * row)?;
             }
+            at += CHUNK * row;
         }
         let mut at = 0;
         for p in e.state(s.len, s.logged) {
@@ -343,9 +386,29 @@ impl Cache {
         }
         let (len, logged) = (s.len, s.logged);
         drop(shelf);
-        e.go_to(&prompt[..len], logged);
+        e.take_over(&prompt[..len], logged)?;
         Ok(len)
     }
+}
+
+/// The pieces that lie together both in a chunk and on the GPU of these blocks, for buffer `n` of `token_rows`: the chunk,
+/// the first token in it, the row on the GPU, and how many tokens.
+fn runs(e: &Engine, n: usize, shared: usize, blocks: Range<usize>) -> Vec<(usize, usize, usize, usize)> {
+    // the index has no slots, a block is always at its number
+    let far = e.far.as_ref().filter(|_| shared == 1);
+    pieces(blocks, |b| far.map_or(b, |f| f.place(n / 3, b)))
+}
+fn pieces(blocks: Range<usize>, place: impl Fn(usize) -> usize) -> Vec<(usize, usize, usize, usize)> {
+    const EACH: usize = CHUNK / POOL;
+    let mut out: Vec<(usize, usize, usize, usize)> = vec![];
+    for b in blocks {
+        let (chunk, first, to) = (b / EACH, b % EACH * POOL, place(b) * POOL);
+        match out.last_mut() {
+            Some((c, f, t, count)) if *c == chunk && *f + *count == first && *t + *count == to => *count += POOL,
+            _ => out.push((chunk, first, to, POOL)),
+        }
+    }
+    out
 }
 
 /// Saves the keys and values of the conversation on the GPU as far as they are not saved yet. Says no if there is no
@@ -360,12 +423,17 @@ fn save_rows(shelf: &mut Shelf, e: &Engine) -> Result<bool> {
         if known == want.len() {
             continue;
         }
+        // the block that `known` is in may not have been finished the last time
+        let blocks = (i * CHUNK + known) / POOL..(i * CHUNK + want.len()).div_ceil(POOL);
+        if let Some(far) = e.far.as_ref().filter(|f| f.full()) {
+            // from there on all are still where they were written
+            ensure!(blocks.start >= far.saved, "block {} is neither in RAM nor on the card any more", blocks.start);
+        }
         let mut at = 0;
-        for (buffer, row, shared) in e.token_rows() {
-            // a row for several tokens may not have been finished the last time
-            let first = known / shared * shared;
-            let n = want.len().next_multiple_of(shared) - first;
-            chunk.store.save(at + first * row, buffer, (i * CHUNK + first) * row, n * row)?;
+        for (n, (buffer, row, shared)) in e.token_rows().into_iter().enumerate() {
+            for (_, to, from, count) in runs(e, n, shared, blocks.clone()) {
+                chunk.store.save(at + to * row, buffer, from * row, count * row)?;
+            }
             at += CHUNK * row;
         }
         shelf.wrote(i, want)?;
@@ -443,6 +511,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pieces_end_where_a_chunk_or_the_ring_does() {
+        assert_eq!(pieces(254..260, |b| b), [(0, 1016, 1016, 8), (1, 0, 1024, 16)]);
+        // 100 slots, and a ring of 60 at 500
+        let place = |b: usize| if b < 100 { b } else { 500 + (b - 100) % 60 };
+        assert_eq!(pieces(98..162, place), [(0, 392, 392, 8), (0, 400, 2000, 240), (0, 640, 2000, 8)]);
+        assert_eq!(pieces(7..7, place), []);
+    }
+
     /// Memory without a GPU.
     struct Plain(Vec<Cell<u8>>);
     impl Memory for Plain {
@@ -458,10 +535,15 @@ mod tests {
     const ROWS: [usize; 3] = [3, 2, 1];
     const STATE: usize = 5000;
 
-    /// What tokens leave behind: numbers that depend on all before them, so that no other conversation has the same.
-    fn sums(tokens: &[usize]) -> Vec<u64> {
-        tokens.iter().scan(1u64, |h, t| {
-            *h = (*h ^ *t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+    /// A token, and the time it was read: another time leaves other last bits.
+    type Read = (usize, usize);
+    fn tokens(read: &[Read]) -> Vec<usize> {
+        read.iter().map(|r| r.0).collect()
+    }
+    /// What tokens leave behind: numbers that depend on all before them and on their times.
+    fn sums(read: &[Read]) -> Vec<u64> {
+        read.iter().scan(1u64, |h, (t, time)| {
+            *h = (*h ^ (time << 20 | t) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
             Some(*h)
         }).collect()
     }
@@ -472,8 +554,8 @@ mod tests {
     }
 
     /// Does what the engine and `save_rows` do: brings the chunks up to `tokens`.
-    fn write(shelf: &mut Shelf<Plain>, tokens: &[usize]) -> bool {
-        let sums = sums(tokens);
+    fn write(shelf: &mut Shelf<Plain>, read: &[Read]) -> bool {
+        let (sums, tokens) = (sums(read), tokens(read));
         for (i, want) in tokens.chunks(CHUNK).enumerate() {
             let Some((chunk, known)) = shelf.find(i, want).unwrap() else { return false };
             let mut at = 0;
@@ -488,7 +570,7 @@ mod tests {
         true
     }
     /// Has a chunk list all that these tokens left behind? Of a block that is not finished only what each token has by itself.
-    fn right(chunks: &[Rc<Chunk<Plain>>], tokens: &[usize]) -> bool {
+    fn right(chunks: &[Rc<Chunk<Plain>>], tokens: &[Read]) -> bool {
         let sums = sums(tokens);
         (0..tokens.len()).all(|t| {
             let (chunk, mut at) = (&chunks[t / CHUNK], 0);
@@ -504,7 +586,8 @@ mod tests {
     /// often it came back to a snapshot, and how many were dropped.
     fn play(seed: u64, room: usize, steps: usize) -> (usize, usize) {
         let chunk = ROWS.iter().sum::<usize>() * CHUNK;
-        let limit = room * chunk + 3 * STATE;
+        // 1: only for a conversation of one chunk and its snapshots, and none for another chunk beside them
+        let (limit, longest) = if room == 1 { (chunk + 2 * STATE, CHUNK) } else { (room * chunk + 3 * STATE, (room - 1) * CHUNK) };
         let got = Rc::new(Cell::new(0));
         let all = got.clone();
         let mut shelf = Shelf::new(limit, Box::new(move |n| {
@@ -520,44 +603,58 @@ mod tests {
             x ^= x << 17;
             (x % n as u64) as usize
         };
-        let (mut now, mut old): (Vec<usize>, Vec<Vec<usize>>) = (vec![], vec![]);
+        let (mut now, mut old): (Vec<Read>, Vec<Vec<Read>>) = (vec![], vec![]);
         let (mut back, mut saved) = (0, 0);
-        for _ in 0..steps {
+        for time in 0..steps {
+            // read again from where it came back to
+            let mut again = vec![];
             if some(3) == 0 && !old.is_empty() {
                 // to another conversation, up to some place, as `resume` does
-                let to = &old[some(old.len())];
+                let to = tokens(&old[some(old.len())]);
                 let to = &to[..to.len() - some(to.len().min(60))];
-                now.clear();
+                let before = std::mem::take(&mut now);
                 if let Some(i) = shelf.best(to) {
-                    let len = shelf.snapshots[i].len;
+                    let s = &shelf.snapshots[i];
+                    now = old.iter().rev().find(|o| o.len() == s.len && s.fits(&tokens(o))).expect("a snapshot of nothing").clone();
+                    let still = shelf.still(i, common(&tokens(&before), to));
+                    assert!(before[..still] == now[..still], "seed {seed}: the GPU has rows of another time");
                     shelf.go_on(i);
-                    now.extend(&to[..len]);
                     assert!(right(&shelf.live, &now), "seed {seed}: what comes back is not what was there");
                     back += 1;
+                } else {
+                    shelf.forget();
                 }
+                if some(2) == 0 {
+                    again = to[now.len()..].to_vec();
+                }
+            }
+            for part in again.chunks(700) {
+                now.extend(part.iter().map(|t| (*t, time)));
+                // without old ones in RAM, nobody writes before a snapshot
+                assert!(some(2) == 0 || write(&mut shelf, &now[..now.len() / POOL * POOL]), "seed {seed}: no room for the conversation itself");
             }
             for _ in 0..some(4) {
                 if now.is_empty() {
-                    now.push(100 + some(4));
+                    now.push((100 + some(4), time));
                 }
                 // few different tokens, so that ways part and meet again
                 let n = [some(9), some(300), some(1500)][some(3)];
-                if now.len() + n > (room - 1) * CHUNK {
+                if now.len() + n > longest {
                     break;
                 }
-                now.extend((0..n).map(|_| some(40) / 39));
-                assert!(write(&mut shelf, &now[..now.len() / POOL * POOL]), "seed {seed}: no room for the conversation itself");
+                now.extend((0..n).map(|_| (some(40) / 39, time)));
+                assert!(some(2) == 0 || write(&mut shelf, &now[..now.len() / POOL * POOL]), "seed {seed}: no room for the conversation itself");
             }
             // some are left before anybody takes a snapshot
-            if !now.is_empty() && some(4) > 0 && !shelf.has(&now, some(2) == 0) && write(&mut shelf, &now) && let Some(state) = shelf.store(STATE).unwrap() {
+            if !now.is_empty() && some(4) > 0 && !shelf.has(&tokens(&now), some(2) == 0) && write(&mut shelf, &now) && let Some(state) = shelf.store(STATE).unwrap() {
                 shelf.keep(now.len(), state, 0, some(2) == 0);
                 old.push(now.clone());
                 saved += 1;
             }
             // each snapshot is still what it was, and no memory is lost or counted twice
             for s in &shelf.snapshots {
-                let tokens = old.iter().find(|o| o.len() >= s.len && s.fits(o)).expect("a snapshot of nothing");
-                assert!(right(&s.chunks, &tokens[..s.len]), "seed {seed}: a snapshot has changed");
+                let read = old.iter().rev().find(|o| o.len() == s.len && s.fits(&tokens(o))).expect("a snapshot of nothing");
+                assert!(right(&s.chunks, read), "seed {seed}: a snapshot has changed");
             }
             let mut chunks: Vec<_> = shelf.snapshots.iter().flat_map(|s| &s.chunks).chain(&shelf.live).map(|c| (Rc::as_ptr(c), c.store.size())).collect();
             chunks.sort_unstable();
@@ -572,7 +669,7 @@ mod tests {
 
     #[test]
     fn conversations_part_and_come_back() {
-        let sums = [3, 5, 12].map(|room| (1..=60).map(|seed| play(seed * 7919, room, 60)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)));
+        let sums = [1, 2, 3, 5, 12].map(|room| (1..=80).map(|seed| play(seed * 7919, room, 60)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)));
         println!("came back and dropped, with little to much room: {sums:?}");
         assert!(sums.iter().all(|s| s.0 > 50 && s.1 > 50), "too little happened: {sums:?}");
     }
