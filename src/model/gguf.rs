@@ -6,7 +6,7 @@ use std::fs::File;
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::Mmap;
 
-use crate::quant::Type;
+use crate::model::quant::Type;
 
 pub struct Tensor {
     pub name: String,

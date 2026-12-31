@@ -3,7 +3,7 @@
 use anyhow::{Result, bail, ensure};
 use half::{bf16, f16};
 
-use crate::grids::{GRID_2S, GRID_3S, GRID_3XXS, LEVELS_2S, LEVELS_3XXS};
+use crate::model::grids::{GRID_2S, GRID_3S, GRID_3XXS, LEVELS_2S, LEVELS_3XXS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(non_camel_case_types)]
@@ -205,7 +205,7 @@ mod tests {
     /// Each record is the type id, the byte count, the blocks, then the floats.
     #[test]
     fn decodes_like_gguf_py() {
-        let mut data = &include_bytes!("../testdata/quant.bin")[..];
+        let mut data = &include_bytes!("../../testdata/quant.bin")[..];
         let mut seen = 0;
         while !data.is_empty() {
             let id = u32::from_le_bytes(data[..4].try_into().unwrap());

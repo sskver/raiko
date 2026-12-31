@@ -1,5 +1,5 @@
 //! Weights of Qwen3.8-Flash-Next's experts, and an experiment: how fast can weights with code books (llama.cpp's IQ2_S, IQ3_XXS, IQ3_S), a table of 16 values (IQ4_NL, IQ4_XS) and 2
-//! bits (Q2_0) be unpacked and multiplied? src/books.rs says how they are laid out. A lane takes 64 weights of a row.
+//! bits (Q2_0) be unpacked and multiplied? src/lab/books.rs says how they are laid out. A lane takes 64 weights of a row.
 
 use crate::volta::*;
 
@@ -41,7 +41,7 @@ pub const fn table_words<const KIND: usize>() -> usize {
     }
 }
 
-/// Weights as src/books.rs lays them out. For 64 of them, main: which entries, or the bits themselves;
+/// Weights as src/lab/books.rs lays them out. For 64 of them, main: which entries, or the bits themselves;
 /// signs: a bit for each weight (3XXS: 7 for 8 weights, and a scale above 28 of them); more: what entries lack in bits, and packed scales;
 /// d: the f16 scale of 256 weights (Q2: of 64; PLAIN and NL: two in `more`).
 #[repr(C)]

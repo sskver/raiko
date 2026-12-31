@@ -1,12 +1,18 @@
 //! Experiments on the GPU that need no model. LAB.md says what came of them.
 
+pub mod bench;
+pub mod books;
+pub mod check;
+pub mod comeback;
+pub mod picks;
+
 use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 
 use crate::engine::best_of_lanes;
-use crate::gpu::{Buffer, Gpu, Place, Store};
-use crate::reference::top;
+use crate::engine::gpu::{Buffer, Gpu, Place, Store};
+use crate::model::reference::top;
 use crate::shape::{LANES, N, NEXP, POOL, SPINE_CORE as CORE, SPINE_PICKS, SPINE_ROWS as ROWS, TOPK, VOCAB};
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/lab.ptx"));
@@ -48,7 +54,7 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
         slots(gpu)?;
     }
     if only == Some("books") {
-        crate::books::run(gpu, PTX)?;
+        crate::lab::books::run(gpu, PTX)?;
     }
     if only.is_none_or(|o| o == "ties") {
         ties(gpu)?;
@@ -645,7 +651,7 @@ fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
     const KEEP: usize = 512;
     const SHARED: usize = (16 + 64) * 264 * 2 + 16 * 72 * 2 + 16 * 4;
     let module = gpu.module(PTX, Some(128))?;
-    let data = include_bytes!("../testdata/picks.bin");
+    let data = include_bytes!("../../testdata/picks.bin");
     let mut x = 1u32;
     let mut noise = |n: usize| -> Vec<f32> {
         let mut one = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as f32 / u32::MAX as f32 };

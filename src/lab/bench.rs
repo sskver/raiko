@@ -8,11 +8,11 @@ use anyhow::{Result, ensure};
 use half::f16;
 
 use crate::engine::PTX;
-use crate::gguf::Tensor;
-use crate::gpu::{Buffer, Gpu, Kernel, Module};
+use crate::engine::gpu::{Buffer, Gpu, Kernel, Module};
 use crate::model::Model;
-use crate::pack::split_q8;
-use crate::quant::Type;
+use crate::model::gguf::Tensor;
+use crate::model::pack::split_q8;
+use crate::model::quant::Type;
 
 const MAXT: usize = 4;
 

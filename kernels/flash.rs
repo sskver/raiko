@@ -1,6 +1,6 @@
 //! The experts of Qwen3.8-Flash-Next: `flash_plan` picks 10 of 512 for each token and lists them, `flash_gate_up` makes
 //! h = silu(gate x) * (up x) for every pick, `flash_down` the weighted sum of all picks and the shared expert. The weights
-//! stay in the file's formats, laid out by src/books.rs.
+//! stay in the file's formats, laid out by src/lab/books.rs.
 
 use crate::books::*;
 use crate::experts::{Plan, pick, picks_of};

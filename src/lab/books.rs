@@ -1,12 +1,12 @@
 //! `raiko lab -k books`: how fast can the V100 unpack and multiply the formats of Qwen3.8-Flash-Next's experts? Made-up weights in
-//! llama.cpp's blocks are laid out for kernels/books.rs, and every result is compared with the CPU's decoder (src/quant.rs).
+//! llama.cpp's blocks are laid out for kernels/books.rs, and every result is compared with the CPU's decoder (src/model/quant.rs).
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
-use crate::gpu::Gpu;
-use crate::grids::{GRID_2S, GRID_3S, GRID_3XXS, LEVELS_2S, LEVELS_3XXS};
-use crate::quant::Type;
+use crate::engine::gpu::Gpu;
+use crate::model::grids::{GRID_2S, GRID_3S, GRID_3XXS, LEVELS_2S, LEVELS_3XXS};
+use crate::model::quant::Type;
 
 const WIDTH: usize = 2048;
 /// 48 rows for each warp of 320 blocks: 252 million weights, far more than the L2 cache holds

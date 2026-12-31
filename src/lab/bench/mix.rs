@@ -5,11 +5,11 @@ use std::ffi::c_void;
 
 use anyhow::{Result, ensure};
 
-use crate::gguf::Tensor;
-use crate::gpu::{Buffer, Gpu, Module};
+use crate::engine::gpu::{Buffer, Gpu, Module};
 use crate::model::*;
-use crate::pack::split_q8;
-use crate::reference::{Reference, sigmoid};
+use crate::model::gguf::Tensor;
+use crate::model::pack::split_q8;
+use crate::model::reference::{Reference, sigmoid};
 
 const MAXT: usize = 8;
 /// Layers whose weights the timed runs go through, so that none are in the cache.

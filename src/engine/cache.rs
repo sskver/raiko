@@ -11,8 +11,8 @@ use std::rc::Rc;
 use anyhow::{Context, Result, ensure};
 
 use crate::engine::{Engine, fit, kv_row};
-use crate::gpu::{Gpu, Place, Store};
-use crate::read;
+use crate::engine::gpu::{Gpu, Place, Store};
+use crate::engine::read;
 use crate::shape::{IXD, POOL};
 
 /// Tokens of a chunk.

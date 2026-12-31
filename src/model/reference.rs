@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
-use crate::gguf::Tensor;
 use crate::model::*;
+use crate::model::gguf::Tensor;
 
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -84,7 +84,7 @@ pub struct Reference<'a> {
     pub keep: usize,
     /// keys and values are rounded to int8, as kernels/cells.rs does
     pub small: bool,
-    /// inputs of matrices, and the weights that src/flash.rs packs anew, are rounded to int8 where the GPU does it: what is left of the
+    /// inputs of matrices, and the weights that src/engine/flash.rs packs anew, are rounded to int8 where the GPU does it: what is left of the
     /// difference is not from rounding
     pub rounds: bool,
     /// only these layers are done, for which `from` has to say what they start from
@@ -198,7 +198,7 @@ impl<'a> Reference<'a> {
         (0..rows).into_par_iter().map(|r| {
             let mut w = vec![0.0; t.ne[0]];
             self.m.gguf.row(t, first + r, &mut w);
-            let [q, s] = crate::pack::quantize_q8(&w);
+            let [q, s] = crate::model::pack::quantize_q8(&w);
             w.iter_mut().enumerate().for_each(|(i, w)| *w = q[i] as i8 as f32 * half::f16::from_le_bytes([s[i / 32 * 2], s[i / 32 * 2 + 1]]).to_f32());
             dot(&w, x)
         }).collect()

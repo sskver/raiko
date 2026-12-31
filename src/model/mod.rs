@@ -1,10 +1,19 @@
 //! Qwen4-35B-A3B, or Qwen3.8-Flash-Next if raiko was built for that, and nothing else.
 
+pub mod dspine;
+pub mod gguf;
+pub mod grids;
+pub mod pack;
+pub mod quant;
+pub mod reference;
+pub mod tensors;
+pub mod tokens;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail, ensure};
 
-use crate::gguf::{Gguf, Tensor};
+use crate::model::gguf::{Gguf, Tensor};
 
 pub use crate::shape::*;
 

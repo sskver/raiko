@@ -9,7 +9,7 @@ use std::collections::{BinaryHeap, HashMap};
 use anyhow::{Context, Result, ensure};
 use unicode_general_category::{GeneralCategory as G, get_general_category};
 
-use crate::gguf::Gguf;
+use crate::model::gguf::Gguf;
 
 /// Types of tokens in a GGUF.
 const NORMAL: u64 = 1;

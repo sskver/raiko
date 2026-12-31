@@ -9,14 +9,14 @@ use std::cell::{Cell, RefCell};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
-use crate::books;
 use crate::engine::{ATTEND_SHARED, PTX, kv_row};
-use crate::gguf::Tensor;
-use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
+use crate::engine::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
+use crate::lab::books;
 use crate::model::*;
-use crate::pack::quantize_q8;
-use crate::quant::Type;
-use crate::reference::Reference;
+use crate::model::gguf::Tensor;
+use crate::model::pack::quantize_q8;
+use crate::model::quant::Type;
+use crate::model::reference::Reference;
 
 /// Threads of ngram.rs's `gate`, and of dense.rs's `exact`: a thread has 4 values of a row, or 8.
 const GATE_THREADS: u32 = (N / 4) as u32;

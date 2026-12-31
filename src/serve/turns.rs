@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::look;
-use crate::write::{Ask, News, Writer};
+use crate::engine::write::{Ask, News, Writer};
+use crate::serve::look;
 
 pub struct Job {
     pub ask: Ask,
@@ -133,7 +133,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use super::*;
-    use crate::sample::Sampler;
+    use crate::engine::sample::Sampler;
 
     const END: usize = 0;
     const ANSWER: usize = 5;

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::sample::Draft;
+use crate::engine::sample::Draft;
 use crate::shape::{MAXT, WIDE};
 
 /// Tokens that have to be the same before a place counts.

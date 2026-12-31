@@ -1,4 +1,4 @@
-//! DSpine 2, the steps of src/dspine.rs. What is said of them there is not said again here. ROWS rows, one for each token it
+//! DSpine 2, the steps of src/model/dspine.rs. What is said of them there is not said again here. ROWS rows, one for each token it
 //! drafts. The matrices are int8 and go through dense.rs, so each step leaves its result as int8 (32 values share a scale) where
 //! a matrix comes next. The recurrent part is recurrent.rs with other weights.
 

@@ -8,14 +8,14 @@ use std::rc::Rc;
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 
-use crate::dspine::{LAYERS, READS, RECURRENT, STATES, Seen, TAPS};
 use crate::engine::{Engine, PTX, Spot};
-use crate::gpu::{Buffer, Gpu, Kernel};
+use crate::engine::gpu::{Buffer, Gpu, Kernel};
+use crate::engine::sample::{Draft, Sampler};
 use crate::model::*;
-use crate::pack::{quantize_q4, quantize_q8};
-use crate::reference::sigmoid;
-use crate::sample::{Draft, Sampler};
-use crate::tensors::Tensors;
+use crate::model::dspine::{LAYERS, READS, RECURRENT, STATES, Seen, TAPS};
+use crate::model::pack::{quantize_q4, quantize_q8};
+use crate::model::reference::sigmoid;
+use crate::model::tensors::Tensors;
 
 const ROWS: usize = SPINE_ROWS;
 /// The model's tokens a layer looks at: the last NEAR, and of those before the ones in the FAR blocks that suit best.

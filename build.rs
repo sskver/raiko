@@ -7,7 +7,7 @@ use std::process::Command;
 fn main() {
     println!("cargo::rerun-if-changed=kernels");
     if env::var_os("CARGO_FEATURE_FLASH").is_some() {
-        // only src/flash.rs runs these so far. The others need what is made for the 35B's sizes
+        // only src/engine/flash.rs runs these so far. The others need what is made for the 35B's sizes
         compile("kernels", &["--cfg=feature=\"flash\""]);
         for name in ["lab", "stamps"] {
             std::fs::write(format!("{}/{name}.ptx", env::var("OUT_DIR").unwrap()), "").unwrap();

@@ -6,8 +6,8 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 use crate::engine::*;
-use crate::far::Far;
-use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
+use crate::engine::far::Far;
+use crate::engine::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 
 /// Tokens of a long pass. They fill 40 tiles: with the 2 tiles of rows of the hyper-connection's down matrix that is a

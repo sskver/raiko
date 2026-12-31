@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::tokens::{Decoder, Tokens};
+use crate::model::tokens::{Decoder, Tokens};
 
 /// Claude Code's first system text starts with this. It has a number that is new in every request, and would keep the
 /// cache from ever finding anything.
@@ -727,7 +727,7 @@ fn typed(value: &str, schema: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tokens::tests::small;
+    use crate::model::tokens::tests::small;
 
     fn request(more: Value) -> Request {
         let mut r = json!({"messages": [{"role": "user", "content": "hi"}]});
@@ -873,7 +873,7 @@ mod tests {
     #[ignore = "needs a model file and recorded requests"]
     fn answers_come_back() {
         let var = |name: &str| std::env::var(name).unwrap();
-        let t = Tokens::new(&crate::gguf::Gguf::open(&var("RAIKO_MODEL")).unwrap()).unwrap();
+        let t = Tokens::new(&crate::model::gguf::Gguf::open(&var("RAIKO_MODEL")).unwrap()).unwrap();
         let mut files: Vec<_> = std::fs::read_dir(var("RAIKO_REQUESTS")).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
         files.sort();
         let mut seen = HashSet::new();

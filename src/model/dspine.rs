@@ -11,8 +11,8 @@ use half::bf16;
 use rayon::prelude::*;
 
 use crate::model::{HD, HS, Model, N, NKH, NKV, NQH, NROT, NVH, SPINE_CORE, SPINE_GROUP as GROUP, SPINE_GROUPS as GROUPS, SPINE_PICKS as BRIDGE_PICKS, SPINE_ROWS as ROWS, VOCAB, spine_head};
-use crate::reference::{Reference, dot, inv_rms, sigmoid, silu, top};
-use crate::tensors::Tensors;
+use crate::model::reference::{Reference, dot, inv_rms, sigmoid, silu, top};
+use crate::model::tensors::Tensors;
 
 pub const LAYERS: usize = 5;
 /// Layers of the model: whose mixer input it is given, whose keys and values each of its layers reads, and whose

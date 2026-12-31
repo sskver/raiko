@@ -304,7 +304,7 @@ lab_tile! {
     lab_tile_5_store_4: 5, 6, 2, false, true, true, 4;
 }
 
-/// Only what `mix` loads of its weights, 4 times 16 bytes a thread, in one of the orders of src/lab.rs. Block 1024.
+/// Only what `mix` loads of its weights, 4 times 16 bytes a thread, in one of the orders of src/lab/mod.rs. Block 1024.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn lab_load(w: *const u32, scales: *const u16, order: u32, more: *const f32, out: *mut f32) {
     unsafe {

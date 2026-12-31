@@ -3,12 +3,12 @@
 use anyhow::{Result, ensure};
 use half::f16;
 
-use crate::gguf::Tensor;
-use crate::gpu::Gpu;
+use crate::engine::gpu::Gpu;
 use crate::model::*;
-use crate::pack::{planes, split_q8};
-use crate::quant::Type;
-use crate::reference::Reference;
+use crate::model::gguf::Tensor;
+use crate::model::pack::{planes, split_q8};
+use crate::model::quant::Type;
+use crate::model::reference::Reference;
 
 /// Bytes of shared memory (kernels/tile.rs).
 const SHARED: usize = 2 * (192 + 128) * 144;
@@ -34,7 +34,7 @@ pub fn run(gpu: &Gpu, m: &Model, ptx: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_one(gpu: &Gpu, m: &Model, module: &crate::gpu::Module, r: &Reference, w: &Tensor, matrices: usize, tokens: usize) -> Result<()> {
+fn run_one(gpu: &Gpu, m: &Model, module: &crate::engine::gpu::Module, r: &Reference, w: &Tensor, matrices: usize, tokens: usize) -> Result<()> {
     let (width, rows) = (w.ne[0], w.rows() / matrices);
     let data = m.gguf.data(w);
     let (bits, buffers) = if w.ty == Type::Q8_0 {

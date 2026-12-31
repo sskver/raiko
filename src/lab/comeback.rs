@@ -4,12 +4,12 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 
-use crate::cache::{Cache, read_prompt};
 use crate::engine::Engine;
-use crate::gpu::Place;
-use crate::sample::Sampler;
+use crate::engine::cache::{Cache, read_prompt};
+use crate::engine::gpu::Place;
+use crate::engine::sample::Sampler;
+use crate::engine::spine::{How, Spine};
 use crate::shape::{POOL, VOCAB};
-use crate::spine::{How, Spine};
 
 /// Written after each prompt with drafts to take back, and then fed in passes of FEED, so that blocks go to RAM while writing.
 const WRITTEN: usize = 16;

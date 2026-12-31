@@ -4,14 +4,14 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::cache::{self, Cache};
-use crate::copy::Copies;
 use crate::engine::Engine;
-use crate::look;
+use crate::engine::cache::{self, Cache};
+use crate::engine::copy::Copies;
+use crate::engine::sample::Sampler;
+use crate::engine::spine::{How, Spine};
 use crate::model::Model;
-use crate::sample::Sampler;
+use crate::serve::look;
 use crate::shape;
-use crate::spine::{How, Spine};
 
 #[derive(Clone)]
 pub struct Ask {

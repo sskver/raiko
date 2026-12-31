@@ -1,35 +1,7 @@
-mod bench;
-mod books;
-mod cache;
-mod chat;
-mod check;
-mod comeback;
-mod copy;
-mod dspine;
 mod engine;
-mod far;
-#[cfg(feature = "flash")]
-mod flash;
-mod gguf;
-mod gpu;
-mod grids;
-mod http;
 mod lab;
-mod look;
-mod mock;
 mod model;
-mod pack;
-mod picks;
-mod quant;
-mod read;
-mod reference;
-mod sample;
 mod serve;
-mod spine;
-mod tensors;
-mod tokens;
-mod turns;
-mod write;
 #[path = "../kernels/shape.rs"]
 mod shape;
 
@@ -40,14 +12,20 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use cache::Cache;
 use engine::Engine;
-use gpu::{Gpu, Place};
+use engine::cache::Cache;
+use engine::gpu::{Gpu, Place};
+use engine::sample::Sampler;
+use engine::spine::{How, Spine};
+use engine::write::{Options, Round, generate};
+use engine::{cache, read, spine, write};
+use lab::{bench, check, comeback, picks};
 use model::Model;
-use sample::Sampler;
-use spine::{How, Spine};
-use write::{Options, Round, generate};
-use reference::Reference;
+use model::reference::Reference;
+use model::{dspine, gguf, tensors, tokens};
+use serve::{chat, look, mock, turns};
+#[cfg(feature = "flash")]
+use engine::flash;
 
 const USAGE: &str = "\
 raiko info MODEL                      sizes and memory plan

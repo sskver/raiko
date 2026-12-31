@@ -94,7 +94,7 @@ How many blocks would be missing? Recorded in real sessions, passes of 4 tokens,
 | 16,384 | 1.34 | 0.19 | 0.65 |
 | 24,576 | 2.01 | 0.05 | 0.44 |
 
-**Writing with it** (src/far.rs, kernels/slots.rs, off unless `Engine::use_ram` is called). Block b is at b while it is one of the first `slots`,
+**Writing with it** (src/engine/far.rs, kernels/slots.rs, off unless `Engine::use_ram` is called). Block b is at b while it is one of the first `slots`,
 later in a ring for the newest. Finished blocks are copied to RAM 64 at a time. After choosing, `slots_find` looks the blocks up, takes note of
 those that are missing and gives up slots by clock, `phoenix_fetch` copies them, and attention gets places for numbers, in the same order.
 
@@ -345,7 +345,7 @@ they need, and the rest is products of matrices, for the tensor cores. The idea 
 
 ## Drafts copied from the context
 
-What followed the last time the text went the same way (src/copy.rs) is tried if it promises more than the drafter keeps of
+What followed the last time the text went the same way (src/engine/copy.rs) is tried if it promises more than the drafter keeps of
 late. How far a match can be trusted is learned from the text. Temperature 0, tok/s, the text the same:
 
 | | drafter only | with copies | copied tokens kept |
@@ -616,12 +616,12 @@ only drafted worse.
 A pass of 8 with drafting is about 17 ms, so on agent prompts DSpine2 may take 5 ms longer to draft than incoai before nothing is
 left of the gain, in thinking chat 0.6 ms. Editing gains less than it looks, as copied drafts already do much of that.
 
-**The port, first step** (src/dspine.rs, `raiko spine`): all of it in plain Rust on the CPU, against the authors' MLX code in f32 on
+**The port, first step** (src/model/dspine.rs, `raiko spine`): all of it in plain Rust on the CPU, against the authors' MLX code in f32 on
 three saved places (692, 2,433 and 16,122 tokens). All 21 drafts are the same, and none of the 53 steps in between is off by more
 than 7e-6. With the heads in the wrong order one step is off by 100%, and the seven drafts are still the same: look at the steps.
 MLX multiplies in TF32 on the 5080 unless MLX_ENABLE_TF32=0, which looks like an error of 1e-4.
 
-**Second step** (kernels/dspine.rs, src/spine.rs): the same on the V100 in 16 plain kernels, f32 throughout, the matrices in bf16 as they
+**Second step** (kernels/dspine.rs, src/engine/spine.rs): the same on the V100 in 16 plain kernels, f32 throughout, the matrices in bf16 as they
 came. The same 21 drafts, no step before the scores off by more than 2e-5; the scores by 3e-4, as they come from the model's own int8
 head and not from a bf16 copy. Not fast yet: every matrix reads twice the bytes it has to, and the last part goes to the CPU for
 each token. The order of the heads is in one place, `spine_head` in kernels/shape.rs.

@@ -1,5 +1,16 @@
 //! The model on the GPU.
 
+pub mod cache;
+pub mod copy;
+pub mod far;
+#[cfg(feature = "flash")]
+pub mod flash;
+pub mod gpu;
+pub mod read;
+pub mod sample;
+pub mod spine;
+pub mod write;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -7,14 +18,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
-use crate::gguf::Tensor;
-use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
-use crate::dspine::{READS, STATES, TAPS};
-use crate::cache::Shelf;
-use crate::far::{EACH, Far};
+use crate::engine::cache::Shelf;
+use crate::engine::far::{EACH, Far};
+use crate::engine::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
-use crate::read;
-use crate::pack::{Planes, planes, split_q8, to_bf16};
+use crate::model::dspine::{READS, STATES, TAPS};
+use crate::model::gguf::Tensor;
+use crate::model::pack::{Planes, planes, split_q8, to_bf16};
 
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
@@ -339,7 +349,7 @@ impl Loader<'_> {
     fn q8(&self, ts: &[&Tensor], zeros: usize) -> Result<[Buffer; 2]> {
         let (mut q, mut s) = (vec![], vec![]);
         for t in ts {
-            ensure!(t.ty == crate::quant::Type::Q8_0, "{} is {:?}, raiko needs Q8_0", t.name, t.ty);
+            ensure!(t.ty == crate::model::quant::Type::Q8_0, "{} is {:?}, raiko needs Q8_0", t.name, t.ty);
             let [a, b] = split_q8(self.data(t));
             q.extend(a);
             s.extend(b);
@@ -364,8 +374,8 @@ impl Loader<'_> {
         let mut v = vec![];
         for t in ts {
             match t.ty {
-                crate::quant::Type::BF16 => v.extend_from_slice(self.data(t)),
-                crate::quant::Type::F32 => v.extend(to_bf16(self.data(t))?),
+                crate::model::quant::Type::BF16 => v.extend_from_slice(self.data(t)),
+                crate::model::quant::Type::F32 => v.extend(to_bf16(self.data(t))?),
                 // the Q8 file's: rounding to 16 bits is far below its own
                 _ => {
                     let mut row = vec![0.0; t.ne[0]];
@@ -1124,7 +1134,7 @@ impl<'a> Engine<'a> {
                 // a lane had three of them (or some are NaN)
                 let all = self.w.out.read_f32((row + 1) * VOCAB)?;
                 let all = &all[row * VOCAB..];
-                return Ok(crate::reference::top(all, k).into_iter().map(|i| (i, all[i])).collect());
+                return Ok(crate::model::reference::top(all, k).into_iter().map(|i| (i, all[i])).collect());
             };
             Ok(best)
         }).collect()

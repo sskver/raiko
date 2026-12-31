@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
-use crate::quant::Type;
+use crate::model::quant::Type;
 
 /// Q8_0 blocks as two planes: the int8 values, and the f16 scales.
 pub fn split_q8(data: &[u8]) -> [Vec<u8>; 2] {
@@ -84,7 +84,7 @@ pub fn planes(ty: Type, data: &[u8]) -> Result<Planes> {
                     scale[b * 16..][..16].copy_from_slice(&s[192..208]);
                     top[b * 4..][..2].copy_from_slice(&s[208..210]);
                 } else {
-                    let (scales, mins) = crate::quant::scales_k(&s[4..16]);
+                    let (scales, mins) = crate::model::quant::scales_k(&s[4..16]);
                     for g in 0..8 {
                         scale[b * 16 + g * 2] = scales[g];
                         scale[b * 16 + g * 2 + 1] = mins[g];

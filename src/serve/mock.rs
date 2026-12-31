@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use crate::tokens::{Decoder, Tokens};
-use crate::write::{Ask, News, Writer};
+use crate::engine::write::{Ask, News, Writer};
+use crate::model::tokens::{Decoder, Tokens};
 
 const THOUGHTS: &str = "They want to see whether the server works. I only play a text.";
 

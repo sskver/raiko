@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::cache::{Chunk, Shelf};
+use crate::engine::cache::{Chunk, Shelf};
+use crate::engine::gpu::{Buffer, Gpu, Kernel, Mark, Module, Side};
 use crate::engine::kv_row;
-use crate::gpu::{Buffer, Gpu, Kernel, Mark, Module, Side};
-use crate::read::ATTEND;
+use crate::engine::read::ATTEND;
 use crate::shape::{IXD, POOL, WIDE};
 
 /// Blocks whose rows lie together in RAM, as cache.rs has them: for each attention layer the keys, the values, the index.

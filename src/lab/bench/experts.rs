@@ -5,10 +5,10 @@ use std::cell::RefCell;
 use anyhow::{Result, ensure};
 
 use super::mix::error;
-use crate::gpu::{Buffer, Gpu, Module};
+use crate::engine::gpu::{Buffer, Gpu, Module};
 use crate::model::*;
-use crate::pack::{planes, split_q8, to_bf16};
-use crate::reference::{Reference, sigmoid, silu};
+use crate::model::pack::{planes, split_q8, to_bf16};
+use crate::model::reference::{Reference, sigmoid, silu};
 
 const MAXT: usize = 8;
 
@@ -58,7 +58,7 @@ fn emulate(r: &Reference, m: &Model, l: usize, x: &[f32], picks: &[f32]) -> Resu
 
 fn load(gpu: &Gpu, m: &Model, r: &Reference, l: usize, seen: &[(Vec<f32>, Vec<f32>, Vec<f32>)]) -> Result<Layer> {
     let data = |n: &str| Ok::<_, anyhow::Error>(m.gguf.data(m.layer(l, &format!("ffn_{n}.weight"))?));
-    let upload = |p: &crate::pack::Planes| -> Result<Vec<Buffer>> {
+    let upload = |p: &crate::model::pack::Planes| -> Result<Vec<Buffer>> {
         [&p.low, &p.high, &p.scale, &p.top].into_iter().map(|v| gpu.upload(v)).collect()
     };
     let mut router = to_bf16(data("gate_inp")?)?;

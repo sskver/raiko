@@ -1,7 +1,7 @@
 raiko is its own code, but parts of it follow other projects.
 
 Strata (https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors:
-- src/reference.rs: the Qwen4 layer math
+- src/model/reference.rs: the Qwen4 layer math
 - kernels/mix.rs: one launch with grid barriers, and fetching the up weights early (engine/src/split/src/hc.cuh)
 - kernels/volta.rs: `lane_sums` (engine/src/kernels/cuda/s26_tsum.cuh) and `grid_barrier` (hc.cuh)
 - kernels/slots.rs: claiming each missing block once, and the clock that gives up slots (engine/src/kernels/cuda/kv_stream.cu)
@@ -9,7 +9,7 @@ Strata (https://github.com/Niko1221/Strata), MIT License, Copyright (c) 2026 Nik
 v100-ash (https://github.com/AikoKiss/v100-ash), MIT License, Copyright (c) 2026 AikoKiss:
 - kernels/volta.rs: shared memory sized at launch, from Rust
 
-DFlash 2: `convolve` in src/dspine.rs follows the authors' reference code, github.com/z-lab/dflash (MIT, Copyright (c) 2026 Z Lab).
+DFlash 2: `convolve` in src/model/dspine.rs follows the authors' reference code, github.com/z-lab/dflash (MIT, Copyright (c) 2026 Z Lab).
 
 kernels/tile.rs follows the schedule of skver's grouped tensor-core kernel for Strata (iq_hmma_grouped.cuh): warps that
 unpack weights beside warps that multiply, with two stages of shared memory between them.
@@ -17,8 +17,8 @@ unpack weights beside warps that multiply, with two stages of shared memory betw
 kernels/chunks.rs uses an idea of NInfer Volta (https://github.com/azg-dev/ninfer-volta, Apache License 2.0): taking the
 recurrent state through 64 tokens at a time on the tensor cores. None of its code is here.
 
-src/dspine.rs follows the code of DSpine (https://github.com/Tencent/DSpine, Apache License 2.0) for the drafter DSpine 2, and is
+src/model/dspine.rs follows the code of DSpine (https://github.com/Tencent/DSpine, Apache License 2.0) for the drafter DSpine 2, and is
 checked against it. None of its code is here.
 
 llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors:
-- src/grids.rs: the code books of IQ2_S, IQ3_XXS and IQ3_S, packed more tightly; src/quant.rs decodes what ggml-quants.c writes
+- src/model/grids.rs: the code books of IQ2_S, IQ3_XXS and IQ3_S, packed more tightly; src/model/quant.rs decodes what ggml-quants.c writes

@@ -8,15 +8,15 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
-use crate::cache::{Cache, read_prompt};
-use crate::dspine::{READS, STATES};
-use crate::far::{Far, LEAST_RING};
 use crate::engine::{Engine, fit};
-use crate::gpu::{Launch, Place};
+use crate::engine::cache::{Cache, read_prompt};
+use crate::engine::far::{Far, LEAST_RING};
+use crate::engine::gpu::{Launch, Place};
+use crate::engine::sample::{Draft, Sampler};
+use crate::engine::spine::{How, Spine, Spoil};
 use crate::model::*;
-use crate::reference::Reference;
-use crate::sample::{Draft, Sampler};
-use crate::spine::{How, Spine, Spoil};
+use crate::model::dspine::{READS, STATES};
+use crate::model::reference::Reference;
 
 const NAMES: [&str; 6] = ["mixer_in", "mixer_out", "ffn_in", "ffn_out", "final", "experts"];
 const FFN_OUT: usize = 3;
@@ -147,7 +147,7 @@ pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
             let top = engine.top(rows, 20)?;
             if pass <= 4 {
                 for (row, top) in engine.logits(rows)?.chunks_exact(VOCAB).zip(&top) {
-                    let want = crate::reference::top(row, 20);
+                    let want = crate::model::reference::top(row, 20);
                     ensure!(top.iter().map(|b| b.0).eq(want.iter().copied()), "the GPU's top 20 is not the host's");
                 }
             }
@@ -176,7 +176,7 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         let (start, mut left) = (std::time::Instant::now(), before);
         let mut logits = vec![];
         while !left.is_empty() {
-            let n = if long { crate::read::pass(left.len(), engine.long.1.most) } else { 0 };
+            let n = if long { crate::engine::read::pass(left.len(), engine.long.1.most) } else { 0 };
             let taken = if n > 0 { n } else { fit(left.len()) };
             // with somebody to look at it, the last layer does all tokens, and not only the last
             let mut look = |_: &str, _: usize, _: Vec<f32>| Ok(());
@@ -209,7 +209,7 @@ pub fn read(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
 fn by_layer(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     let layers = engine.layers.len();
     type Seen = Vec<(String, usize, Vec<f32>)>;
-    let n = crate::read::pass(prompt.len(), engine.long.1.most);
+    let n = crate::engine::read::pass(prompt.len(), engine.long.1.most);
     engine.reset()?;
     let mut short: Seen = vec![];
     for part in prompt[..n].chunks(MAXT) {
@@ -296,7 +296,7 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize], known: Option<&st
             want
         }
     };
-    let prompt = &prompt[..crate::read::pass(want.len(), engine.long.1.most)];
+    let prompt = &prompt[..crate::engine::read::pass(want.len(), engine.long.1.most)];
     for (name, long) in [("short", false), ("long", true)] {
         engine.reset()?;
         let mut got = vec![];
@@ -329,7 +329,7 @@ pub fn judge(engine: &mut Engine, m: &Model, prompt: &[usize], known: Option<&st
         let head = Reference::new(m);
         let best = |x: &[f32]| -> Result<[(usize, f32); 2]> {
             let logits = head.matvec(m.gguf.tensor("output.weight")?, x);
-            let top = crate::reference::top(&logits, 2);
+            let top = crate::model::reference::top(&logits, 2);
             Ok([(top[0], logits[top[0]]), (top[1], logits[top[1]])])
         };
         let row = |t: usize| Ok::<_, anyhow::Error>((best(&got[t * N..][..N])?, best(&want[t])?));
@@ -363,7 +363,7 @@ pub fn chunks(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
             let mut exact = vec![0f64; NVH * HS * HS];
             let (mut left, mut worst, mut all) = (prompt, (0f64, 0), vec![]);
             loop {
-                let n = crate::read::pass(left.len(), engine.long.1.most);
+                let n = crate::engine::read::pass(left.len(), engine.long.1.most);
                 if n == 0 {
                     break;
                 }
@@ -433,7 +433,7 @@ pub fn pairs(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         let mut seen = vec![];
         let mut left = prompt;
         loop {
-            let n = crate::read::pass(left.len(), engine.long.1.most);
+            let n = crate::engine::read::pass(left.len(), engine.long.1.most);
             if n == 0 {
                 break;
             }
@@ -582,7 +582,7 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
             e.reset()?;
             while e.tokens.len() < start {
                 let left = start - e.tokens.len();
-                let n = crate::read::pass(left, e.long.1.most);
+                let n = crate::engine::read::pass(left, e.long.1.most);
                 if n > 0 { e.read(&text[e.tokens.len()..][..n], None)? } else { e.forward(&text[e.tokens.len()..][..fit(left)], 1, None, None)? }
             }
             let mut seen = vec![];
@@ -663,7 +663,7 @@ fn known(e: &mut Engine, prompt: &[usize], n: usize, sizes: &[usize]) -> Result<
     ensure!(seen.iter().all(|s| *s == seen[0]), "passes of other sizes ({sizes:?}) make other logits: {seen:x?}. No times for that");
     let line = format!("{name:016x} {:016x}", seen[0]);
     ensure!(
-        include_str!("../testdata/passes.txt").lines().any(|l| l == line),
+        include_str!("../../testdata/passes.txt").lines().any(|l| l == line),
         "the logits are not the known ones, so there are no times. If they were meant to change and `raiko test` passes, this belongs in testdata/passes.txt:\n{line}"
     );
     println!("the same logits as in testdata/passes.txt, for all sizes");
@@ -675,7 +675,7 @@ fn known(e: &mut Engine, prompt: &[usize], n: usize, sizes: &[usize]) -> Result<
 pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
     const TIMES: usize = 20;
     e.reset()?;
-    let n = crate::read::pass(prompt.len() - WIDE, e.long.1.most);
+    let n = crate::engine::read::pass(prompt.len() - WIDE, e.long.1.most);
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     let mut rows: Vec<(String, usize, Vec<f32>)> = vec![];
@@ -765,7 +765,7 @@ pub fn passes(e: &mut Engine, prompt: &[usize]) -> Result<()> {
 pub fn replay(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
     const TIMES: usize = 15;
     e.reset()?;
-    let n = crate::read::pass(prompt.len() - WIDE, e.long.1.most);
+    let n = crate::engine::read::pass(prompt.len() - WIDE, e.long.1.most);
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     e.forward(&prompt[n..n + t], t, None, None)?;
@@ -843,7 +843,7 @@ pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize, spine: Option<&Spine>)
     const ROW: usize = 16;
     const MHZ: f64 = 1380.0;
     e.reset()?;
-    let n = crate::read::pass(prompt.len() - 2 * WIDE, e.long.1.most);
+    let n = crate::engine::read::pass(prompt.len() - 2 * WIDE, e.long.1.most);
     e.read(&prompt[..n], None)?;
     let gpu = e.gpu.clone();
     e.forward(&prompt[n..n + t], t, None, None)?;
@@ -990,7 +990,7 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
             let shelf = Cache::new(&e.gpu, Place::Ram, usize::MAX).shelf(e);
             e.use_ram(slots, ring, shelf)?;
         }
-        crate::cache::read_prompt(e, None, &text[..START], &[], false)?;
+        crate::engine::cache::read_prompt(e, None, &text[..START], &[], false)?;
         let (mut passes, mut asked, mut by_drafter) = (0, 0, 0);
         for (size, right) in PASSES.into_iter().cycle() {
             let n = e.tokens.len();
@@ -1036,7 +1036,7 @@ pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<(
     let mut first: Option<Vec<Vec<u32>>> = None;
     for run in 0..10 {
         e.reset()?;
-        crate::cache::read_prompt(e, None, &text[..START], &[], false)?;
+        crate::engine::cache::read_prompt(e, None, &text[..START], &[], false)?;
         let mut seen = vec![];
         for (i, size) in [1, 8, 3, 16, 5, 2, 7, 4, 6, 8].into_iter().cycle().take(20).enumerate() {
             let n = e.tokens.len();
@@ -1044,7 +1044,7 @@ pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<(
                 // the likeliest, and drawn ones
                 let mut sampler = Sampler { temperature: (i % 2) as f32, top_p: 0.95, top_k: 20, seed: 1 };
                 let how = How { sampler: &mut sampler, likeliest: i % 2 == 0, least: 0.0, told: &[] };
-                let bits = |d: &crate::sample::Draft| [vec![d.token as u32, d.sure.to_bits()], d.odds.iter().flat_map(|o| [o.0 as u32, o.1.to_bits()]).collect()].concat();
+                let bits = |d: &crate::engine::sample::Draft| [vec![d.token as u32, d.sure.to_bits()], d.odds.iter().flat_map(|o| [o.0 as u32, o.1.to_bits()]).collect()].concat();
                 seen.push(spine.drafts(e, text[n], how)?.iter().flat_map(bits).collect());
             }
             e.forward(&text[n..n + size], size, None, None)?;
@@ -1087,7 +1087,7 @@ pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usi
         let start = Instant::now();
         while e.tokens.len() < prompt.len() {
             let rest = &prompt[e.tokens.len()..];
-            let n = crate::read::pass(rest.len(), step.min(e.long.1.most));
+            let n = crate::engine::read::pass(rest.len(), step.min(e.long.1.most));
             if n > 0 { e.read(&rest[..n], None)? } else { e.forward(&rest[..fit(rest.len())], 1, None, None)? }
             seen.push(e.logits(1)?.iter().map(|v| v.to_bits()).collect());
         }
@@ -1130,7 +1130,7 @@ pub fn heads(e: &mut Engine, texts: &[Vec<usize>], last: usize) -> Result<()> {
         e.reset()?;
         let start = text.len().saturating_sub(last);
         if start > 0 {
-            crate::cache::read_prompt(e, None, &text[..start], &[], false)?;
+            crate::engine::cache::read_prompt(e, None, &text[..start], &[], false)?;
         }
         for part in text[start..].chunks(MAXT) {
             e.forward(part, crate::engine::fit(part.len()), None, None)?;
@@ -1158,7 +1158,7 @@ pub fn write_logits(e: &mut Engine, texts: &[Vec<usize>], last: usize, file: &st
             let bytes: Vec<u8> = e.logits(rows)?.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
             Ok(out.write_all(&bytes)?)
         };
-        crate::cache::read_prompt(e, None, &text[..start], &[], false)?;
+        crate::engine::cache::read_prompt(e, None, &text[..start], &[], false)?;
         if text.len() - start <= last {
             write(e, 1)?;
         }
@@ -1221,7 +1221,7 @@ pub fn spoil(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> 
 pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
     const TIMES: usize = 20;
     e.reset()?;
-    let n = crate::read::pass(prompt.len() - 5, e.long.1.most);
+    let n = crate::engine::read::pass(prompt.len() - 5, e.long.1.most);
     e.read(&prompt[..n], None)?;
     e.forward(&prompt[n..n + 4], 4, None, None)?;
     let (gpu, anchor) = (e.gpu.clone(), prompt[n + 4]);
@@ -1269,7 +1269,7 @@ pub fn drafting(e: &mut Engine, spine: &Spine, prompt: &[usize]) -> Result<()> {
 /// Everything above that needs no hour, with one load of the model. `truth`: the CPU's results for the first tokens of
 /// testdata/prompt.txt, from `raiko truth`.
 pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>) -> Result<()> {
-    let prompt: Vec<usize> = include_str!("../testdata/prompt.txt").split(',').map(|t| t.trim().parse()).collect::<Result<_, _>>()?;
+    let prompt: Vec<usize> = include_str!("../../testdata/prompt.txt").split(',').map(|t| t.trim().parse()).collect::<Result<_, _>>()?;
     let short = &prompt[..19];
     let mut failed = vec![];
     let mut report = |name: &'static str, r: Result<()>| {
@@ -1290,7 +1290,7 @@ pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>
     if let Some(spine) = spine {
         report("what DSpine 2 is told after wrong drafts", live(e, spine, &prompt));
         let numbers = |line: &str| line.split(',').map(|t| t.trim().parse()).collect::<Result<Vec<usize>, _>>();
-        let texts = include_str!("../testdata/chat.txt").lines().map(numbers).collect::<Result<Vec<_>, _>>()?;
+        let texts = include_str!("../../testdata/chat.txt").lines().map(numbers).collect::<Result<Vec<_>, _>>()?;
         report("all that DSpine 2 is told counts", spoil(e, spine, &texts));
     }
     if spine.is_some() {

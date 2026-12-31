@@ -1,5 +1,11 @@
-//! Anthropic's Messages API. All answers are written on the thread that has the GPU (src/turns.rs says whose turn it is);
+//! Anthropic's Messages API. All answers are written on the thread that has the GPU (src/serve/turns.rs says whose turn it is);
 //! all else happens on the threads of the connections.
+
+pub mod chat;
+pub mod http;
+pub mod look;
+pub mod mock;
+pub mod turns;
 
 use std::io::Result as Sent;
 use std::net::TcpListener;
@@ -11,13 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::chat::{Answer, Event, Memory, Request};
-use crate::http::{self, Call, Reply};
-use crate::look;
-use crate::sample::Sampler;
-use crate::tokens::Tokens;
-use crate::turns::{self, Job, Rules};
-use crate::write::{Ask, News, Writer};
+use crate::engine::sample::Sampler;
+use crate::engine::write::{Ask, News, Writer};
+use crate::model::tokens::Tokens;
+use crate::serve::chat::{Answer, Event, Memory, Request};
+use crate::serve::http::{Call, Reply};
+use crate::serve::turns::{Job, Rules};
 
 /// How often to look whether the client is still there, and how long it hears nothing at most.
 const LOOK: Duration = Duration::from_millis(250);

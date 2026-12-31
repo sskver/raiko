@@ -2,7 +2,7 @@
 //! makes h = silu(gate x) * (up x) for every pick, `down` makes the output, the weighted sum of all picks and the shared
 //! expert.
 //!
-//! Q4_K, Q5_K and Q6_K weights share one layout, made in src/pack.rs without changing a value. 32 values of a row are a
+//! Q4_K, Q5_K and Q6_K weights share one layout, made in src/model/pack.rs without changing a value. 32 values of a row are a
 //! group, and a lane takes a whole one:
 //!   low    16 bytes: byte i has the low 4 bits of value i, and above them those of value i + 16
 //!   high   the bits above: 1 (Q5) or 2 (Q6) a value, so that a shift and a mask give those of 4 values as 4 bytes

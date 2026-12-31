@@ -3,8 +3,8 @@
 //! with the model file. Which layer does what is not here: the file says so.
 //!
 //! For a model of the same parts in other sizes: change them here, build, and run `raiko test`. The assertions at the end
-//! name kernels that only work with the sizes they have now. A new kind of layer needs a kernel, a `Kind` in src/model.rs
-//! and its place in src/reference.rs, src/engine.rs and src/read.rs.
+//! name kernels that only work with the sizes they have now. A new kind of layer needs a kernel, a `Kind` in src/model/mod.rs
+//! and its place in src/model/reference.rs, src/engine/mod.rs and src/engine/read.rs.
 #![allow(dead_code)]
 
 // ---- the model ----

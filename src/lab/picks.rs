@@ -8,9 +8,9 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
-use crate::dspine::READS;
 use crate::engine::{Engine, fit};
-use crate::read;
+use crate::engine::read;
+use crate::model::dspine::READS;
 use crate::shape::{HD, NKV, POOL};
 
 /// Attention layers of the model. Only those of READS can be seen from outside of the engine.
