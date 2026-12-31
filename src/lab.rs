@@ -16,6 +16,9 @@ pub fn run(gpu: &Gpu, only: Option<&str>) -> Result<()> {
     if only.is_none_or(|o| o == "limits") {
         limits(gpu)?;
     }
+    if only == Some("few") {
+        few(gpu)?;
+    }
     if only.is_none_or(|o| o == "tile") {
         tile(gpu)?;
     }
@@ -506,6 +509,74 @@ fn tile(gpu: &Gpu) -> Result<()> {
             // SAFETY: tile.rs's parameters; the largest y is 8184 x 12288 floats
             let ms = best(gpu, || unsafe { kernel.launch(blocks, (384, 1), 2 * (192 + 128) * 144, &args) })?;
             println!("  {name:<24} {:>8.3} ms {:>6.1} T/s", ms, (total * rows * width) as f64 / ms as f64 / 1e9);
+        }
+    }
+    Ok(())
+}
+
+/// kernels/few.rs against tile.rs, with as many tokens as a short prompt has. Results must be the same to the bit.
+fn few(gpu: &Gpu) -> Result<()> {
+    let module = gpu.module(PTX, Some(168))?;
+    let mut x = 1u32;
+    let mut noise = |n: usize| -> Vec<u32> {
+        (0..n).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x }).collect()
+    };
+    let weights = gpu.upload(&noise(512 << 20 >> 2))?;
+    let small = gpu.upload(&vec![0x1400_1400u32; 32 << 20 >> 2])?;
+    let input = gpu.upload(&noise(64 << 20 >> 2).iter().map(|v| v & 0x3fff_3fff).collect::<Vec<_>>())?;
+    let y = gpu.alloc(256 << 20)?;
+    for (what, bits, width, rows, matrices, tokens) in [
+        ("experts 2048 -> 1024", 4, 2048usize, 1024usize, 256usize, &[8usize, 32][..]),
+        ("experts 2048 -> 1024", 5, 2048, 1024, 256, &[1, 4, 8, 16, 17, 32]),
+        ("experts 512 -> 2048", 5, 512, 2048, 256, &[4, 8, 16, 32]),
+        ("experts 512 -> 2048", 6, 512, 2048, 256, &[1, 8, 17, 32]),
+        ("router 2048 -> 384", 16, 2048, 384, 1, &[128, 256, 512, 1536]),
+        ("n-gram 2048 -> 10240", 16, 2048, 10240, 1, &[128, 256]),
+        ("mix down 8192 -> 256", 8, 8192, 256, 1, &[128, 256, 512, 1536, 7680]),
+        ("mixer in 2048 -> 12288", 8, 2048, 12288, 1, &[128, 256, 512]),
+        ("mixer out 4096 -> 2048", 8, 4096, 2048, 1, &[128, 256, 512, 1536]),
+        ("mix up 256 -> 8192", 8, 256, 8192, 1, &[128, 256, 512]),
+        ("shared down 512 -> 2048", 8, 512, 2048, 1, &[128, 256, 512]),
+    ] {
+        for &tokens in tokens {
+            let total = matrices * tokens;
+            let most = (64 << 20) / width / 2;
+            let index = gpu.upload(&(0..total).map(|i| (if matrices > 1 { i * 577 % 512 } else { i } % most) as u32).collect::<Vec<_>>())?;
+            println!("{what}, {tokens} tokens each");
+            let mut want: Vec<u32> = vec![];
+            let mut all = vec![(format!("tile_{bits}"), 192, 384, 2 * (192 + 128) * 144)];
+            if matrices == 1 {
+                all.extend([96, 48].map(|step| (format!("tile_{bits}"), step, 384, 2 * (192 + 128) * 144)));
+            }
+            let shared = |tokens: usize| 2 * (tokens + 128) * 144;
+            if matrices == 1 {
+                all.extend([16, 32].map(|n| (format!("few_{bits}_{n}"), n, 256, shared(n))));
+            } else if tokens <= 32 {
+                all.push((format!("few_{bits}_long"), 32, 384, shared(32)));
+                all.push((format!("few_{bits}"), 32, 256, shared(32)));
+            }
+            for (name, step, threads, shared) in all {
+                let tasks: Vec<u32> = (0..matrices)
+                    .flat_map(|e| (0..tokens).step_by(step).flat_map(move |f| [e as u32, (e * tokens + f) as u32, (tokens - f).min(step) as u32]))
+                    .collect();
+                let blocks = tasks.len() / 3 * rows / 128;
+                let tasks = gpu.upload(&tasks)?;
+                let kernel = module.kernel(&name)?;
+                // any bits are Q8 weights, but not all are good f16
+                let from = if bits == 16 { &input } else { &weights };
+                let args = [from.ptr, weights.ptr, small.ptr, small.ptr, width as u64, rows as u64, tasks.ptr, index.ptr, input.ptr, width as u64, y.ptr];
+                // SAFETY: tile.rs's parameters, and y has room for 512 tokens of 12288 rows and more of fewer
+                let run = || unsafe { kernel.launch(blocks, (threads as u32, 1), shared, &args) };
+                // the times jump, so many of them
+                let ms = best(gpu, run)?.min(best(gpu, run)?).min(best(gpu, run)?).min(best(gpu, run)?);
+                let got: Vec<u32> = y.read_f32(total * rows)?.iter().map(|v| v.to_bits()).collect();
+                if want.is_empty() {
+                    want = got.clone();
+                }
+                let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                y.write(0, &vec![0x7fc0_1234u32; total * rows])?;
+                println!("  {name:<16} {step:>4} a block {blocks:>5} blocks {ms:>8.3} ms  {wrong} differ");
+            }
         }
     }
     Ok(())

@@ -26,7 +26,7 @@ pub struct Matrices {
 
 /// 32 weights as loaded.
 #[derive(Clone, Copy)]
-struct Raw {
+pub(crate) struct Raw {
     low: [u32; 8],
     /// the second half of f16 weights
     more: [u32; 8],
@@ -34,10 +34,10 @@ struct Raw {
     scale: u32,
     top: u32,
 }
-const NONE: Raw = Raw { low: [0; 8], more: [0; 8], high: [0; 2], scale: 0, top: 0 };
+pub(crate) const NONE: Raw = Raw { low: [0; 8], more: [0; 8], high: [0; 2], scale: 0, top: 0 };
 
 #[inline(always)]
-unsafe fn load<const BITS: usize>(w: Matrices, group: usize) -> Raw {
+pub(crate) unsafe fn load<const BITS: usize>(w: Matrices, group: usize) -> Raw {
     unsafe {
         let mut r = NONE;
         if BITS == 16 {
@@ -89,7 +89,7 @@ fn twice(v: f32) -> u32 {
 
 /// 16 bytes to shared memory, SIZE at once.
 #[inline(always)]
-unsafe fn store<const SIZE: usize>(to: usize, v: [u32; 4]) {
+pub(crate) unsafe fn store<const SIZE: usize>(to: usize, v: [u32; 4]) {
     unsafe {
         match SIZE {
             4 => {
@@ -109,7 +109,7 @@ unsafe fn store<const SIZE: usize>(to: usize, v: [u32; 4]) {
 
 /// 32 weights as f16, to shared memory.
 #[inline(always)]
-unsafe fn unpack<const BITS: usize, const STORE: usize>(r: Raw, to: usize) {
+pub(crate) unsafe fn unpack<const BITS: usize, const STORE: usize>(r: Raw, to: usize) {
     unsafe {
         if BITS == 16 {
             put4(to, [r.low[0], r.low[1], r.low[2], r.low[3]]);
@@ -264,13 +264,13 @@ pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FU
             if full {
                 let mut k = 0;
                 while USE && k < K / 16 {
-                    round::<AP, BP, false>(at + k * 32, tokens, down, part_rows, mine, &mut sums);
+                    tile_round::<AP, BP, false, INPUTS>(at + k * 32, tokens, down, part_rows, mine, &mut sums);
                     k += 1;
                 }
             } else {
                 let mut k = 0;
                 while USE && k < K / 16 {
-                    round::<AP, BP, true>(at + k * 32, tokens, down, part_rows, mine, &mut sums);
+                    tile_round::<AP, BP, true, INPUTS>(at + k * 32, tokens, down, part_rows, mine, &mut sums);
                     k += 1;
                 }
             }
@@ -314,7 +314,7 @@ pub unsafe fn tile<const BITS: usize, const AP: usize, const BP: usize, const FU
 
 /// 16 of a stage's values, for all pieces of a warp.
 #[inline(always)]
-unsafe fn round<const AP: usize, const BP: usize, const TEST: bool>(
+pub(crate) unsafe fn tile_round<const AP: usize, const BP: usize, const TEST: bool, const INPUTS: usize>(
     at: usize, tokens: usize, down: usize, rows: usize, mine: usize, sums: &mut [[[f32; 8]; BP]; AP],
 ) {
     unsafe {

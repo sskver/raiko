@@ -26,8 +26,17 @@ const ALONE: usize = 64;
 /// Results that the GPU blocks of one group leave, one for a head and share.
 const PARTS: usize = NQH * if ATTEND * PAIR_SHARES > ALONE * SHARES { ATTEND * PAIR_SHARES } else { ALONE * SHARES };
 
+/// Shared memory of a block of kernels/few.rs that takes `tokens`.
+const fn few_shared(tokens: usize) -> usize {
+    2 * (tokens + TILE_ROWS) * TILE_PITCH
+}
+
 pub struct Kernels {
     tile: [Kernel; 6],
+    /// experts with few tokens, for 4, 5 and 6 bits: `gate` and `up`, then `down`
+    few: [[Kernel; 3]; 2],
+    /// dense matrices for FEW and FEW / 2 tokens a block: Q8, then f16
+    thin: [[Kernel; 2]; 2],
     start: Kernel,
     streams: Kernel,
     low: Kernel,
@@ -76,6 +85,7 @@ pub struct Work {
     place: Buffer,
     /// 0, 1, 2, ..: the tokens in their own order
     order: Buffer,
+    /// all tokens of the pass, cut for TILE, FEW and FEW / 2 tokens a block, one list after the other
     all: Buffer,
     index: Buffer,
     tasks: Buffer,
@@ -97,6 +107,8 @@ impl Kernels {
         let k = |name: &str| large.kernel(name);
         let kernels = Self {
             tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?],
+            few: [[tiles.kernel("few_4_long")?, tiles.kernel("few_5_long")?, tiles.kernel("few_6_long")?], [tiles.kernel("few_4")?, tiles.kernel("few_5")?, tiles.kernel("few_6")?]],
+            thin: [[tiles.kernel("few_8_32")?, tiles.kernel("few_8_16")?], [tiles.kernel("few_16_32")?, tiles.kernel("few_16_16")?]],
             start: k("read_start")?,
             streams: k("read_streams")?,
             low: k("read_low")?,
@@ -165,22 +177,41 @@ impl Work {
 }
 
 /// `count` tokens from `first` on through one matrix, for kernels/tile.rs.
-fn tasks(matrix: usize, first: usize, count: usize) -> impl Iterator<Item = u32> {
-    (0..count).step_by(TILE).flat_map(move |i| [matrix as u32, (first + i) as u32, (count - i).min(TILE) as u32])
+fn tasks(matrix: usize, first: usize, count: usize, most: usize) -> impl Iterator<Item = [u32; 3]> {
+    (0..count).step_by(most).map(move |i| [matrix as u32, (first + i) as u32, (count - i).min(most) as u32])
 }
 
-/// Sorts picks by expert. Gives each sorted pick's token; the tasks; and for each token its rows in that order, with
-/// their ranks, the shared expert's last.
-fn group(ids: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+/// `Work::all` for a pass of t tokens.
+fn cuts(t: usize) -> Vec<[u32; 3]> {
+    [TILE, FEW, FEW / 2].into_iter().flat_map(|most| tasks(0, 0, t, most)).collect()
+}
+
+/// Which of the lists of `cuts` a dense matrix with so many rows is done soonest with. From `raiko lab -k few`: what
+/// blocks for fewer tokens take of the time of a block of kernels/tile.rs, if there are fewer than the GPU has cores, and
+/// if there are many.
+fn best_cut(t: usize, rows: usize) -> usize {
+    const CORES: usize = 80;
+    let blocks = |most: usize| t.div_ceil(most) * rows / TILE_ROWS;
+    let whole = 100 * blocks(TILE).div_ceil(CORES);
+    let few = (blocks(FEW) / 2).max(40);
+    let fewer = (blocks(FEW / 2) * 35 / 100).max(25);
+    if whole <= few.min(fewer) { 0 } else if few <= fewer { 1 } else { 2 }
+}
+
+/// Sorts picks by expert. Gives each sorted pick's token; the tasks, and how many of them, the first, are for
+/// kernels/few.rs; and for each token its rows in that order, with their ranks, the shared expert's last.
+fn group(ids: &[u32]) -> (Vec<u32>, Vec<[u32; 3]>, usize, Vec<u32>) {
     let mut count = [0; NEXP];
     ids.iter().for_each(|&e| count[e as usize] += 1);
     let (mut first, mut all) = ([0; NEXP], vec![]);
     let mut sum = 0;
     for e in 0..NEXP {
         first[e] = sum;
-        all.extend(tasks(e, sum, count[e]));
+        all.extend(tasks(e, sum, count[e], TILE));
         sum += count[e];
     }
+    let few = all.iter().filter(|t| t[2] as usize <= FEW).count();
+    all.sort_by_key(|t| t[2] as usize > FEW);
     let (mut index, mut place) = (vec![0; ids.len()], Vec::with_capacity(ids.len() / TOPK * PICKS * 2));
     for (token, picks) in ids.chunks_exact(TOPK).enumerate() {
         let mut ranks: [usize; TOPK] = std::array::from_fn(|r| r);
@@ -193,11 +224,11 @@ fn group(ids: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         }
         place.extend([(ids.len() + token) as u32, TOPK as u32]);
     }
-    (index, all, place)
+    (index, all, few, place)
 }
 
-/// Fewer tokens than this are read sooner in short passes: a long one takes 100 ms even for a few.
-const SHORT: usize = 104;
+/// Fewer tokens than this are read sooner in short passes: a long one takes 50 ms even for a few.
+const SHORT: usize = 48;
 
 /// How many of `left` tokens the next long pass takes; 0 if it is not worth one.
 pub fn pass(left: usize, most: usize) -> usize {
@@ -208,18 +239,45 @@ pub fn pass(left: usize, most: usize) -> usize {
 }
 
 impl Engine<'_> {
-    /// x is f16, y f32 (f16 with Q8_TO_HALF).
+    /// All `t` tokens through a matrix. x is f16, y f32 (f16 with Q8_TO_HALF).
     #[allow(clippy::too_many_arguments)]
-    fn tile(&self, w: &[u64; 4], bits: usize, width: usize, rows: usize, tasks: (&Buffer, usize), index: &Buffer, x: u64, y: u64) -> Result<()> {
-        let k = &self.long.0.tile[match bits { 8 => 3, 16 => 4, Q8_TO_HALF => 5, b => b - 4 }];
-        let args = [w[0], w[1], w[2], w[3], width as u64, rows as u64, tasks.0.ptr, index.ptr, x, width as u64, y];
-        // SAFETY: tile.rs's parameters
-        unsafe { k.launch(tasks.1 * rows / TILE_ROWS, (384, 1), TILE_SHARED, &args) }
+    fn tile(&self, w: [&Buffer; 2], bits: usize, width: usize, rows: usize, t: usize, x: u64, y: u64) -> Result<()> {
+        let (k, s) = &self.long;
+        let cut = if bits == Q8_TO_HALF { 0 } else { best_cut(t, rows) };
+        let (kernel, most) = match (cut, bits) {
+            (0, 8) => (&k.tile[3], TILE),
+            (0, 16) => (&k.tile[4], TILE),
+            (0, _) => (&k.tile[5], TILE),
+            (cut, bits) => (&k.thin[(bits == 16) as usize][cut - 1], FEW / cut),
+        };
+        let before: usize = [TILE, FEW][..cut].iter().map(|&most| t.div_ceil(most)).sum();
+        let args = [w[0].ptr, 0, w[1].ptr, 0, width as u64, rows as u64, s.all.ptr + (before * 12) as u64, s.order.ptr, x, width as u64, y];
+        let (threads, shared) = if cut == 0 { (384, TILE_SHARED) } else { (256, few_shared(most)) };
+        // SAFETY: the parameters of tile.rs and few.rs
+        unsafe { kernel.launch(t.div_ceil(most) * rows / TILE_ROWS, (threads, 1), shared, &args) }
     }
-    /// All `t` tokens through a Q8 matrix.
+    /// The same through a Q8 matrix.
     fn dense(&self, w: &[Buffer; 2], width: usize, rows: usize, t: usize, x: &Buffer, y: &Buffer) -> Result<()> {
-        let w8 = &self.long.1;
-        self.tile(&[w[0].ptr, 0, w[1].ptr, 0], 8, width, rows, (&w8.all, t.div_ceil(TILE)), &w8.order, x.ptr, y.ptr)
+        self.tile([&w[0], &w[1]], 8, width, rows, t, x.ptr, y.ptr)
+    }
+    /// The picks of `group` through their experts. `down` has short rows.
+    fn picked(&self, w: &([Buffer; 4], usize), width: usize, rows: usize, tasks: [usize; 2], index: &Buffer, x: &Buffer, y: &Buffer) -> Result<()> {
+        let (k, s) = &self.long;
+        let ([a, b, c, d], bits) = w;
+        let [few, all] = tasks;
+        let (short, bits) = ((width < rows) as usize, bits - 4);
+        let small = if short == 0 { 384 } else { 256 };
+        for (kernel, first, count, threads, shared) in [
+            (&k.few[short][bits], 0, few, small, few_shared(FEW)),
+            (&k.tile[bits], few, all - few, 384, TILE_SHARED),
+        ] {
+            if count > 0 {
+                let args = [a.ptr, b.ptr, c.ptr, d.ptr, width as u64, rows as u64, s.tasks.ptr + (first * 12) as u64, index.ptr, x.ptr, width as u64, y.ptr];
+                // SAFETY: the parameters of tile.rs and few.rs
+                unsafe { kernel.launch(count * rows / TILE_ROWS, (threads, 1), shared, &args)? };
+            }
+        }
+        Ok(())
     }
 
     fn read_mix(&self, t: usize, w: &Mix, write: bool) -> Result<()> {
@@ -229,10 +287,10 @@ impl Engine<'_> {
         unsafe {
             k.streams.launch(t * HC, (256, 1), 32 * (1 + HC), &[s.r.ptr, s.last.ptr, s.inject.ptr, norm.ptr, s.n.ptr, write as u64, four.ptr, s.gates.ptr])?;
             self.lap("mix streams")?;
-            self.tile(&[dq.ptr, 0, ds.ptr, 0], 8, D, LR, (&s.all, t.div_ceil(TILE)), &s.order, s.n.ptr, s.low.ptr)?;
+            self.tile([dq, ds], 8, D, LR, t, s.n.ptr, s.low.ptr)?;
             self.lap("mix down")?;
             k.low.launch(t, (256, 1), 0, &[&s.low, &s.h, &s.inject, &s.gates].map(|b| b.ptr))?;
-            self.tile(&[uq.ptr, 0, us.ptr, 0], Q8_TO_HALF, LR, D, (&s.all, t.div_ceil(TILE)), &s.order, s.h.ptr, s.rows.ptr)?;
+            self.tile([uq, us], Q8_TO_HALF, LR, D, t, s.h.ptr, s.rows.ptr)?;
             self.lap("mix up")?;
             k.mixed.launch(t * 8, (256, 1), 0, &[&s.n, &s.rows, &s.x, &s.half_x].map(|b| b.ptr))?;
         }
@@ -249,7 +307,7 @@ impl Engine<'_> {
                 self.dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("recurrent in")?;
                 let [gq, gs, conv, a, dt, norm] = rest;
-                self.tile(&[gq.ptr, 0, gs.ptr, 0], 8, N, GATE_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.low.ptr)?;
+                self.tile([gq, gs], 8, N, GATE_ROWS, t, s.half_x.ptr, s.low.ptr)?;
                 // `made` is free until the experts
                 s.old.copy(0, history, history.bytes)?;
                 let mut prepare = [&s.rows, &s.low, conv, a, dt, history, &s.old, &s.made].map(|b| b.ptr).to_vec();
@@ -291,7 +349,7 @@ impl Engine<'_> {
                 let [qn, kn, iqn, ikn] = norms;
                 // SAFETY: the parameters of dense.rs and attention.rs
                 unsafe {
-                    self.tile(&[index_long.ptr, 0, 0, 0], 16, N, INDEX_ROWS, (&s.all, t.div_ceil(TILE)), &s.order, s.half_x.ptr, s.index_rows.ptr)?;
+                    self.tile([index_long, index_long], 16, N, INDEX_ROWS, t, s.half_x.ptr, s.index_rows.ptr)?;
                     let [own, ring, base] = self.home(attention(l));
                     for first in (0..t).step_by(RINGED) {
                         let count = RINGED.min(t - first);
@@ -309,7 +367,7 @@ impl Engine<'_> {
                             b.move_up((t - left) * row * 4, left * row * 4)?;
                         }
                         (pos, t) = (pos + t - left, left);
-                        s.all.write(0, &tasks(0, 0, t).collect::<Vec<_>>())?;
+                        s.all.write(0, &cuts(t))?;
                     }
                     self.lap("attention prepare")?;
                     let most = self.far.as_ref().filter(|f| f.full()).map_or(ATTEND, Far::group);
@@ -376,8 +434,7 @@ impl Engine<'_> {
         let (k, s) = &self.long;
         // SAFETY: the parameters of dense.rs and experts.rs
         unsafe {
-            let all = (&s.all, t.div_ceil(TILE));
-            self.tile(&[l.router_long.ptr, 0, 0, 0], 16, N, ROUTER_ROWS, all, &s.order, s.half_x.ptr, s.rows.ptr)?;
+            self.tile([&l.router_long, &l.router_long], 16, N, ROUTER_ROWS, t, s.half_x.ptr, s.rows.ptr)?;
             k.pick.launch(t.div_ceil(8), (256, 1), 0, &[s.rows.ptr, ROUTER_ROWS as u64, s.ids.ptr, s.weight.ptr, t as u64])?;
             self.lap("route")?;
         }
@@ -390,22 +447,20 @@ impl Engine<'_> {
         // SAFETY: the parameters of read.rs
         unsafe {
             k.gate.launch(t * 2, (256, 1), 0, &[s.rows.ptr, shared(&s.h, FF * 2)])?;
-            let all = (&s.all, t.div_ceil(TILE));
-            self.tile(&[q.ptr, 0, d.ptr, 0], 8, FF, N, all, &s.order, shared(&s.h, FF * 2), shared(&s.made, N * 4))?;
+            self.tile([q, d], 8, FF, N, t, shared(&s.h, FF * 2), shared(&s.made, N * 4))?;
         }
-        let (index, tasks, place) = group(ids.wait()?);
+        let (index, tasks, few, place) = group(ids.wait()?);
         s.index.write(0, &index)?;
         s.tasks.write(0, &tasks)?;
         s.place.write(0, &place)?;
         self.lap("group, shared expert")?;
-        let tasks = (&s.tasks, tasks.len() / 3);
-        let ptr = |w: &[Buffer; 4]| [w[0].ptr, w[1].ptr, w[2].ptr, w[3].ptr];
+        let tasks = [few, tasks.len()];
         // SAFETY: the parameters of read.rs
         unsafe {
-            self.tile(&ptr(&l.gate_up.0), l.gate_up.1, N, 2 * FF, tasks, &s.index, s.half_x.ptr, s.made.ptr)?;
+            self.picked(&l.gate_up, N, 2 * FF, tasks, &s.index, &s.half_x, &s.made)?;
             self.lap("gate/up")?;
             k.gate.launch(t * TOPK * 2, (256, 1), 0, &[s.made.ptr, s.h.ptr])?;
-            self.tile(&ptr(&l.down.0), l.down.1, FF, N, tasks, &s.order, s.h.ptr, s.made.ptr)?;
+            self.picked(&l.down, FF, N, tasks, &s.order, &s.h, &s.made)?;
             self.lap("down")?;
             k.sum.launch(t * 8, (256, 1), 0, &[&s.made, &s.place, &s.weight, &s.last].map(|b| b.ptr))
         }
@@ -441,7 +496,7 @@ impl Engine<'_> {
         };
         self.lap("embed")?;
         embeds.load(&s.embed)?;
-        s.all.write(0, &tasks(0, 0, t).collect::<Vec<_>>())?;
+        s.all.write(0, &cuts(t))?;
         // SAFETY: the parameters of read.rs, dense.rs and ngram.rs
         unsafe {
             k.start.launch(t * 8, (256, 1), 0, &[s.embed.ptr, s.r.ptr])?;
@@ -460,8 +515,7 @@ impl Engine<'_> {
                         words.load(&s.embed)?;
                     }
                     let [kn, qn, cn] = &n.norms;
-                    let all = (&s.all, t.div_ceil(TILE));
-                    self.tile(&[n.input_long.ptr, 0, 0, 0], 16, N, NGRAM_ROWS, all, &s.order, s.embed.ptr, s.rows.ptr)?;
+                    self.tile([&n.input_long, &n.input_long], 16, N, NGRAM_ROWS, t, s.embed.ptr, s.rows.ptr)?;
                     self.lap("n-gram")?;
                     for first in (0..t).step_by(RINGED) {
                         let (count, pos) = (RINGED.min(t - first), (self.tokens.len() + first) as u64);
@@ -490,9 +544,9 @@ impl Engine<'_> {
             see("final", self.layers.len(), &s.x, t)?;
             let [q, d] = &self.head.1;
             // the last token's logits
-            s.tasks.write(0, &[0u32, 0, 1])?;
+            s.all.write(0, &cuts(1))?;
             let x = s.half_x.ptr + ((t - 1) * N * 2) as u64;
-            self.tile(&[q.ptr, 0, d.ptr, 0], 8, N, VOCAB, (&s.tasks, 1), &s.order, x, self.w.out.ptr)?;
+            self.tile([q, d], 8, N, VOCAB, 1, x, self.w.out.ptr)?;
             self.whole.set(true);
         }
         self.gpu.sync()?;

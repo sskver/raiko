@@ -103,6 +103,8 @@ pub const TILE_VALUES: usize = 64;
 pub const TILE_PITCH: usize = (TILE_VALUES + 8) * 2;
 pub const TILE_STAGE: usize = (TILE + TILE_ROWS) * TILE_PITCH;
 pub const TILE_GAIN: f32 = 64.0;
+/// The most tokens of a block of kernels/few.rs.
+pub const FEW: usize = 32;
 /// Rows of beta and alpha, and of the router, with the empty ones that fill the tile.
 pub const GATE_ROWS: usize = (2 * NVH).next_multiple_of(TILE_ROWS);
 pub const ROUTER_ROWS: usize = (NEXP + 1).next_multiple_of(TILE_ROWS);

@@ -9,6 +9,7 @@ mod chunks;
 mod dense;
 mod dspine;
 mod experts;
+mod few;
 #[cfg(lab)]
 mod lab;
 mod mix;
