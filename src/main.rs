@@ -94,9 +94,9 @@ raiko work MODEL IDS:IDS -d DRAFTER [-n TOKENS]
                                       are, and where the time goes
 raiko heads MODEL TEXTS -d DRAFTER [-n LAST]
                                         does the 4-bit head find the same best tokens as the whole one?
-raiko far MODEL IDS [-d DRAFTER] [-t SLOTS,RING,TOKENS]
+raiko far MODEL IDS [-d DRAFTER] [-t SLOTS,RING,TOKENS | 0,RING]
                                       are old keys and values in RAM the same as on the card? With numbers: for reading IDS,
-                                      whole layers in passes from TOKENS on
+                                      whole layers in passes from TOKENS on. 0: only says how many slots have room
 raiko logits MODEL TEXTS --truth FILE [-n LAST]
                                       what comes after each token of texts, all of it, to FILE.0 ..
 raiko live MODEL IDS -d DRAFTER       what DSpine 2 is told after wrong drafts, against a run without any
@@ -166,6 +166,9 @@ fn main() -> Result<()> {
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, context, keep, most)?;
+            if (cmd, sizes.first()) != ("far", Some(&0)) {
+                e.use_card()?;
+            }
             e.laps = profile.then(Default::default);
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
@@ -213,6 +216,9 @@ fn main() -> Result<()> {
                 return check::judge(&mut e, &m, ids, known);
             }
             if cmd == "far" {
+                if let [0, ring] = sizes[..] {
+                    return check::slots(&mut e, ring);
+                }
                 if let [slots @ (1024..), ring, whole_from] = sizes[..] {
                     return check::far_read(&mut e, spine.as_ref(), &prompts[0], usize::MAX, slots, ring, whole_from);
                 }
@@ -304,6 +310,7 @@ fn main() -> Result<()> {
             let start = Instant::now();
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
+            e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             if let Some(cache) = &mut cache {
@@ -343,6 +350,7 @@ fn main() -> Result<()> {
             let m = Model::open(path)?;
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST)?;
+            e.use_card()?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             check::all(&mut e, &m, known, spine.as_ref())
         }
@@ -354,7 +362,8 @@ fn main() -> Result<()> {
             drop(slow);
             println!("the same on the GPU");
             let gpu = Gpu::open(0)?;
-            let e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST)?;
+            let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST)?;
+            e.use_card()?;
             let spine = spine::Spine::new(&gpu, &file, &m, false)?;
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
             cases.iter().try_for_each(|case| {

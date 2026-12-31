@@ -1025,7 +1025,7 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
             println!("{slots} slots, a ring of {ring}: {passes} passes, all the same; {:.1} blocks fetched a pass and layer, {by_drafter} for {asked} rounds of drafts", far.fetched()? as f64 / passes as f64 / 10.0);
             ensure!(by_drafter == 0, "the drafter wants blocks that the model has not just used");
         }
-        e.leave_ram();
+        e.use_card()?;
     }
     e.reset()
 }
@@ -1053,6 +1053,21 @@ pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<(
         let same = first.get_or_insert_with(|| seen.clone()).iter().zip(&seen).take_while(|(a, b)| a == b).count();
         ensure!(same == seen.len(), "run {run}: result {same} of {} is another", seen.len());
     }
+    Ok(())
+}
+
+/// Takes all of the card that is left for slots.
+pub fn slots(e: &mut Engine, ring: usize) -> Result<()> {
+    const SPARE: usize = 300 << 20;
+    // what the card held for all blocks has to go first
+    let shelf = Cache::new(&e.gpu, Place::Ram, usize::MAX).shelf(e);
+    e.use_ram(2 * e.keep, ring, shelf.clone())?;
+    let Some(slots) = e.slots_left(ring, SPARE)? else {
+        println!("room for {} tokens: all of it on the card", e.context);
+        return Ok(());
+    };
+    e.use_ram(slots, ring, shelf)?;
+    println!("room for {} tokens: {slots} slots a layer and a ring of {ring}, {} MB of the card are free", e.context, e.gpu.free()? >> 20);
     Ok(())
 }
 
@@ -1093,7 +1108,7 @@ pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usi
         } else {
             println!("all on the card: {} tokens read in {time:.2} s", prompt.len());
         }
-        e.leave_ram();
+        e.use_card()?;
         if with {
             let same = first.iter().zip(&seen).take_while(|(a, b)| a == b).count();
             ensure!(same == first.len(), "result {same} of {} is another", first.len());

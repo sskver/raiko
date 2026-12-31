@@ -38,6 +38,7 @@ driver! {
     cuCtxSynchronize();
     cuMemAlloc_v2(*mut u64, usize);
     cuMemFree_v2(u64);
+    cuMemGetInfo_v2(*mut usize, *mut usize);
     cuMemcpyHtoD_v2(u64, *const c_void, usize);
     cuMemsetD8_v2(u64, u8, usize);
     cuMemcpyDtoD_v2(u64, u64, usize);
@@ -333,6 +334,13 @@ impl Gpu {
         Ok(Event(self, e))
     }
 
+    /// Bytes of its memory that nobody has.
+    pub fn free(&self) -> Result<usize> {
+        let (d, mut free, mut all) = (&self.0.driver, 0, 0);
+        // SAFETY: two numbers to write to
+        d.check(unsafe { (d.cuMemGetInfo_v2)(&mut free, &mut all) }, "asking for free memory")?;
+        Ok(free)
+    }
     pub fn side(&self) -> Result<Side> {
         // the kernels' queue is CUDA's oldest, which waits for all others unless they say so
         const NON_BLOCKING: c_uint = 1;

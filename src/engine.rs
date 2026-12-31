@@ -11,7 +11,7 @@ use crate::gguf::Tensor;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::dspine::{READS, STATES, TAPS};
 use crate::cache::Shelf;
-use crate::far::Far;
+use crate::far::{EACH, Far};
 use crate::model::*;
 use crate::read;
 use crate::pack::{Planes, planes, split_q8, to_bf16};
@@ -179,7 +179,7 @@ pub struct Engine<'a> {
     pub chunks: bool,
     /// what DSpine 2 wants to know of the last tokens, if it is there
     pub notes: Option<Notes>,
-    /// the keys of all attention layers, then their values
+    /// the keys of all attention layers, then their values. None before `use_card` or `use_ram`
     kv: Rc<Buffer>,
     /// old keys and values in RAM, if the context may get longer than the card has room for
     pub far: Option<Far>,
@@ -520,11 +520,9 @@ impl<'a> Engine<'a> {
             likely: [floats(CANDIDATES)?, floats(CANDIDATES)?, floats(1)?],
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
-        let attentions = layers.iter().filter(|l: &&Layer| matches!(l.mixer, Mixer::Attention { .. })).count();
-        let kv = gpu.zeros(attentions * context * NKV * HD * 4)?.into();
-        let mut e = Self { kv, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None };
-        e.lay_out(context / POOL);
-        Ok(e)
+        // `lay_out` gives it memory
+        let kv = gpu.alloc(4)?.into();
+        Ok(Self { kv, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -608,33 +606,54 @@ impl<'a> Engine<'a> {
         ensure!(self.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
         let module = self.gpu.module(PTX, Some(64))?;
         self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), [self.context, self.keep, slots, ring], shelf)?);
-        self.lay_out(slots);
-        Ok(())
+        self.lay_out(slots, ring)
     }
     /// slots.rs's `own`, `ring` and `base` for an attention layer: without RAM each block has the place of its own number.
     pub fn home(&self, l: usize) -> [u64; 3] {
         self.far.as_ref().map_or([(self.context / POOL) as u64, 1, 0], |f| f.home(l))
     }
     /// Gives each attention layer its part of the memory for keys and values: first the slots of all, then their rings.
-    fn lay_out(&mut self, slots: usize) {
-        let half = self.kv.bytes / 2;
+    fn lay_out(&mut self, slots: usize, ring: usize) -> Result<()> {
+        const BLOCK: usize = POOL * NKV * HD * 2;
+        let half = self.attentions().len() * (slots + ring) * BLOCK;
+        if self.kv.bytes != 2 * half {
+            // the old one has to go first, and that is when nobody has a part of it
+            self.kv = self.gpu.alloc(4)?.into();
+            for l in &mut self.layers {
+                if let Mixer::Attention { k, v, .. } = &mut l.mixer {
+                    [*k, *v] = [0; 2].map(|at| Buffer::part(&self.kv, at, 4));
+                }
+            }
+            self.kv = self.gpu.zeros(2 * half)?.into();
+        }
         let mut a = 0;
         for l in &mut self.layers {
             if let Mixer::Attention { k, v, .. } = &mut l.mixer {
-                let at = a * slots * POOL * NKV * HD * 2;
+                let at = a * slots * BLOCK;
                 [*k, *v] = [at, half + at].map(|from| Buffer::part(&self.kv, from, half - at));
                 a += 1;
             }
         }
+        Ok(())
     }
     /// Keys and values of each attention layer.
     pub fn attentions(&self) -> Vec<[&Buffer; 2]> {
         self.layers.iter().filter_map(|l| if let Mixer::Attention { k, v, .. } = &l.mixer { Some([k, v]) } else { None }).collect()
     }
-    /// All of it on the card again. To be called with no tokens in it.
-    pub fn leave_ram(&mut self) {
+    /// All of it stays on the card. To be called with no tokens in it.
+    pub fn use_card(&mut self) -> Result<()> {
         self.far = None;
-        self.lay_out(self.context / POOL);
+        self.lay_out(self.context / POOL, 0)
+    }
+    /// How many slots a layer can have beside a ring of `ring` blocks if `spare` bytes of the card stay free, for `use_ram`. None if all
+    /// blocks have room, for `use_card`. To be called once all else is on the card.
+    pub fn slots_left(&self, ring: usize, spare: usize) -> Result<Option<usize>> {
+        // what keys and values have now is given back first
+        let blocks = (self.gpu.free()? + self.kv.bytes).saturating_sub(spare) / (self.attentions().len() * POOL * NKV * HD * 4);
+        // whole chunks: then none has blocks that may be fetched beside some that are still to be saved
+        let slots = blocks.saturating_sub(ring) / EACH * EACH;
+        ensure!(slots >= 2 * self.keep, "room for {blocks} blocks a layer, and the ring alone takes {ring}");
+        Ok((blocks < self.context / POOL).then_some(slots))
     }
     /// What has to be done before a pass writes `t` tokens.
     pub fn make_room(&mut self, t: usize) -> Result<()> {

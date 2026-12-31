@@ -14,7 +14,7 @@ use crate::shape::{HD, IXD, NKV, POOL, WIDE};
 /// Bytes of the keys of a block, and of its values.
 const HALF: usize = POOL * NKV * HD * 2;
 /// Blocks whose rows lie together in RAM, as cache.rs has them: for each attention layer the keys, the values, the index.
-const EACH: usize = 256;
+pub const EACH: usize = 256;
 const LAYER: usize = EACH * (2 * HALF + IXD * 2);
 /// So many finished blocks go to RAM at once: one copy each would be 20 calls for every 4 tokens.
 const BATCH: usize = 64;
