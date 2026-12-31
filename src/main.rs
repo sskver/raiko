@@ -57,7 +57,7 @@ all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is; [--kv f16|int8], how keys and values are kept (f16). int8 takes half the memory and rounds
-raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv f16|int8] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
@@ -271,7 +271,7 @@ fn main() -> Result<()> {
             let (mut host, mut port, mut key, mut mock, mut context, mut kv_vram) = ("127.0.0.1", 8090u16, None, false, None, None);
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
-            let (mut stats, mut effort, mut small) = (false, "high", false);
+            let (mut stats, mut effort, mut small) = (false, "high", None);
             let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
             for o in rest.chunks(2) {
                 match o {
@@ -280,7 +280,7 @@ fn main() -> Result<()> {
                     ["--key-file", v] => key = Some(std::fs::read_to_string(v).with_context(|| v.to_string())?.trim().to_string()),
                     ["--mock", v] => mock = *v == "yes",
                     ["-c", v] => context = Some(v.parse::<usize>().context("-c")?),
-                    ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
+                    ["--kv", v @ ("auto" | "f16" | "int8")] => small = (*v != "auto").then_some(*v == "int8"),
                     ["--kv-vram", v] => kv_vram = Some(v.parse::<f64>().context("--kv-vram")?),
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
@@ -330,19 +330,26 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(gpu)?;
             let limit = m.gguf.num("qwen4exp.context_length")? as usize;
             let attentions = m.layers.iter().filter(|k| **k == model::Kind::Attention).count();
-            let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions, small).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
+            let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions, small == Some(true)).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
             ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
-            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
+            let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true)).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
             let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             // blocks of keys and values that each attention layer has on the GPU, if not all
-            let slots = match kv_vram {
-                None => e.slots_left(RING, SPARE)?,
+            let slots_of = |e: &Engine| match kv_vram {
+                None => e.slots_left(RING, SPARE),
                 Some(gb) => {
-                    let blocks = (gb * 1e9) as usize / (attentions * shape::POOL * engine::kv_row(small) * 2);
-                    (blocks < context / shape::POOL).then_some(blocks.saturating_sub(RING) / 256 * 256)
+                    let blocks = (gb * 1e9) as usize / (attentions * shape::POOL * e.kv_row() * 2);
+                    Ok((blocks < context / shape::POOL).then_some(blocks.saturating_sub(RING) / 256 * 256))
                 }
             };
+            let mut slots = slots_of(&e);
+            // f16 is exact and a little faster, but int8 is worth more than either once there is no room for all
+            if small.is_none() && !matches!(slots, Ok(None)) {
+                e.use_int8()?;
+                slots = slots_of(&e);
+            }
+            let slots = slots?;
             if let Some(slots) = slots {
                 let least = shape::WIDE * model::KEEP;
                 ensure!(slots >= least, "{slots} blocks of old keys and values on the GPU, and a pass may want {least}: a smaller context (-c), or more --kv-vram");
@@ -356,7 +363,7 @@ fn main() -> Result<()> {
             if let Some(cache) = &mut cache {
                 cache.prepare(&e, context)?;
             }
-            look::say("engine", &format!("loaded in {:.1} s, room for {context} tokens", start.elapsed().as_secs_f32()));
+            look::say("engine", &format!("loaded in {:.1} s, room for {context} tokens, keys and values in {}", start.elapsed().as_secs_f32(), if e.small { "int8" } else { "f16" }));
             if let Some(slots) = slots {
                 look::say("engine", &format!("up to {} tokens stay on the GPU, longer conversations have old keys and values in RAM", slots * shape::POOL));
             }

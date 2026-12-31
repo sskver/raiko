@@ -659,6 +659,13 @@ impl<'a> Engine<'a> {
     pub fn attentions(&self) -> Vec<[&Buffer; 2]> {
         self.layers.iter().filter_map(|l| if let Mixer::Attention { k, v, .. } = &l.mixer { Some([k, v]) } else { None }).collect()
     }
+    /// Keys and values in int8 from now on. To be called with no tokens in it, and before `use_ram` or `use_card`.
+    pub fn use_int8(&mut self) -> Result<()> {
+        ensure!(self.tokens.is_empty() && self.far.is_none(), "keys and values cannot change once there are some");
+        (self.k, self.long.0) = kernels(&self.gpu, true)?;
+        self.small = true;
+        Ok(())
+    }
     /// All of it stays on the card. To be called with no tokens in it.
     pub fn use_card(&mut self) -> Result<()> {
         self.far = None;
