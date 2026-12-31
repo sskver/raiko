@@ -99,6 +99,7 @@ raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       a cache for keys and values from RAM would have to fetch
 raiko spine MODEL DRAFTER CASES        compares the DSpine 2 drafter, on CPU and GPU, with what its authors' code makes of saved inputs
 raiko image MMPROJ CASES               compares the image part on the CPU with what its authors' code makes of saved images
+raiko pictures MODEL CASES             whole prompts with images, against the authors' code with the original weights
 raiko layers MODEL IDS [-n N] [-k BLOCKS] [-l LAYERS] [--truth FILE] [--slots N] [--from ram|file]  only with the feature flash: its
                                       layers, CPU and GPU
 raiko write MODEL IDS|text:FILE [-n N] [-k BLOCKS] [-t SIZE] [--truth FILE] [--slots N] [--from ram|file]  the same for all of it, and text
@@ -436,6 +437,13 @@ fn main() -> Result<()> {
         ["image", path, ref cases @ ..] => {
             let eye = image::Eye::open(path)?;
             cases.iter().try_for_each(|case| image::compare(&eye, case))
+        }
+        ["pictures", path, ref cases @ ..] => {
+            let m = Model::open(path)?;
+            let gpu = Gpu::open(0)?;
+            let mut e = Engine::new(gpu, &m, 8192, model::KEEP, read::MOST, false)?;
+            e.use_card()?;
+            lab::pictures::compare(&mut e, cases)
         }
         ["spine", path, file, ref cases @ ..] => {
             let m = Model::open(path)?;

@@ -500,13 +500,13 @@ impl Engine<'_> {
         let mut all = self.tokens.clone();
         let before = all.len();
         all.extend(tokens);
-        ensure!(tokens.iter().all(|&t| t < VOCAB), "a token is outside the vocabulary");
         ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        self.settle(tokens)?;
         let table = self.m.gguf.tensor("token_embd.weight")?;
         let m = self.m;
         let (mut embeds, mut words) = (self.long.1.embeds.borrow_mut(), self.long.1.words.borrow_mut());
         let (embeds, words) = (embeds.fill::<f32>(t * N)?, words.fill::<u16>(t * N)?);
-        embeds.values.par_chunks_exact_mut(N).zip(tokens).for_each(|(e, &t)| m.gguf.row(table, t, e));
+        embeds.values.par_chunks_exact_mut(N).zip(tokens).for_each(|(e, &t)| self.views.embed(m, table, t, e));
         let mut words = Some(words);
         self.broken = true;
         let (k, s) = &self.long;

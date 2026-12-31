@@ -404,7 +404,7 @@ impl<'a> Spine<'a> {
     }
 
     /// Sends what only the CPU knows, all of it before the first launch. Returns the size of the anchor's embedding.
-    fn send(&self, anchor: usize, len: usize) -> Result<f32> {
+    fn send(&self, anchor: usize, place: usize) -> Result<f32> {
         let mut raw = vec![0.0; N];
         self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, anchor, &mut raw);
         self.b["raw"].write(0, &raw)?;
@@ -413,7 +413,7 @@ impl<'a> Spine<'a> {
         let mut rope = [0f32; ROWS * NROT];
         for (r, row) in rope.chunks_exact_mut(NROT).enumerate() {
             for (i, speed) in speeds.iter().enumerate() {
-                let (sin, cos) = ((len + r) as f64 * speed).sin_cos();
+                let (sin, cos) = ((place + r) as f64 * speed).sin_cos();
                 (row[i], row[PAIRS + i]) = (cos as f32, sin as f32);
             }
         }
@@ -457,7 +457,7 @@ impl<'a> Spine<'a> {
     pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
         let (notes, len) = (e.notes.as_ref().context("nobody takes notes")?, e.tokens.len());
         ensure!(len > 0, "nothing to go on from");
-        let size = self.send(anchor, len)?;
+        let size = self.send(anchor, e.next_place()?)?;
         let mut args = vec![];
         for i in 0..=TAPS.len() {
             let (ring, at, _) = notes.row(if i < TAPS.len() { Spot::Tap(i) } else { Spot::Hidden }, len - 1);

@@ -2,11 +2,12 @@
 
 use std::cmp::Ordering;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::model::*;
 use crate::model::gguf::Tensor;
+use crate::model::image::{Site, Views, turns};
 
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -76,6 +77,9 @@ pub type From<'a> = Box<dyn Fn(usize, usize) -> Vec<f32> + 'a>;
 pub struct Reference<'a> {
     m: &'a Model,
     tokens: Vec<usize>,
+    places: Vec<Site>,
+    /// the images among the tokens
+    pub views: Views,
     streams: Vec<f32>,
     layers: Vec<State>,
     ple_hist: Vec<f32>,
@@ -106,16 +110,18 @@ impl<'a> Reference<'a> {
             Kind::Attention => State::default(),
             Kind::Recurrent => State { s: vec![0.0; NVH * HS * HS], hist: vec![0.0; 3 * NCH], ..State::default() },
         });
-        Self { m, tokens: vec![], streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, six: None, mixers_file: None, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
+        Self { m, tokens: vec![], places: vec![], views: Views::default(), streams: vec![0.0; D], layers: layers.collect(), ple_hist: vec![0.0; 9 * D], tap: None, keep: KEEP, small: false, six: None, mixers_file: None, rounds: false, only: None, from: None, noise: 0.0, random: 1 }
     }
 
     /// The logits after one more token.
     pub fn step(&mut self, token: usize) -> Result<Vec<f32>> {
-        ensure!(token < VOCAB, "token {token} is outside the vocabulary");
+        self.views.check(token)?;
+        let before = self.tokens.last().copied().zip(self.places.last().copied());
+        self.places.push(self.views.place(before, token)?);
         self.tokens.push(token);
         let g = &self.m.gguf;
         for s in self.streams.chunks_exact_mut(N) {
-            g.row(g.tensor("token_embd.weight")?, token, s);
+            self.views.embed(self.m, g.tensor("token_embd.weight")?, token, s);
         }
         for l in 0..self.m.layers.len() {
             if self.only.as_ref().is_some_and(|o| !o.contains(&l)) {
@@ -249,11 +255,12 @@ impl<'a> Reference<'a> {
     }
 
     /// RMS norm with weights, then the rotary embedding on the first NROT values.
-    fn norm_rope(&self, x: &mut [f32], w: &[f32], pos: usize) {
+    fn norm_rope(&self, x: &mut [f32], w: &[f32], place: Site) {
         let s = inv_rms(x, self.m.eps);
         x.iter_mut().zip(w).for_each(|(x, w)| *x *= s * w);
+        let turns: Vec<f32> = turns(place, self.m.rope_base).collect();
         for i in 0..NROT / 2 {
-            let (sin, cos) = (pos as f32 * self.m.rope_base.powf(-2.0 * i as f32 / NROT as f32)).sin_cos();
+            let (cos, sin) = (turns[i], turns[i + NROT / 2]);
             let (a, b) = (x[i], x[i + NROT / 2]);
             x[i] = a * cos - b * sin;
             x[i + NROT / 2] = a * sin + b * cos;
@@ -358,12 +365,13 @@ impl<'a> Reference<'a> {
     /// Gated attention over the unfinished block and the best KEEP finished blocks of POOL tokens.
     fn attention(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
         let pos = self.tokens.len() - 1;
+        let place = self.places[pos];
         let mut q = self.mixers(self.m.layer(l, "attn_q.weight")?, x);
         let mut k = self.mixers(self.m.layer(l, "attn_k.weight")?, x);
         let mut v = self.mixers(self.m.layer(l, "attn_v.weight")?, x);
         let (qn, kn) = (self.values(l, "attn_q_norm.weight")?, self.values(l, "attn_k_norm.weight")?);
-        q.chunks_exact_mut(2 * HD).for_each(|h| self.norm_rope(&mut h[..HD], &qn, pos));
-        k.chunks_exact_mut(HD).for_each(|h| self.norm_rope(h, &kn, pos));
+        q.chunks_exact_mut(2 * HD).for_each(|h| self.norm_rope(&mut h[..HD], &qn, place));
+        k.chunks_exact_mut(HD).for_each(|h| self.norm_rope(h, &kn, place));
         if self.small {
             k.chunks_exact_mut(HD).chain(v.chunks_exact_mut(HD)).for_each(rounded);
         }
@@ -384,14 +392,14 @@ impl<'a> Reference<'a> {
         if (pos + 1).is_multiple_of(POOL) {
             let last = &st.raw[(pos + 1 - POOL) * IXD..];
             let mut mean: Vec<f32> = (0..IXD).map(|i| (0..POOL).map(|j| last[j * IXD + i]).sum::<f32>() / POOL as f32).collect();
-            self.norm_rope(&mut mean, &self.values(l, "indexer.k_norm.weight")?, pos + 1 - POOL);
+            self.norm_rope(&mut mean, &self.values(l, "indexer.k_norm.weight")?, self.places[pos + 1 - POOL]);
             st.pooled.extend(mean);
         }
         let mut keep: Vec<usize> = (0..blocks).collect();
         if blocks > self.keep {
             let mut iq = self.matvec(self.m.layer(l, "indexer.q_proj.weight")?, x);
             let w = self.values(l, "indexer.q_norm.weight")?;
-            iq.chunks_exact_mut(IXD).for_each(|h| self.norm_rope(h, &w, pos));
+            iq.chunks_exact_mut(IXD).for_each(|h| self.norm_rope(h, &w, place));
             let score = |b: &[f32]| iq.chunks_exact(IXD).map(|q| dot(q, b).max(0.0)).sum();
             keep = top(&st.pooled.chunks_exact(IXD).map(score).collect::<Vec<f32>>(), self.keep);
             keep.sort_unstable();

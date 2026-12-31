@@ -1,6 +1,7 @@
 //! The model's image part: a picture becomes patches of 16x16 pixels, 27 layers look at them, and each 2x2 of them end as a
 //! token's embedding. The slow, plain version, that the GPU is checked against.
 
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_2_SQRT_PI, SQRT_2};
 use std::io::Cursor;
 
@@ -8,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use rayon::prelude::*;
 
-use crate::model::N;
+use crate::model::{Model, N, NROT, VOCAB};
 use crate::model::gguf::{Gguf, Tensor};
 use crate::model::reference::dot;
 
@@ -76,6 +77,95 @@ impl Picture {
     }
     pub fn tokens(&self) -> usize {
         self.high * self.wide / 4
+    }
+}
+
+/// The token that stands for each token of an image where the model looks at n-grams.
+pub const PAD: usize = 248056;
+/// Tokens of images have numbers of their own: this bit, the image, and which of its tokens it is. So two images are never the
+/// same text, to the cache or anyone else.
+const MARK: usize = 1 << 63;
+const INDEX: usize = MOST.ilog2() as usize;
+
+/// Token `i` of an image, that is told from others by its `name`.
+pub fn token(name: u64, i: usize) -> usize {
+    debug_assert!(i < MOST);
+    MARK | (name as usize) << INDEX & !MARK | i
+}
+/// The image's part of a token, and which of its tokens it is; nothing for text.
+fn image_of(token: usize) -> Option<(usize, usize)> {
+    (token & MARK != 0).then_some((token >> INDEX, token % MOST))
+}
+/// The token as the model's vocabulary has it.
+pub fn plain(token: usize) -> usize {
+    if image_of(token).is_some() { PAD } else { token }
+}
+
+/// Where a token is: time, row and column. All the same for text.
+pub type Site = [u32; 3];
+
+/// The cosines and then the sines that the first NROT values of a token at `place` are turned by.
+pub fn turns(place: Site, base: f32) -> impl Iterator<Item = f32> {
+    // time, row, column, and again, but the last goes by time once more
+    let axis = |i: usize| if i < NROT / 2 - 2 || i % 3 < 2 { i % 3 } else { 0 };
+    let angle = move |i: usize| place[axis(i)] as f32 * base.powf(-2.0 * i as f32 / NROT as f32);
+    (0..NROT / 2).map(move |i| angle(i).cos()).chain((0..NROT / 2).map(move |i| angle(i).sin()))
+}
+
+/// What the image part has made of an image. High and wide in tokens.
+pub struct View {
+    pub high: usize,
+    pub wide: usize,
+    /// [tokens][N]
+    pub embeds: Vec<f32>,
+}
+
+/// The images that the tokens speak of.
+#[derive(Default)]
+pub struct Views(HashMap<usize, View>);
+
+impl Views {
+    /// Takes an image, and says which tokens it is.
+    pub fn add(&mut self, name: u64, view: View) -> Result<impl Iterator<Item = usize> + use<>> {
+        let n = view.high * view.wide;
+        ensure!(n > 0 && n <= MOST && view.embeds.len() == n * N, "an image of {}x{} tokens", view.high, view.wide);
+        self.0.insert(token(name, 0) >> INDEX, view);
+        Ok((0..n).map(move |i| token(name, i)))
+    }
+    fn get(&self, image: usize) -> Result<&View> {
+        self.0.get(&image).context("a token of an unknown image")
+    }
+    /// Checks a token before a pass.
+    pub fn check(&self, token: usize) -> Result<()> {
+        match image_of(token) {
+            Some((image, i)) => ensure!(i * N < self.get(image)?.embeds.len(), "an image has no token {i}"),
+            None => ensure!(token < VOCAB, "token {token} is outside the vocabulary"),
+        }
+        Ok(())
+    }
+    /// A token's embedding. `table`: the model's, for text.
+    pub fn embed(&self, m: &Model, table: &Tensor, token: usize, out: &mut [f32]) {
+        match image_of(token).and_then(|(image, i)| self.0.get(&image)?.embeds.chunks_exact(N).nth(i)) {
+            Some(row) => out.copy_from_slice(row),
+            None => m.gguf.row(table, plain(token), out),
+        }
+    }
+    /// Where `token` is, after another one and its place.
+    pub fn place(&self, before: Option<(usize, Site)>, token: usize) -> Result<Site> {
+        let after = |(token, place): (usize, Site)| {
+            anyhow::Ok(match image_of(token) {
+                // text goes on after the longer side
+                Some((image, _)) => place[0] + self.get(image).map(|v| v.high.max(v.wide))? as u32,
+                None => place[0] + 1,
+            })
+        };
+        let Some((image, i)) = image_of(token) else { return Ok([before.map_or(Ok(0), after)?; 3]) };
+        let start = match before {
+            Some((_, place)) if i > 0 => place[0],
+            _ => before.map_or(Ok(0), after)?,
+        };
+        let wide = self.get(image)?.wide;
+        Ok([start, start + (i / wide) as u32, start + (i % wide) as u32])
     }
 }
 
@@ -421,6 +511,37 @@ mod tests {
         let p: Vec<_> = places(4, 4).collect();
         assert_eq!(p[..6], [(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3)]);
         assert_eq!(p[8], (2, 0));
+    }
+
+    #[test]
+    fn images_have_places() {
+        let mut views = Views::default();
+        let view = |high: usize, wide: usize| View { high, wide, embeds: vec![0.0; high * wide * N] };
+        let mut text = vec![1, 2];
+        text.extend(views.add(u64::MAX, view(2, 3)).unwrap());
+        text.push(3);
+        text.extend(views.add(7, view(2, 1)).unwrap());
+        text.push(4);
+        let mut places: Vec<Site> = vec![];
+        for (i, &t) in text.iter().enumerate() {
+            views.check(t).unwrap();
+            places.push(views.place(i.checked_sub(1).map(|b| (text[b], places[b])), t).unwrap());
+        }
+        let right = [[0; 3], [1; 3], [2, 2, 2], [2, 2, 3], [2, 2, 4], [2, 3, 2], [2, 3, 3], [2, 3, 4], [5; 3], [6, 6, 6], [6, 7, 6], [8; 3]];
+        assert_eq!(places, right);
+        assert_eq!(text.iter().filter(|t| plain(**t) == PAD).count(), 8);
+        assert!(views.check(token(8, 0)).is_err() && views.check(token(7, 2)).is_err() && views.check(VOCAB).is_err());
+    }
+
+    #[test]
+    fn turns_go_by_time_row_and_column() {
+        let of = |place| turns(place, 1e7).take(NROT / 2).collect::<Vec<_>>();
+        let zero = of([0; 3]);
+        let moved = [[9, 0, 0], [0, 9, 0], [0, 0, 9]].map(|p| of(p).iter().zip(&zero).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect::<Vec<_>>());
+        // the slowest turn too little to see in a cosine
+        assert_eq!(moved[0][..4], [0, 3, 6, 9]);
+        assert_eq!(moved[1][..4], [1, 4, 7, 10]);
+        assert_eq!(moved[2][..4], [2, 5, 8, 11]);
     }
 
     #[test]

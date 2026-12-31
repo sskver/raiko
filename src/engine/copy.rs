@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::engine::sample::Draft;
-use crate::shape::{MAXT, WIDE};
+use crate::shape::{MAXT, VOCAB, WIDE};
 
 /// Tokens that have to be the same before a place counts.
 const LEAST: usize = 3;
@@ -89,7 +89,8 @@ impl Copies {
 }
 
 fn copied(tokens: &[usize]) -> Vec<Draft> {
-    tokens.iter().map(|&token| Draft { token, odds: vec![(token, 1.0)], sure: 1.0 }).collect()
+    // an image cannot be written
+    tokens.iter().take_while(|t| **t < VOCAB).map(|&token| Draft { token, odds: vec![(token, 1.0)], sure: 1.0 }).collect()
 }
 
 #[cfg(test)]

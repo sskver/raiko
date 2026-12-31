@@ -135,7 +135,7 @@ impl Model {
         let offset = g.ints("qwen4exp.ple.head_offsets")?;
         let size = g.ints("qwen4exp.ple.head_vocab_sizes")?;
         let eos = g.num("qwen4exp.ple.eos_token_id")? as usize;
-        let mut back = tokens.iter().rev().copied();
+        let mut back = tokens.iter().rev().map(|t| image::plain(*t));
         let mut hash = (back.next().unwrap_or(eos) as u64).wrapping_mul(mult[0]);
         // from an end of text on back, all tokens read as end of text
         let mut back = back.take_while(|&t| t != eos).chain(std::iter::repeat(eos));

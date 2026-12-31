@@ -24,6 +24,7 @@ use crate::engine::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 use crate::model::dspine::{READS, STATES, TAPS};
 use crate::model::gguf::Tensor;
+use crate::model::image::{Site, Views, turns};
 use crate::model::pack::{Planes, planes, quantize_q6, split_q8, to_bf16};
 use crate::model::tensors::Tensors;
 
@@ -218,6 +219,11 @@ pub struct Engine<'a> {
     pub ngram: Ngram,
     pub head: (Mix, [Buffer; 2]),
     pub rope: Buffer,
+    /// the images among the tokens
+    pub views: Views,
+    /// what each row of `rope` is for now, and how many of them are right for `tokens`. Only images change them
+    places: Vec<Site>,
+    placed: usize,
     pub tokens: Vec<usize>,
     /// a pass has begun and not ended: if it failed, nobody knows what the states hold
     pub broken: bool,
@@ -585,13 +591,8 @@ impl<'a> Engine<'a> {
             load.mix(t("output_hc_norm.weight")?, t("output_hc_down.weight")?, t("output_hc_up.weight")?)?,
             load.q8(&[t("output.weight")?], 0)?,
         );
-        let rope: Vec<f32> = (0..context)
-            .flat_map(|p| {
-                let angle = move |i: usize| p as f32 * m.rope_base.powf(-2.0 * i as f32 / NROT as f32);
-                (0..NROT / 2).map(move |i| angle(i).cos()).chain((0..NROT / 2).map(move |i| angle(i).sin()))
-            })
-            .collect();
-        let rope = gpu.upload(&rope)?;
+        let places: Vec<Site> = (0..context as u32).map(|p| [p; 3]).collect();
+        let rope = gpu.upload(&places.iter().flat_map(|p| turns(*p, m.rope_base)).collect::<Vec<f32>>())?;
 
         let floats = |n: usize| gpu.zeros(n * WIDE * 4);
         let picks = TOPK + 1;
@@ -630,7 +631,7 @@ impl<'a> Engine<'a> {
         // `lay_out` gives it memory
         let kv = gpu.alloc(4)?.into();
         let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
-        Ok(Self { kv, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, rope, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { kv, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, rope, views: Views::default(), places, placed: 0, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -666,6 +667,7 @@ impl<'a> Engine<'a> {
             far.reset()?;
         }
         self.tokens.clear();
+        self.placed = 0;
         self.broken = false;
         self.kept = 0;
         self.logged = 0;
@@ -837,6 +839,7 @@ impl<'a> Engine<'a> {
     pub fn go_to(&mut self, tokens: &[usize], logged: usize) {
         assert!(self.far.is_none(), "snapshots do not know of the slots yet");
         self.tokens = tokens.to_vec();
+        self.placed = 0;
         self.broken = false;
         self.kept = logged;
         self.logged = logged;
@@ -861,7 +864,43 @@ impl<'a> Engine<'a> {
         assert!(n <= self.logged, "only the last short pass can be taken back");
         self.logged = n;
         self.tokens.truncate(self.tokens.len() - self.kept + n);
+        self.placed = self.placed.min(self.tokens.len());
         self.kept = n;
+    }
+
+    /// Checks `tokens` that a pass is about to take, and makes `rope` right for them and those before.
+    fn settle(&mut self, tokens: &[usize]) -> Result<()> {
+        tokens.iter().try_for_each(|&t| self.views.check(t))?;
+        let known = self.tokens.len();
+        let at = |i: usize| if i < known { self.tokens[i] } else { tokens[i - known] };
+        let mut before = self.placed.checked_sub(1).map(|i| (at(i), self.places[i]));
+        // rows that change, those next to each other together
+        let mut runs: Vec<(usize, Vec<Site>)> = vec![];
+        for i in self.placed..known + tokens.len() {
+            let place = self.views.place(before, at(i))?;
+            before = Some((at(i), place));
+            if place != self.places[i] {
+                match runs.last_mut() {
+                    Some((first, run)) if *first + run.len() == i => run.push(place),
+                    _ => runs.push((i, vec![place])),
+                }
+            }
+        }
+        for (first, run) in runs {
+            self.rope.write(first * NROT * 4, &run.iter().flat_map(|p| turns(*p, self.m.rope_base)).collect::<Vec<f32>>())?;
+            self.places[first..first + run.len()].copy_from_slice(&run);
+        }
+        self.placed = known + tokens.len();
+        Ok(())
+    }
+    /// Where each of the tokens is.
+    pub fn places(&self) -> &[Site] {
+        &self.places[..self.tokens.len()]
+    }
+    /// The position of the text that comes next.
+    pub fn next_place(&self) -> Result<usize> {
+        let last = self.tokens.len().checked_sub(1).map(|i| (self.tokens[i], self.places[i]));
+        Ok(self.views.place(last, 0)?[0] as usize)
     }
 
     /// `next`: what is read after it.
@@ -1120,16 +1159,16 @@ impl<'a> Engine<'a> {
         let t = tokens.len();
         ensure!(fit(t) == t && (1..=t).contains(&rows), "{t} tokens in one pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
+        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        self.settle(tokens)?;
         let (mut streams, mut words) = (vec![], vec![]);
         // all that an n-gram needs
         let mut all = self.tokens[self.tokens.len().saturating_sub(NGRAM)..].to_vec();
         let mut row = vec![0.0; N];
         for &token in tokens {
-            ensure!(token < VOCAB, "token {token} is outside the vocabulary");
-            self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, token, &mut row);
+            self.views.embed(self.m, self.m.gguf.tensor("token_embd.weight")?, token, &mut row);
             (0..HC).for_each(|_| streams.extend_from_slice(&row));
         }
-        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
         self.broken = true;
         self.w.streams.write(0, &streams)?;
         self.make_room(t)?;

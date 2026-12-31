@@ -6,6 +6,7 @@ pub mod books;
 pub mod check;
 pub mod comeback;
 pub mod picks;
+pub mod pictures;
 
 use std::time::Instant;
 
