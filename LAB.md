@@ -1120,6 +1120,29 @@ the 3 that taking back needs. `down` has 144 input vectors: with their sums in 1
   146 (149), 120 in 172 (161).
 - For the output matrix 80 blocks (2.20 ms a pass) are better than 160 (2.48): two of them do not fit a core.
 
+## Images
+
+The image part is 27 layers, 1152 wide, that look at patches of 16x16 pixels. Each 32x32 pixels end as a token. It is a file of its own
+(`--mmproj`), its weights are in RAM and go to the GPU a layer at a time, so it costs 0.27 GB there.
+
+| image | tokens | ms |
+|---|---|---|
+| 640x400 | 240 | 109 |
+| 900x600 | 532 | 161 |
+| 1280x800 | 1000 | 275 |
+| 3000x2000, made smaller | 1980 | 552 |
+
+Some 90 ms of each are the weights on their way.
+
+- Against the authors' code in floats (`raiko image`, `raiko eye`): the CPU's layers are off by 0.002% at most, the GPU's by 0.1 to 0.6%.
+- Whole prompts with images against the original model (`raiko pictures`): the positions are exact, KL 0.03 to 0.14 in long passes. The same
+  kind of prompt without images has 0.05 to 0.12.
+- `raiko serve` is asked about 9 prompts: it finds the failed test in a screenshot, a row in a list of 10 pixel letters, and the button in
+  the screenshot of a tool. The drafter goes on after an image as after text, 2.9 to 4.5 tokens a pass.
+
+An image's tokens have numbers made of its file's hash, so the cache tells images apart without knowing what an image is. One is only
+looked at when a pass reads it: in the next request of the conversation it costs nothing.
+
 ## How far off is far off?
 
 Of 3,003 tokens 14 are off by more than 100% from the CPU's, 83 by more than 50%. A bug? The CPU with noise of 0.1% in every
