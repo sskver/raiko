@@ -516,6 +516,34 @@ impl Store {
             Memory::Vram(_) => None,
         }
     }
+    /// Where it is, in VRAM or in pinned RAM. Kernels can read from either.
+    pub fn ptr(&self) -> u64 {
+        match &self.memory {
+            Memory::Ram(at) => *at as u64,
+            Memory::Vram(b) => b.ptr,
+        }
+    }
+    /// Writes host values into the store at byte offset `at`.
+    pub fn write<T: Copy>(&self, at: usize, v: &[T]) -> Result<()> {
+        let n = size_of_val(v);
+        ensure!(at.checked_add(n).is_some_and(|end| end <= self.bytes), "writing past the end of a store");
+        match &self.memory {
+            Memory::Vram(b) => b.write(at, v),
+            Memory::Ram(to) => {
+                // SAFETY: `at + n <= self.bytes`, and `v` does not overlap the pinned allocation
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), to.add(at), n) };
+                Ok(())
+            }
+        }
+    }
+    /// Copies a VRAM store into a new pinned-RAM store, waiting until the copy finishes so the old one can be dropped.
+    pub fn to_ram(&self) -> Result<Store> {
+        let Memory::Vram(b) = &self.memory else { bail!("store is already in RAM") };
+        let ram = self.gpu.store(Place::Ram, self.bytes)?;
+        ram.save(0, b, 0, self.bytes)?;
+        self.gpu.sync()?;
+        Ok(ram)
+    }
     /// Starts copying from GPU memory. Sees what was launched before; later launches may overwrite the source safely.
     pub fn save(&self, at: usize, from: &Buffer, from_at: usize, bytes: usize) -> Result<()> {
         self.fits(at, from, from_at, bytes)?;

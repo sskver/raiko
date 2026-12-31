@@ -39,8 +39,9 @@ all of these on the GPU also take [-c CONTEXT], the tokens there is room for, [-
 many a long pass takes, [--profile yes], what those spend their time on, and [-k BLOCKS], how many index
 blocks attention looks at (512; fewer only for tests), [--cache GB], room for conversations to go on with (0), and
 [--cache-in ram|vram], where that is; [--kv f16|int8], how keys and values are kept (f16). int8 takes half the memory and rounds;
-[--mixers 6|8], the bits of the mixers' matrices in short passes (8, but 6 for `serve`)
-raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
+[--mixers 6|8], the bits of the mixers' matrices (8, but 6 for `serve`);
+[--embed-in ram|vram], where the drafter's 540 MB embedding table lives (vram, or auto for `serve`)
+raiko serve MODEL [-d DRAFTER] [-s SURE] [-g GPU] [-c CONTEXT] [--cache GB] [--kv auto|f16|int8] [--mixers 6|8] [--embed-in auto|ram|vram] [--kv-vram GB] [--host 127.0.0.1] [--port 8090] [--key-file FILE]
                [--effort low|high|xhigh] [--stats yes]
                [--turn SECONDS] [--parallel N] [--thoughts N] [--mock yes] [--reads N] [--writes N]
                                       Anthropic's API. Others than this machine need the key in FILE. The cache has 8 GB
@@ -132,7 +133,7 @@ fn main() -> Result<()> {
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
             let (mut slow, mut copy, mut context, mut keep) = (false, true, 131072, model::KEEP);
             let (mut known, mut out, mut small, mut six) = (None, None, false, false);
-            let (mut most, mut profile, mut room, mut place) = (read::MOST, false, 0.0, Place::Ram);
+            let (mut most, mut profile, mut room, mut place, mut embed_in) = (read::MOST, false, 0.0, Place::Ram, Place::Vram);
             for o in rest.chunks(2) {
                 match o {
                     ["-n", v] => n = v.parse().context("-n")?,
@@ -154,6 +155,7 @@ fn main() -> Result<()> {
                     ["--copy", v] => copy = *v != "no",
                     ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--mixers", v @ ("6" | "8")] => six = *v == "6",
+                    ["--embed-in", v @ ("ram" | "vram")] => embed_in = if *v == "ram" { Place::Ram } else { Place::Vram },
                     ["--slow", v] => slow = *v == "yes",
                     ["--endless", v] => endless = *v == "yes",
                     ["-s", v] => sure = Some(v.parse().context("-s")?),
@@ -171,7 +173,7 @@ fn main() -> Result<()> {
                 e.use_card()?;
             }
             e.laps = profile.then(Default::default);
-            let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
+            let spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in)).transpose()?;
             eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, place, (room * 1e9) as usize));
             if cmd == "cache" {
@@ -263,7 +265,7 @@ fn main() -> Result<()> {
             let (mut host, mut port, mut key, mut mock, mut context, mut kv_vram) = ("127.0.0.1", 8090u16, None, false, None, None);
             let (mut reads, mut writes) = (4500.0, 240.0);
             let (mut gpu, mut drafter, mut sure, mut room) = (0, None, None, 8.0);
-            let (mut stats, mut effort, mut small, mut six) = (false, "high", None, true);
+            let (mut stats, mut effort, mut small, mut six, mut embed_in) = (false, "high", None, true, None);
             let (mut turn, mut parallel, mut thoughts) = (0.0, 4, 28000);
             for o in rest.chunks(2) {
                 match o {
@@ -274,6 +276,7 @@ fn main() -> Result<()> {
                     ["-c", v] => context = Some(v.parse::<usize>().context("-c")?),
                     ["--kv", v @ ("auto" | "f16" | "int8")] => small = (*v != "auto").then_some(*v == "int8"),
                     ["--mixers", v @ ("6" | "8")] => six = *v == "6",
+                    ["--embed-in", v @ ("auto" | "ram" | "vram")] => embed_in = (*v != "auto").then_some(if *v == "ram" { Place::Ram } else { Place::Vram }),
                     ["--kv-vram", v] => kv_vram = Some(v.parse::<f64>().context("--kv-vram")?),
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
@@ -326,7 +329,7 @@ fn main() -> Result<()> {
             let context = context.unwrap_or_else(|| cache::longest((room * 1e9) as usize, attentions, small == Some(true)).clamp(ON_CARD, limit)).next_multiple_of(shape::POOL);
             ensure!(context <= limit, "-c {context}: the model is made for {limit} tokens at the most");
             let mut e = Engine::new(gpu.clone(), &m, context, model::KEEP, read::MOST, small == Some(true), six).with_context(|| format!("starting with room for {context} tokens (-c)"))?;
-            let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
+            let mut spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in.unwrap_or(Place::Vram))).transpose()?;
             let mut cache = (room > 0.0).then(|| Cache::new(&gpu, Place::Ram, (room * 1e9) as usize));
             // blocks of keys and values that each attention layer has on the GPU, if not all
             let slots_of = |e: &Engine| match kv_vram {
@@ -337,10 +340,29 @@ fn main() -> Result<()> {
                 }
             };
             let mut slots = slots_of(&e);
+            // Move the drafter's 540 MB embedding table to RAM only if doing so lets the WHOLE context fit on the card
+            // (first checking f16 before falling back to int8, then checking int8).
+            let can_move = embed_in.is_none() && kv_vram.is_none();
+            if can_move && !matches!(slots, Ok(None)) {
+                if let Some(s) = &mut spine {
+                    if e.fits_with(SPARE, s.embed_bytes())? {
+                        s.embed_to_ram()?;
+                        slots = slots_of(&e);
+                    }
+                }
+            }
             // f16 is exact and a little faster, but int8 is worth more than either once there is no room for all
             if small.is_none() && !matches!(slots, Ok(None)) {
                 e.use_int8()?;
                 slots = slots_of(&e);
+            }
+            if can_move && !matches!(slots, Ok(None)) {
+                if let Some(s) = &mut spine {
+                    if e.fits_with(SPARE, s.embed_bytes())? {
+                        s.embed_to_ram()?;
+                        slots = slots_of(&e);
+                    }
+                }
             }
             let slots = slots?;
             if let Some(slots) = slots {
@@ -357,6 +379,9 @@ fn main() -> Result<()> {
                 cache.prepare(&e, context)?;
             }
             look::say("engine", &format!("loaded in {:.1} s, room for {context} tokens, keys and values in {}", start.elapsed().as_secs_f32(), if e.small { "int8" } else { "f16" }));
+            if spine.as_ref().is_some_and(Spine::embed_in_ram) {
+                look::say("drafter", "embedding table in RAM");
+            }
             if let Some(slots) = slots {
                 look::say("engine", &format!("up to {} tokens stay on the GPU, longer conversations have old keys and values in RAM", slots * shape::POOL));
             }
@@ -381,13 +406,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["test", path, ref rest @ ..] => {
-            let (mut gpu, mut drafter, mut known, mut small, mut six) = (0, None, None, false, false);
+            let (mut gpu, mut drafter, mut known, mut small, mut six, mut embed_in) = (0, None, None, false, false, Place::Vram);
             for o in rest.chunks(2) {
                 match o {
                     ["-g", v] => gpu = v.parse().context("-g")?,
                     ["-d", v] => drafter = Some(*v),
                     ["--kv", v @ ("f16" | "int8")] => small = *v == "int8",
                     ["--mixers", v @ ("6" | "8")] => six = *v == "6",
+                    ["--embed-in", v @ ("ram" | "vram")] => embed_in = if *v == "ram" { Place::Ram } else { Place::Vram },
                     ["--truth", v] => known = Some(*v),
                     _ => bail!("{USAGE}"),
                 }
@@ -396,7 +422,7 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(gpu)?;
             let mut e = Engine::new(gpu.clone(), &m, 32768, model::KEEP, read::MOST, small, six)?;
             e.use_card()?;
-            let spine = drafter.map(|path| open_drafter(&mut e, &m, path)).transpose()?;
+            let spine = drafter.map(|path| open_drafter(&mut e, &m, path, embed_in)).transpose()?;
             check::all(&mut e, &m, known, spine.as_ref())
         }
         ["spine", path, file, ref cases @ ..] => {
@@ -409,7 +435,7 @@ fn main() -> Result<()> {
             let gpu = Gpu::open(0)?;
             let mut e = Engine::new(gpu.clone(), &m, 8192, model::KEEP, read::MOST, false, false)?;
             e.use_card()?;
-            let spine = spine::Spine::new(&gpu, &file, &m, false)?;
+            let spine = spine::Spine::new(&gpu, &file, &m, false, Place::Vram)?;
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
             cases.iter().try_for_each(|case| {
                 dspine::compare(case, 0.1, |seen, tap| {
@@ -501,9 +527,9 @@ fn main() -> Result<()> {
     }
 }
 
-fn open_drafter<'a>(e: &mut Engine, m: &'a Model, path: &str) -> Result<Spine<'a>> {
+fn open_drafter<'a>(e: &mut Engine, m: &'a Model, path: &str, embed_in: Place) -> Result<Spine<'a>> {
     e.take_notes()?;
-    let spine = Spine::new(&e.gpu, &tensors::Tensors::open(path)?, m, true)?;
+    let spine = Spine::new(&e.gpu, &tensors::Tensors::open(path)?, m, true, embed_in)?;
     e.quick = Some(spine.head.clone());
     Ok(spine)
 }

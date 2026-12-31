@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 
 use crate::engine::{Engine, PTX, Spot};
-use crate::engine::gpu::{Buffer, Gpu, Kernel};
+use crate::engine::gpu::{Buffer, Gpu, Kernel, Place, Store};
 use crate::engine::sample::{Draft, Sampler};
 use crate::model::*;
 use crate::model::dspine::{LAYERS, READS, RECURRENT, STATES, Seen, TAPS};
@@ -161,8 +161,8 @@ pub struct Spine<'a> {
     /// the last part's halves for a row and for the token before, its way down, its norms
     tail: [Matrix; 3],
     tail_norms: [Buffer; 2],
-    /// the embeddings in int8, and the model's head in 4 bits: it finds the candidates, the model's own rows judge them
-    embed: [Buffer; 2],
+    /// the embeddings in int8 (VRAM or pinned RAM), and the model's head in 4 bits: it finds the candidates, the model's own rows judge them
+    embed: [Store; 2],
     /// in 4 bits, for all tokens. The engine finds its own candidates with it too
     pub head: Rc<[Buffer; 2]>,
     logits: Buffer,
@@ -182,7 +182,8 @@ const BUFFERS: [&str; 34] = [
 
 impl<'a> Spine<'a> {
     /// `coarse`: the large matrices in 4 bits, which drafts as well and is faster. In 8 each step is closer to Tencent's.
-    pub fn new(gpu: &Gpu, file: &Tensors, m: &'a Model, coarse: bool) -> Result<Self> {
+    /// `embed_in`: where the 540 MB int8 embedding table lives (VRAM, or pinned RAM that the GPU reads over PCIe).
+    pub fn new(gpu: &Gpu, file: &Tensors, m: &'a Model, coarse: bool, embed_in: Place) -> Result<Self> {
         let module = gpu.module(PTX, Some(128))?;
         let mut k = HashMap::new();
         for name in [
@@ -274,7 +275,7 @@ impl<'a> Spine<'a> {
             }
             Ok(all)
         };
-        let embed = [gpu.alloc(VOCAB * N)?, gpu.alloc(VOCAB * N / 16)?];
+        let embed = [gpu.store(embed_in, VOCAB * N)?, gpu.store(embed_in, VOCAB * N / 16)?];
         let head = [gpu.alloc(VOCAB * N / 2)?, gpu.alloc(VOCAB * N / 16)?];
         for from in (0..VOCAB).step_by(4096) {
             let [q, s] = quantize_q8(&table("token_embd.weight", &mut (from..VOCAB.min(from + 4096)))?);
@@ -314,6 +315,22 @@ impl<'a> Spine<'a> {
             moved: READS.map(|_| Cell::new(false)),
             part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
         })
+    }
+
+    /// Is the embedding table in pinned RAM rather than on the card?
+    pub fn embed_in_ram(&self) -> bool {
+        self.embed[0].address().is_some()
+    }
+    /// Bytes taken by the embedding table (about 540 MB).
+    pub fn embed_bytes(&self) -> usize {
+        self.embed[0].bytes + self.embed[1].bytes
+    }
+    /// Moves the embedding table from VRAM to pinned RAM, freeing 540 MB on the card. No-op if already in RAM.
+    pub fn embed_to_ram(&mut self) -> Result<()> {
+        if !self.embed_in_ram() {
+            self.embed = [self.embed[0].to_ram()?, self.embed[1].to_ram()?];
+        }
+        Ok(())
     }
 
     /// The weights as kernels/recurrent.rs wants the model's: q, k, v and gate rows, and the heads in the model's order.
@@ -604,7 +621,7 @@ impl<'a> Spine<'a> {
         let [head, scales] = e.head_rows();
         for s in 0..ROWS {
             let (out, tokens) = (|s: usize| self.at("out", s * SPINE_OUT), self.at("tokens", s * SPINE_CANDIDATES));
-            self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr, self.embed[1].ptr, self.tail_norms[1].ptr, t[0], t[1]])?;
+            self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr(), self.embed[1].ptr(), self.tail_norms[1].ptr, t[0], t[1]])?;
             let after = |w: &Matrix, width: usize, y: u64| {
                 let rows = w.s.bytes * 16 / width;
                 let args = [out(s), w.q.ptr, w.s.ptr, t[0], t[1], y, rows as u64];

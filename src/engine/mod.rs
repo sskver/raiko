@@ -745,6 +745,11 @@ impl<'a> Engine<'a> {
         ensure!(slots >= 2 * self.keep, "room for {blocks} blocks a layer, and the ring alone takes {ring}");
         Ok((blocks < self.context / POOL).then_some(slots))
     }
+    /// Would the whole context fit on the card (at the current `small` setting) if `extra` more bytes were free?
+    pub fn fits_with(&self, spare: usize, extra: usize) -> Result<bool> {
+        let blocks = (self.gpu.free()? + self.kv.bytes + extra).saturating_sub(spare) / (self.attentions().len() * POOL * self.kv_row() * 2);
+        Ok(blocks >= self.context / POOL)
+    }
     /// What has to be done before a pass writes `t` tokens.
     pub fn make_room(&mut self, t: usize) -> Result<()> {
         let Some(mut far) = self.far.take() else { return Ok(()) };
