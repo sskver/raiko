@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::io::Write;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -1054,6 +1055,52 @@ pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<(
     Ok(())
 }
 
+/// The same for reading, in passes of about `step` tokens, and for what is written and drafted after it.
+pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usize, slots: usize, ring: usize) -> Result<()> {
+    const WRITTEN: usize = 60;
+    let mut first: Vec<Vec<u32>> = vec![];
+    for with in [false, true] {
+        e.reset()?;
+        if with {
+            e.use_ram(slots, ring)?;
+        }
+        let mut seen: Vec<Vec<u32>> = vec![];
+        let prompt = &text[..text.len() - WRITTEN - 1];
+        let start = Instant::now();
+        while e.tokens.len() < prompt.len() {
+            let rest = &prompt[e.tokens.len()..];
+            let n = crate::read::pass(rest.len(), step.min(e.long.1.most));
+            if n > 0 { e.read(&rest[..n], None)? } else { e.forward(&rest[..fit(rest.len())], 1, None, None)? }
+            seen.push(e.logits(1)?.iter().map(|v| v.to_bits()).collect());
+        }
+        let time = start.elapsed().as_secs_f64();
+        let read = e.far.as_ref().map_or(Ok(0), Far::fetched)?;
+        for i in prompt.len()..prompt.len() + WRITTEN {
+            if let Some(spine) = spine {
+                let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
+                let how = How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] };
+                seen.push(spine.drafts(e, text[i], how)?.iter().flat_map(|d| [d.token as u32, d.sure.to_bits()]).collect());
+            }
+            e.forward(&text[i..][..1], 1, None, None)?;
+            seen.push(e.logits(1)?.iter().map(|v| v.to_bits()).collect());
+        }
+        if let Some(far) = &e.far {
+            ensure!(far.full(), "everything fitted, so this checked nothing");
+            println!("{slots} slots, a ring of {ring}: {} tokens read in {time:.2} s, {:.0} blocks fetched a layer", prompt.len(), read as f64 / 10.0);
+        } else {
+            println!("all on the card: {} tokens read in {time:.2} s", prompt.len());
+        }
+        e.far = None;
+        if with {
+            let same = first.iter().zip(&seen).take_while(|(a, b)| a == b).count();
+            ensure!(same == first.len(), "result {same} of {} is another", first.len());
+        } else {
+            first = seen;
+        }
+    }
+    e.reset()
+}
+
 /// Does the quick head find the same best tokens as the whole one, for the `last` tokens of each of these texts?
 pub fn heads(e: &mut Engine, texts: &[Vec<usize>], last: usize) -> Result<()> {
     ensure!(e.quick.is_some(), "this needs -d DRAFTER");
@@ -1233,6 +1280,7 @@ pub fn all(e: &mut Engine, m: &Model, known: Option<&str>, spine: Option<&Spine>
     }
     report("ten times the same", steady(e, spine, &prompt));
     report("old keys and values in RAM", far(e, spine, &prompt[..11_500]));
+    report("the same for reading", far_read(e, spine, &prompt, 1528, 2900, 650));
     report("tokens in pairs against alone", pairs(e, &prompt));
     report("recurrent states in chunks against f64", chunks(e, &prompt[..8200]));
     let two = [prompt[..5000].to_vec(), prompt[6000..9500].to_vec()];

@@ -6,6 +6,7 @@ use std::cell::Cell;
 use anyhow::{Result, ensure};
 
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
+use crate::read::ATTEND;
 use crate::shape::{HD, IXD, NKV, POOL, WIDE};
 
 /// Bytes of the keys of a block, and of its values.
@@ -29,6 +30,7 @@ struct Slots {
 pub struct Far {
     gpu: Gpu,
     find: Kernel,
+    find_pairs: Kernel,
     fetch: Kernel,
     keep: usize,
     slots: usize,
@@ -50,20 +52,21 @@ pub struct Far {
 impl Far {
     pub fn new(gpu: &Gpu, module: &Module, layers: usize, context: usize, keep: usize, slots: usize, ring: usize) -> Result<Self> {
         ensure!(ring >= LEAST_RING, "a ring of {ring} blocks, and {LEAST_RING} are the least");
-        ensure!(slots >= keep, "{slots} slots, and a token may want {keep} blocks");
+        ensure!(slots >= 2 * keep, "{slots} slots, and two tokens may want {} blocks", 2 * keep);
         let blocks = context / POOL;
         let layer = || Ok(Slots { table: gpu.alloc(blocks * 4)?, owner: gpu.alloc(slots * 4)?, used: gpu.alloc(slots * 4)?, state: gpu.alloc(7 * 4)? });
         let mut far = Self {
             gpu: gpu.clone(),
             find: module.kernel("slots_find")?,
+            find_pairs: module.kernel("slots_find_pairs")?,
             fetch: module.kernel("slots_fetch")?,
             keep,
             slots,
             ring,
             layers: (0..layers).map(|_| layer()).collect::<Result<_>>()?,
-            missing: gpu.alloc(WIDE * keep * 8)?,
-            late: gpu.alloc(WIDE * keep * 8)?,
-            places: gpu.alloc(WIDE * keep * 4)?,
+            missing: gpu.alloc(ATTEND * keep * 8)?,
+            late: gpu.alloc(ATTEND * keep * 8)?,
+            places: gpu.alloc(ATTEND * keep * 4)?,
             chunks: vec![],
             addresses: gpu.zeros(blocks.div_ceil(EACH) * 8)?,
             saved: 0,
@@ -101,10 +104,15 @@ impl Far {
         self.top > self.slots + self.ring
     }
 
+    /// So many tokens, an even number, never want more blocks together than there are slots.
+    pub fn group(&self) -> usize {
+        self.slots / self.keep / 2 * 2
+    }
+
     /// Before a pass that writes tokens `len` to `len + t`; those before will stay. `rows`: the keys and values of each layer.
     pub fn before(&mut self, len: usize, t: usize, rows: &[[&Buffer; 2]]) -> Result<()> {
         let done = len / POOL;
-        ensure!(!self.full() || t * self.keep <= self.slots, "{} slots, and {t} tokens may want {} blocks", self.slots, t * self.keep);
+        ensure!(!self.full() || t > WIDE || t * self.keep <= self.slots, "{} slots, and {t} tokens may want {} blocks", self.slots, t * self.keep);
         if done >= self.saved + BATCH {
             while self.chunks.len() * EACH < done {
                 let store = self.gpu.store(Place::Ram, rows.len() * LAYER)?;
@@ -132,16 +140,18 @@ impl Far {
         Ok(())
     }
 
-    /// Gets the listed blocks of a layer to the card, and says in `places` where they are.
-    pub fn bring(&self, l: usize, list: &Buffer, rows: usize, places: &Buffer, [k, v]: [&Buffer; 2]) -> Result<()> {
+    /// Gets the listed blocks of a layer to the card, and says in `places` where they are. `counts`: for the lists of pairs of tokens.
+    pub fn bring(&self, l: usize, list: &Buffer, counts: Option<&Buffer>, rows: usize, places: &Buffer, [k, v]: [&Buffer; 2]) -> Result<()> {
         ensure!(rows * 4 <= places.bytes && rows * 8 <= self.missing.bytes, "a list of {rows} blocks");
         self.launch.set(self.launch.get() + 1);
         let s = &self.layers[l];
         let numbers = [rows, self.slots, self.ring, self.slots, self.top, self.launch.get() as usize].map(|n| n as u64);
-        let args = [[&s.table, &s.owner, &s.used, &s.state, list, places, &self.missing, &self.late].map(|b| b.ptr).to_vec(), numbers.to_vec()].concat();
+        let mut args = [[&s.table, &s.owner, &s.used, &s.state, list, places, &self.missing, &self.late].map(|b| b.ptr).to_vec(), numbers.to_vec()].concat();
         // SAFETY: slots.rs's parameters
         unsafe {
-            self.find.launch(rows.div_ceil(256), (256, 1), 40, &args)?;
+            args.extend(counts.iter().flat_map(|c| [c.ptr, 2 * self.keep as u64]));
+            let find = if counts.is_some() { &self.find_pairs } else { &self.find };
+            find.launch(rows.div_ceil(256), (256, 1), 40, &args)?;
             let args = [s.state.ptr, self.missing.ptr, self.addresses.ptr, (l * LAYER) as u64, (l * LAYER + EACH * HALF) as u64, k.ptr, v.ptr];
             self.fetch.launch(rows.min(160), (256, 1), 0, &args)
         }

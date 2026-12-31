@@ -105,6 +105,17 @@ model's 512. Finding takes 15 to 24 us a launch, alone (`-k slots`).
 Broken on purpose, to test the test: undone drafts forgotten in the ring (not seen at first, for no short pass came after a long one taken back),
 contents of another block, a wrong slot, a block never copied (all seen by `raiko far`), a slot given up while in use (`-k slots`).
 
+**Reading with it** uses the same slots: before a group of tokens is attended to, `slots_find_pairs` and `slots_fetch` bring what its pairs have listed. A
+group is never larger than slots / 512 tokens, so it cannot want more than there is room for. `raiko far -t SLOTS,RING`: 59K tokens with 9,500 and
+with 4,000 slots, then 60 tokens written with drafts: all bits as with everything on the card.
+
+Small groups are slow by themselves. 59,138 tokens, all on the card, s: 256 at once 11.39, 112: 11.65, 64: 11.90, 18: 14.12, 6: 20.18. So the 21.1 s
+with 4,000 slots (groups of 6) are not the fetching, whose 19 GB take 1.7 s.
+
+For contexts much longer than the slots it fetches in circles. Simulated from the recordings, a pass of 7,680 tokens in groups of 256, room for 44% of the
+blocks: each wanted block 1.9 times after 120,000 tokens and 1.8 times after 245,000 (0.72 s a pass that computes for 1.6). With room for 19% (groups of 64) 4
+times. Another order of the groups saves a fifth at best. So long reads should copy whole layers ahead, and short ones use the slots.
+
 How many slots fit? The most memory that nvidia-smi saw, MiB of 32,768:
 
 | context | alone | with DSpine 2 |

@@ -18,10 +18,12 @@ const THREADS: usize = 256;
 /// `top`: one more than the highest block ever written, for undone drafts have overwritten older ones too.
 /// The rows are shared by all blocks of threads, for a single core would take 4 us for 1024 of them; the last to be done hands out slots.
 /// lists, places: [rows]. missing, late: [rows][2]. Grid rows / 256, rounded up, block 256, 40 bytes. At least 256 slots.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn slots_find(
+/// PAIRS: the lists are those of choose.rs's `choose_pair`, `each` rows for a pair and `counts` says how many of them are used. Their two
+/// highest bits stay what they are.
+#[inline(always)]
+unsafe fn find<const PAIRS: bool>(
     table: *mut u32, owner: *mut u32, used: *mut u32, state: *mut u32, lists: *const u32, places: *mut u32, missing: *mut u32, late: *mut u32,
-    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32,
+    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, counts: *const u32, each: u32,
 ) {
     unsafe {
         core::hint::assert_unchecked(slots > 0 && ring > 0);
@@ -32,21 +34,28 @@ pub unsafe extern "ptx-kernel" fn slots_find(
 
         // those that are here are wanted now, and of each other one a single thread takes note
         let i = block() * THREADS + t;
-        let live = i < rows as usize;
-        let b = load_u32(lists.add(if live { i } else { 0 }));
+        let mut live = i < rows as usize;
+        if PAIRS {
+            core::hint::assert_unchecked(each > 0);
+            let (pair, row) = (i / each as usize, i % each as usize);
+            live = live && row < (load_u32(counts.add(if live { pair } else { 0 })) & 0x7fff_ffff) as usize;
+        }
+        const BITS: u32 = 3 << 30;
+        let entry = load_u32(lists.add(if live { i } else { 0 }));
+        let (b, bits) = if PAIRS { (entry & !BITS, entry & BITS) } else { (entry, 0) };
         let newest = live && b >= own && b + ring > top;
         let slot = read_u32(table.add(b as usize));
         let here = live && !newest && slot < CLAIMED;
         store_int_if(here, used.add(if here { slot as usize } else { 0 }) as *mut i32, fresh);
         let place = if newest { slots + (b - own) % ring } else { slot };
-        store_int_if(newest || here, places.add(if live { i } else { 0 }) as *mut i32, place as i32);
+        store_int_if(newest || here, places.add(if live { i } else { 0 }) as *mut i32, (place | bits) as i32);
         let waits = live && !newest && !here;
         let first = claim_if(waits && slot == NONE, table.add(b as usize), NONE, CLAIMED);
         let n = next_global_if(first, state.add(4)) as usize;
         store_int_if(first, missing.add(if first { n * 2 } else { 0 }) as *mut i32, b as i32);
         let n = next_global_if(waits, state.add(5)) as usize;
         store_int_if(waits, late.add(if waits { n * 2 } else { 0 }) as *mut i32, i as i32);
-        store_int_if(waits, late.add(if waits { n * 2 + 1 } else { 0 }) as *mut i32, b as i32);
+        store_int_if(waits, late.add(if waits { n * 2 + 1 } else { 0 }) as *mut i32, entry as i32);
         if !last_block(state.add(6), cut) {
             return;
         }
@@ -96,8 +105,9 @@ pub unsafe extern "ptx-kernel" fn slots_find(
         barrier();
         i = t;
         while i < waiting {
-            let (row, b) = (read_again(late.add(i * 2)) as usize, read_again(late.add(i * 2 + 1)) as usize);
-            store_int_if(true, places.add(row) as *mut i32, read_again(table.add(b)) as i32);
+            let (row, entry) = (read_again(late.add(i * 2)) as usize, read_again(late.add(i * 2 + 1)));
+            let (b, bits) = if PAIRS { (entry & !BITS, entry & BITS) } else { (entry, 0) };
+            store_int_if(true, places.add(row) as *mut i32, (read_again(table.add(b as usize)) | bits) as i32);
             i += THREADS;
         }
         let before = read_again(state.add(2));
@@ -108,6 +118,23 @@ pub unsafe extern "ptx-kernel" fn slots_find(
         store_int_if(t == 0, state.add(4) as *mut i32, 0);
         store_int_if(t == 0, state.add(5) as *mut i32, 0);
     }
+}
+
+/// For short passes: a list for each token, all of it used.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn slots_find(
+    table: *mut u32, owner: *mut u32, used: *mut u32, state: *mut u32, lists: *const u32, places: *mut u32, missing: *mut u32, late: *mut u32,
+    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32,
+) {
+    unsafe { find::<false>(table, owner, used, state, lists, places, missing, late, rows, slots, ring, own, top, launch, core::ptr::null(), 0) }
+}
+/// For long ones.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn slots_find_pairs(
+    table: *mut u32, owner: *mut u32, used: *mut u32, state: *mut u32, lists: *const u32, places: *mut u32, missing: *mut u32, late: *mut u32,
+    rows: u32, slots: u32, ring: u32, own: u32, top: u32, launch: u32, counts: *const u32, each: u32,
+) {
+    unsafe { find::<true>(table, owner, used, state, lists, places, missing, late, rows, slots, ring, own, top, launch, counts, each) }
 }
 
 /// Copies the missing blocks from RAM into their slots. chunks: the addresses of pinned memory with the rows of 1024 tokens each, in which

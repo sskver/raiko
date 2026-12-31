@@ -242,7 +242,7 @@ impl Kernels {
 }
 
 /// Which of the attention layers layer `l` is.
-fn attention(l: usize) -> usize {
+pub fn attention(l: usize) -> usize {
     l / (READS[1] - READS[0])
 }
 
@@ -651,7 +651,7 @@ impl<'a> Engine<'a> {
         // SAFETY: choose.rs's parameters
         unsafe { self.k.choose.launch(1, (256, 1), 1024 + 64 + 16, &[scores, stride as u64, list.ptr, keep as u64, (blocks * POOL - 1) as u64])? };
         let Some(far) = self.far.as_ref().filter(|f| f.full()) else { return Ok(false) };
-        far.bring(attention(READS[i]), list, keep, places, self.memory(READS[i]))?;
+        far.bring(attention(READS[i]), list, None, keep, places, self.memory(READS[i]))?;
         Ok(true)
     }
     /// Keys and values of an attention layer, or the state and log of a recurrent one.
@@ -752,7 +752,7 @@ impl<'a> Engine<'a> {
                     }
                     let mut list = &self.long.1.list;
                     if let (true, Some(far)) = (asked, self.far.as_ref().filter(|f| f.full())) {
-                        far.bring(attention(l), list, t * self.keep, &far.places, [keys, values])?;
+                        far.bring(attention(l), list, None, t * self.keep, &far.places, [keys, values])?;
                         list = &far.places;
                     }
                     let [own, ring] = self.home();

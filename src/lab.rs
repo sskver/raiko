@@ -593,7 +593,7 @@ fn attention(gpu: &Gpu, cached: bool) -> Result<()> {
             } else {
                 let solo = name.contains("solo");
                 let (list, n) = if solo { (&alone, &ones) } else { (&both, &counts) };
-                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(list), ptr(n), KEEP as u64, position as u64, T as u64, 1, ptr(&starts)];
+                args = vec![ptr(&q), ptr(&k), ptr(&v), ptr(&part), ptr(&sums), ptr(list), ptr(n), KEEP as u64, position as u64, T as u64, 1, ptr(&starts), 1 << 30, 1];
                 (blocks, shared) = (if solo { T } else { T / 2 } * 2 * parts, SHARED);
             }
             // SAFETY: attention.rs's parameters

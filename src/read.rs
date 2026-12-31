@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 use crate::engine::*;
+use crate::far::Far;
 use crate::gpu::{Buffer, Gpu, Kernel, Module, Place, Store};
 use crate::model::*;
 
@@ -19,7 +20,7 @@ const TILE_SHARED: usize = 2 * TILE_STAGE;
 /// In place of 8 bits: Q8 weights, and results as f16.
 const Q8_TO_HALF: usize = 80;
 /// Tokens attention takes at once. Each needs memory, but with 64 there are too few blocks of `choose_pair` for the GPU.
-const ATTEND: usize = 256;
+pub const ATTEND: usize = 256;
 /// The same for tokens that are not in pairs, which is only for checks: those need more memory.
 const ALONE: usize = 64;
 /// Results that the GPU blocks of one group leave, one for a head and share.
@@ -311,7 +312,8 @@ impl Engine<'_> {
                         s.all.write(0, &tasks(0, 0, t).collect::<Vec<_>>())?;
                     }
                     self.lap("attention prepare")?;
-                    let group = if self.pairs { ATTEND } else { ALONE };
+                    let most = self.far.as_ref().filter(|f| f.full()).map_or(ATTEND, Far::group);
+                    let group = if self.pairs { ATTEND.min(most) } else { ALONE };
                     for first in (0..t).step_by(group) {
                         let n = group.min(t - first);
                         let q = s.q.ptr + (first * NQH * HD * 4) as u64;
@@ -327,10 +329,16 @@ impl Engine<'_> {
                                 k.choose_pair.launch(pairs, (256, 1), 1024 + 64 + 16, &args)?;
                                 self.lap("att choose")?;
                             }
+                            let mut list = &s.list;
+                            if let (true, Some(far)) = (listed, self.far.as_ref().filter(|f| f.full())) {
+                                far.bring(attention(l), list, Some(&s.counts), pairs * 2 * self.keep, &far.places, [keys, values])?;
+                                list = &far.places;
+                                self.lap("att bring")?;
+                            }
                             let listed = listed as u64;
                             let args = [
-                                q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, s.list.ptr, s.counts.ptr, self.keep as u64, pos as u64,
-                                n as u64, listed, 0,
+                                q, keys.ptr, values.ptr, s.part.ptr, s.sums.ptr, list.ptr, s.counts.ptr, self.keep as u64, pos as u64,
+                                n as u64, listed, 0, own, ring,
                             ];
                             let shared = (16 + 64) * (HD + 8) * 2 + 16 * 72 * 2 + 16 * 4;
                             k.attend_pair.launch(pairs * NKV * PAIR_SHARES, (256, 1), shared, &args)?;
@@ -401,7 +409,7 @@ impl Engine<'_> {
         ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
         ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         self.make_room(t)?;
-        ensure!(self.far.as_ref().is_none_or(|f| !f.full()), "long passes cannot get old blocks out of RAM yet");
+        ensure!(self.pairs || self.far.as_ref().is_none_or(|f| !f.full()), "tokens alone cannot get old blocks out of RAM");
         let mut all = self.tokens.clone();
         let before = all.len();
         all.extend(tokens);
@@ -479,6 +487,9 @@ impl Engine<'_> {
         }
         self.gpu.sync()?;
         self.lap("head")?;
+        if let Some(far) = self.far.as_ref().filter(|f| f.full()) {
+            far.fetched()?;
+        }
         self.kept = tokens.len();
         self.tokens = all;
         self.broken = false;

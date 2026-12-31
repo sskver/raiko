@@ -258,7 +258,7 @@ unsafe fn pair_count(counts: *const u32, pair: usize, listed: bool, first: usize
 #[inline(always)]
 pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool, const SPLIT: bool>(
     q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32, keep: u32,
-    position: u32, tokens: u32, listed: u32, starts: *const u32,
+    position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32,
 ) {
     const CELLS: usize = PAIR_CELLS;
     const LOADS: usize = CELLS * S / 8 / 256; // of 8 values, for each thread
@@ -291,16 +291,17 @@ pub unsafe fn attend_pair<const PARTS: usize, const AHEAD: bool, const TWO: bool
         // of the block the first token stands in, how many cells each may see
         let own_a = at_a + 1 - finished * POOL;
         let own_b = if two && open { if own_a + 1 < POOL { own_a + 1 } else { POOL } } else { 0 };
+        let newest = home(finished, own, ring) * POOL;
         // a block of the walk: its first cell, and how many of its cells each may see
         let visit = |j: usize| {
             if j * POOL >= cells {
-                (finished * POOL, 0, 0)
+                (newest, 0, 0)
             } else if j < count {
                 let entry = if listed { load_u32(list.add(j)) } else { j as u32 | 3 << 30 };
                 let sees = |yes: bool| if yes { POOL } else { 0 };
                 ((entry & 0x3fff_ffff) as usize * POOL, sees(entry >> 30 & 1 != 0), sees(two && entry >> 31 != 0))
             } else {
-                (finished * POOL, own_a, own_b)
+                (newest, own_a, own_b)
             }
         };
 
@@ -456,9 +457,9 @@ macro_rules! pair {
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             q: *const f32, k: *const u16, v: *const u16, part: *mut f32, sums: *mut f32, list: *const u32, counts: *const u32,
-            keep: u32, position: u32, tokens: u32, listed: u32, starts: *const u32,
+            keep: u32, position: u32, tokens: u32, listed: u32, starts: *const u32, own: u32, ring: u32,
         ) {
-            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts) }
+            unsafe { attend_pair::<{ $parts }, $ahead, $two, $split>(q, k, v, part, sums, list, counts, keep, position, tokens, listed, starts, own, ring) }
         }
     )*};
 }
