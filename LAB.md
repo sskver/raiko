@@ -540,6 +540,36 @@ raiko does not, so 18 answers ran to 16,384 tokens without one. With the same cu
 
 5 only Strata has, 5 only raiko. Without the cut 60.
 
+### The n-gram table
+
+The model looks up 16 rows of a table for every token. It is the second part of the GGUF and stays in RAM. The same weights on the card with
+another table, KL to the original as above:
+
+| | Q4, 11.5 GB | Q8_0, 21.8 GB |
+|---|---|---|
+| 5 agent steps | 0.0073 | 0.0071 |
+| 5 pieces of code and documents | 0.0309 | **0.0141** |
+| 2 Hungarian answers | 0.0653 | 0.0559 |
+| all 12 | 0.0286 | **0.0176** |
+
+It costs nothing once it is in RAM: 15 agent steps 290.4 tok/s with Q8_0 and 288.9 with Q4, which is noise; reading 60K tokens 5,201 tok/s. The
+first long prompt after a cold start is read at 3,108, as the rows come from the SSD. ISTA-DASLab advises against Q4 for their files too.
+The original is in BF16, 41 GB; not tried.
+
+### The whole model in 3 bits
+
+ISTA-DASLab's Q3_K (GSQ-RCO), 15.1 GB on the card instead of 24.5. Its formats were unpacked into the kernels' 6 bits, so this says something
+about answers, not about speed. The same 90 questions, thoughts cut at 12,000 tokens, both with the Q4 table:
+
+| | right | choice | AIME | code | tokens |
+|---|---|---|---|---|---|
+| ours, 4 to 6 bits | **65** | 29 of 36 | 27 of 30 | 9 of 24 | 427,702 |
+| Q3_K | 61 | 29 | 25 | 7 | 415,833 |
+
+8 only ours has, 4 only Q3_K: that can be luck. KL to the original on the agent steps is 0.030, ours 0.007, and that is not. 24 answers thought for
+more than 12,000 tokens, 19 of ours, but only one of each repeats itself word for word. A penalty for repeating would not help. DSpine 2 drafts
+for it as well as for ours. With kernels of its own a pass could be up to 1 ms shorter (calculated). Not built.
+
 ### More drafts, or fewer?
 
 - Drafting again after 7 good drafts (DLoop, arXiv 2610.07659) needs a drafter trained for it. If the second 7 were as good as with all inputs, it would
@@ -592,6 +622,9 @@ chat at temperature 1. It stays 0.35.
 
 Prompts of fewer than 56 tokens are now read in short passes: 35 tokens 85 ms, not 117. At 60 the long pass is ahead, 132 ms
 against 139, at 200 it is 169 against 437.
+
+**Two more DFlash 2 drafters** (dari and universal, 31 December) are 14 to 16% slower than DSpine 2 on agent steps. In 39 to 45% of the places
+where DSpine 2 is wrong, the right token is its second or third: more training could give some 4 to 5%.
 
 **DSpine2, before porting it** (tencent/Qwen4-35B-A3B-DSpine2-b8 of Dec 25, their MLX code on the 5080). Our model wrote texts at
 temperature 1 (top-p 0.95, top-k 20). At every fifth token both drafters gave their odds for the 7 tokens that then came, and
@@ -846,6 +879,12 @@ No launch has more blocks than fit, and a block's loads come back together.
 - **recurrent asked for the convolution's inputs only after the state was there.** All asked for at the start: the end 0.3 to 1.2 us
   earlier with stamps, but nothing in the pass (0.38 / 0.46 / 0.50 ms before and after). Taken back.
 
+### Two agents at once (`raiko serve --turn`)
+
+48K tokens each, 400 written, both asked at the same time. Seconds until the first and the second are done: one after the other 2.7 and 5.3,
+in turns of 0.5 s 6.2 and 6.8, in turns of 2 s 2.7 and 5.4. Two seconds cost next to nothing, short turns a lot. Passes for both at once
+would give 1.3 times as much at best (calculated). Not built.
+
 ### Going from one kernel to another costs nothing (`raiko lab -k switch`)
 
 100 launches in a row, two or three kernels in turn against the mean of each alone, with shares of the L1 for shared memory from 1 to
@@ -944,6 +983,33 @@ and up 0.24 (480). 35 launches take under 8 us, 0.2 ms together. The model has f
 `draft_norm` looked slow there, 100 us on 8 blocks. It was the copy before it: 64 KB, of which 56 are the mask's embedding, always
 the same. Now only the first row is sent, the table of positions is not worked out anew for each draft, and the two kernels with
 one block a row have 1024 threads. All of that is worth 0.3%: 235.8 -> 236.6 tok/s in chat.
+
+### Which cores wait? (`raiko analyze MODEL IDS -t 4 -d DRAFTER`)
+
+Every kernel gets a stopwatch when it is loaded: each block notes its core, its start and its end. The launches of a real pass are done again
+with the same arguments. 4 tokens, ms of all launches of a kernel, those with the most to win:
+
+| | launches | time | reading | cores | busy | waiting for the last |
+|---|---|---|---|---|---|---|
+| mix | 81 | 1.81 | 0.48 | 80 | | |
+| route | 40 | 0.68 | 0.16 | 80 | 41% | 0.38 |
+| dense_4096 | 40 | 0.95 | 0.44 | 80 | 78% | 0.15 |
+| choose_best | 10 | 0.22 | 0.00 | 4 | 5% | 0.24 |
+| a draft's small steps, 13 kernels | | 0.85 | | 1 to 56 | 1 to 25% | |
+
+Do not trust it for `mix`: done again it takes half as long again as in the pass. "Busy" differs between runs, the time does not.
+
+What came of it, all with the same bits:
+
+- `route` picks the experts as soon as the router's 33 blocks are done, not all 97: 8 tokens 0.84 -> 0.75 ms, 4 tokens nothing.
+- 24 launches and copies fewer in a draft: 3.06 -> 2.99 ms. But the pass after it took 0.07 ms more, in two of two comparisons. Alone it takes
+  the same. Not explained.
+- Index blocks are chosen beside the first matrix, in one launch: 36 and 23 us one after the other, 46 together. We had hoped for 36. With the
+  launch it needs more, 0.04 ms a pass.
+- dense_4096 in 79 blocks of 416 threads: 0.02 to 0.03 ms less at 3 and 8 tokens, nothing at 4. Left as it was.
+
+**Agent steps: 290 to 293 tok/s before and after.** The same program differs by 3 from run to run, so gains this small only show per kernel. The
+idle cores are real, but most of these steps are too short to be worth a launch.
 
 ### Passes of 16
 

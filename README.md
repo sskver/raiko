@@ -41,6 +41,10 @@ there is no need for the CUDA toolkit: rustc makes the PTX, and the driver does 
 raiko serve model.gguf -d DSpine2/model.safetensors
 ```
 
+the second file of a split GGUF is the n-gram table. it stays in RAM, so a better one costs no speed: take the one in Q8_0 (22 GB) and not in Q4.
+name it like the second part of your model, or link to it under that name. it brings the 4 to 6 bit file 38% closer to the original model
+([measured](LAB.md#the-n-gram-table)).
+
 the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8). without `-d` it works too, only slower.
 
 | option | | default |
@@ -77,7 +81,8 @@ good to know:
 - images are left out, with a note in the prompt that says so
 - the model thinks at effort `low`, `high` or `xhigh`. `medium`, or none at all, becomes what `--effort` says, `max` becomes `xhigh`
 
-`raiko` alone lists the other commands: checks against a slow reference on the CPU, benchmarks, and experiments.
+`raiko` alone lists the other commands: checks against a slow reference on the CPU, benchmarks, and experiments. `raiko analyze` shows for each
+kernel of a pass how long it takes, how many of the 80 cores have work, and how long they wait for the last one.
 
 ## thanks
 
