@@ -460,7 +460,7 @@ fn main() -> Result<()> {
         ["pictures", path, ref cases @ ..] => {
             let m = Model::open(path)?;
             let gpu = Gpu::open(0)?;
-            let mut e = Engine::new(gpu, &m, 8192, model::KEEP, read::MOST, false)?;
+            let mut e = Engine::new(gpu, &m, 8192, model::KEEP, read::MOST, false, false)?;
             e.use_card()?;
             lab::pictures::compare(&mut e, cases)
         }
