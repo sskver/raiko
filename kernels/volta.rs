@@ -377,6 +377,7 @@ pub fn times(n: usize) -> usize {
 /// About P / log P times fewer shuffles than `lane_sum` for each.
 #[inline(always)]
 pub fn lane_sums<const P: usize>(mut v: [f32; P], lane: usize, lanes: usize) -> (usize, f32) {
+    const { assert!(P.is_power_of_two() && P <= 32, "a warp has 32 lanes for the sums") };
     let (mut o, mut n, mut k) = (lanes / 2, P, 0);
     while n > 1 {
         n /= 2;
