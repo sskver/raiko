@@ -388,6 +388,10 @@ impl Cache {
         self.shelf.borrow_mut().swap();
         Ok(())
     }
+    /// The engine has gone to its other conversation by itself.
+    pub fn swapped(&self) {
+        self.shelf.borrow_mut().swap();
+    }
     /// Gives the whole card to the conversation that is written. The other one can still come back from RAM.
     pub fn join(&mut self, e: &mut Engine) -> Result<()> {
         if e.other.as_ref().is_some_and(|o| !o.broken && !o.tokens.is_empty()) {

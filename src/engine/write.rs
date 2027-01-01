@@ -7,6 +7,7 @@ use anyhow::Result;
 use crate::engine::Engine;
 use crate::engine::cache::{self, Cache};
 use crate::engine::copy::Copies;
+use crate::engine::duet::{self, Line};
 use crate::engine::sample::Sampler;
 use crate::engine::spine::{How, Spine};
 use crate::model::Model;
@@ -37,6 +38,11 @@ pub trait Writer {
     /// Writes until the end of the text, `most` tokens, or `tell` says false: nobody wants the rest, or not now. What was
     /// read and written until then is remembered.
     fn write(&mut self, ask: Ask, tell: &mut dyn FnMut(News) -> bool) -> Result<()>;
+    /// Writes two answers at once, until `tell` says false for one of them. It hears whose news it is. No if these two cannot be written
+    /// at once, or not any more: what was told until then counts, and `write` goes on with each.
+    fn write_both(&mut self, _asks: [Ask; 2], _tell: &mut dyn FnMut(usize, News) -> bool) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// The real one.
@@ -71,6 +77,54 @@ impl Writer for Raiko<'_> {
         };
         generate(&mut self.e, self.m, &ask.prompt, &mut o, self.spine.as_ref(), &mut self.cache, &mut tell)?;
         Ok(())
+    }
+
+    fn write_both(&mut self, asks: [Ask; 2], tell: &mut dyn FnMut(usize, News) -> bool) -> Result<bool> {
+        let Some(cache) = &mut self.cache else { return Ok(false) };
+        // both have to be where they were left, or coming back costs more than it brings
+        if !self.e.holds(&asks[0].prompt, &asks[1].prompt) || !asks.iter().all(|a| a.images.is_empty()) || !self.e.plain() {
+            return Ok(false);
+        }
+        let end = self.m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
+        let picks = asks.iter().map(|a| if a.sampler.temperature > 0.0 { a.sampler.top_k.max(1) } else { 1 }).max().unwrap_or(1);
+        let mut left = [asks[0].most, asks[1].most];
+        let (mut lines, mut wanted) = (vec![], true);
+        for (i, ask) in asks.into_iter().enumerate() {
+            let Some(known) = cache::read_while(&mut self.e, Some(cache), &ask.prompt, &[], false, &mut |_| true)? else { return Ok(false) };
+            wanted &= tell(i, News::Reads { known });
+            let mut sampler = ask.sampler;
+            let first = sampler.target(&self.e.top(1, picks)?[0]);
+            let first = sampler.draw(&first);
+            left[i] -= 1;
+            wanted &= tell(i, News::Wrote(vec![first])) && first != end && left[i] > 0;
+            lines.push(Line::new(&ask.prompt, first, sampler, self.sure));
+        }
+        // reading the second one may have sent the first away
+        if self.e.other.is_none() {
+            return Ok(false);
+        }
+        let Ok(mut lines) = <[Line; 2]>::try_from(lines) else { return Ok(false) };
+        // the engine is at the second
+        self.e.swap_text()?;
+        cache.swapped();
+        if wanted {
+            let done = duet::both(&mut self.e, self.spine.as_ref(), &mut lines, picks, end, &mut |new| {
+                let mut more = true;
+                for i in 0..2 {
+                    let mut new = new[i].to_vec();
+                    new.truncate(left[i]);
+                    left[i] -= new.len();
+                    more &= tell(i, News::Wrote(new)) && left[i] > 0;
+                }
+                more
+            });
+            if done.is_err() {
+                // nobody knows which of them the engine was at: both come back from the cache
+                self.e.reset()?;
+            }
+            done?;
+        }
+        Ok(true)
     }
 }
 

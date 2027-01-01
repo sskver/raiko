@@ -159,101 +159,186 @@ impl Rules {
     }
 }
 
+/// What happens to an answer while it is its turn.
+struct Turn {
+    start: Instant,
+    /// when reading began and what was known then, and when the first tokens were there and how many, and the last
+    reads: Option<(Instant, usize)>,
+    writes: Option<(Instant, usize)>,
+    last: Instant,
+    wrote: Vec<usize>,
+    /// a turn has to get somewhere, however long it took to come back to the conversation
+    moved: bool,
+    /// its thoughts have to end here, and if they went round in circles, how long the circle is
+    closed: bool,
+    looped: Option<usize>,
+    /// the text or its room is at the end
+    over: bool,
+    /// nobody listens any more
+    gone: bool,
+}
+
+impl Turn {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { start: now, reads: None, writes: None, last: now, wrote: vec![], moved: false, closed: false, looped: None, over: false, gone: false }
+    }
+
+    /// Passes the news on. Says if the turn may end now.
+    fn hear(&mut self, job: &mut Job, rules: &Rules, limit: usize, news: News) -> bool {
+        let (news, may_wait) = match news {
+            News::Reads { known } => {
+                self.reads.get_or_insert((Instant::now(), known));
+                (News::Reads { known: *job.known.get_or_insert(known) }, std::mem::replace(&mut self.moved, true))
+            }
+            News::Wrote(new) => {
+                self.wrote.extend(&new);
+                self.last = Instant::now();
+                self.writes.get_or_insert((self.last, new.len()));
+                self.over = new.contains(&rules.end) || self.wrote.len() >= job.ask.most;
+                job.thoughts = job.thoughts.filter(|_| !new.iter().any(|t| rules.ends.contains(t))).map(|n| n + new.len());
+                self.looped = None;
+                if job.thoughts.is_none() {
+                    job.loops = None;
+                } else if rules.loops && !self.over {
+                    let watch = job.loops.get_or_insert_with(Loop::new);
+                    self.looped = new.iter().find_map(|&t| watch.push(t));
+                }
+                let room = self.wrote.len() + rules.closing.len() < job.ask.most;
+                self.closed = !self.over && room && (job.thoughts.is_some_and(|n| n >= limit) || self.looped.is_some());
+                (News::Wrote(new), !self.over)
+            }
+        };
+        self.gone = job.news.send(Ok(news)).is_err();
+        may_wait
+    }
+
+    /// Tokens after the first ones, and the seconds they took.
+    fn speed(&self) -> (usize, f64) {
+        self.writes.map_or((0, 0.0), |(first, before)| (self.wrote.len() - before, (self.last - first).as_secs_f64()))
+    }
+
+    /// The job as it goes on after this turn, if it does.
+    fn end(mut self, mut job: Job, rules: &Rules) -> Option<Job> {
+        if self.gone || self.over {
+            return None;
+        }
+        if self.closed {
+            let n = job.thoughts.take().unwrap_or(0);
+            job.loops = None;
+            match self.looped {
+                Some(p) => look::say("server", &format!("ended thoughts after {n} tokens (loop of {p})")),
+                None => look::say("server", &format!("ended thoughts after {n} tokens")),
+            }
+            self.wrote.extend(&rules.closing);
+            job.news.send(Ok(News::Wrote(rules.closing.clone()))).ok()?;
+        }
+        job.ask.most -= self.wrote.len();
+        // other chances than those it had
+        job.ask.sampler.seed = job.ask.sampler.seed.wrapping_add(1 + self.wrote.len() as u64);
+        job.ask.prompt.extend(self.wrote);
+        Some(job)
+    }
+}
+
 /// Writes answers until nobody can ask for more.
 pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
     // those that had no turn yet, and those that had
     let (mut fresh, mut open) = (VecDeque::<Job>::new(), VecDeque::<Job>::new());
     let mut was_fresh = false;
+    // two that could not be written at once have a turn each before it is tried again
+    let mut apart = 0usize;
     loop {
         if fresh.is_empty() && open.is_empty() {
             let Ok(job) = queue.recv() else { return };
             fresh.push_back(job);
         }
         fresh.extend(queue.try_iter());
+        if fresh.is_empty() && open.len() == 2 && apart == 0 && !rules.turn.is_zero() {
+            apart = if both(writer, queue, rules, &mut fresh, &mut open) { 0 } else { 2 };
+            was_fresh = false;
+            continue;
+        }
+        apart = apart.saturating_sub(1);
         // new ones first, for most are short. But not two in a row, or many of them could keep an old one waiting forever
         let new = open.is_empty() || !was_fresh && open.len() < rules.parallel;
         let Some(mut job) = (if new { fresh.pop_front() } else { None }).or_else(|| open.pop_front()) else { continue };
         was_fresh = new;
 
-        let start = Instant::now();
-        // when reading began and what was known then, and when the first token was there, and the last
-        let (mut reads, mut writes, mut last) = (None, None, start);
-        let (mut wrote, mut moved, mut paused, mut closed, mut looped) = (Vec::<usize>::new(), false, false, false, None);
+        let mut turn = Turn::new();
+        let mut paused = false;
         let limit = rules.thoughts(job.whole).min(job.budget.unwrap_or(usize::MAX));
         let result = writer.write(job.ask.clone(), &mut |news| {
             fresh.extend(queue.try_iter());
-            let (news, may_wait) = match news {
-                // a turn has to get somewhere, however long it took to come back to the conversation
-                News::Reads { known } => {
-                    reads.get_or_insert((Instant::now(), known));
-                    (News::Reads { known: *job.known.get_or_insert(known) }, std::mem::replace(&mut moved, true))
-                }
-                News::Wrote(new) => {
-                    wrote.extend(&new);
-                    last = Instant::now();
-                    let (first, before) = *writes.get_or_insert((last, new.len()));
-                    if wrote.len() > before {
-                        look::bar(false, |b| b.speed = (wrote.len() - before) as f64 / (last - first).as_secs_f64());
-                    }
-                    let over = new.contains(&rules.end) || wrote.len() >= job.ask.most;
-                    job.thoughts = job.thoughts.filter(|_| !new.iter().any(|t| rules.ends.contains(t))).map(|n| n + new.len());
-                    looped = None;
-                    if job.thoughts.is_none() {
-                        job.loops = None;
-                    } else if rules.loops && !over {
-                        let watch = job.loops.get_or_insert_with(Loop::new);
-                        for &t in &new {
-                            if let Some(p) = watch.push(t) {
-                                looped = Some(p);
-                                break;
-                            }
-                        }
-                    }
-                    let room = wrote.len() + rules.closing.len() < job.ask.most;
-                    closed = !over && room && (job.thoughts.is_some_and(|n| n >= limit) || looped.is_some());
-                    (News::Wrote(new), !over)
-                }
-            };
-            if job.news.send(Ok(news)).is_err() {
-                return false;
+            let may_wait = turn.hear(&mut job, rules, limit, news);
+            let (tokens, time) = turn.speed();
+            if tokens > 0 {
+                look::bar(false, |b| b.speed = tokens as f64 / time);
             }
             let others = !open.is_empty() || !fresh.is_empty() && rules.parallel > 1;
-            paused = may_wait && others && !rules.turn.is_zero() && start.elapsed() >= rules.turn;
-            !paused && !closed
+            // with only one other they are written at once, and the sooner the better: nobody has to finish a turn for that
+            let pair = apart == 0 && rules.parallel > 1 && open.len() + fresh.len() == 1 && !turn.wrote.is_empty();
+            paused = may_wait && others && !rules.turn.is_zero() && (pair || turn.start.elapsed() >= rules.turn);
+            !turn.gone && !paused && !turn.closed
         });
         // the first token still belongs to reading. A turn that ended before it does not say how much it read
-        if let (Some((began, known)), Some((first, before))) = (reads, writes) {
+        if let (Some((began, known)), Some((first, _))) = (turn.reads, turn.writes) {
+            let (tokens, time) = turn.speed();
             look::bar(true, |b| {
                 b.read = (b.read.0 + job.ask.prompt.len() - known, b.read.1 + (first - began).as_secs_f64());
-                b.wrote = (b.wrote.0 + wrote.len() - before, b.wrote.1 + (last - first).as_secs_f64());
+                b.wrote = (b.wrote.0 + tokens, b.wrote.1 + time);
             });
         }
         if let Err(e) = result {
-            look::say("engine", &format!("failed: {e:#}"));
-            // if the client is gone, nobody needs to know
-            let _ = job.news.send(Err(e));
-        } else if paused || closed {
-            if closed {
-                let n = job.thoughts.take().unwrap_or(0);
-                job.loops = None;
-                match looped {
-                    Some(p) => look::say("server", &format!("ended thoughts after {n} tokens (loop of {p})")),
-                    None => look::say("server", &format!("ended thoughts after {n} tokens")),
-                }
-                wrote.extend(&rules.closing);
-                if job.news.send(Ok(News::Wrote(rules.closing.clone()))).is_err() {
-                    continue;
-                }
+            fail(&job, e);
+        } else if paused || turn.closed {
+            if let Some(job) = turn.end(job, rules) {
+                // one whose thoughts were ended goes on, unless its turn is over too
+                if paused { open.push_back(job) } else { open.push_front(job) }
+                was_fresh |= !paused;
             }
-            job.ask.most -= wrote.len();
-            // other chances than those it had
-            job.ask.sampler.seed = job.ask.sampler.seed.wrapping_add(1 + wrote.len() as u64);
-            job.ask.prompt.extend(wrote);
-            // one whose thoughts were ended goes on, unless its turn is over too
-            if paused { open.push_back(job) } else { open.push_front(job) }
-            was_fresh |= !paused;
         }
     }
+}
+
+fn fail(job: &Job, e: anyhow::Error) {
+    look::say("engine", &format!("failed: {e:#}"));
+    // if the client is gone, nobody needs to know
+    let _ = job.news.send(Err(e));
+}
+
+/// Writes the two open answers in the same passes, until one is done, or a new request comes. Says no if the writer cannot do that
+/// with these two. Then nothing is lost, and they take turns.
+fn both(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules, fresh: &mut VecDeque<Job>, open: &mut VecDeque<Job>) -> bool {
+    let mut jobs: Vec<Job> = open.drain(..).collect();
+    let limits: Vec<usize> = jobs.iter().map(|j| rules.thoughts(j.whole).min(j.budget.unwrap_or(usize::MAX))).collect();
+    let mut turns = vec![Turn::new(), Turn::new()];
+    let asks = [jobs[0].ask.clone(), jobs[1].ask.clone()];
+    let result = writer.write_both(asks, &mut |i, news| {
+        fresh.extend(queue.try_iter());
+        turns[i].hear(&mut jobs[i], rules, limits[i], news);
+        let (a, b) = (turns[0].speed(), turns[1].speed());
+        if a.0 + b.0 > 0 {
+            look::bar(false, |bar| bar.speed = (a.0 + b.0) as f64 / a.1.max(b.1));
+        }
+        let t = &turns[i];
+        // both have to get somewhere before somebody else may interrupt
+        !t.gone && !t.closed && !t.over && (fresh.is_empty() || turns.iter().any(|t| t.wrote.is_empty()))
+    });
+    let (a, b) = (turns[0].speed(), turns[1].speed());
+    if a.0 + b.0 > 0 {
+        look::bar(true, |bar| bar.wrote = (bar.wrote.0 + a.0 + b.0, bar.wrote.1 + a.1.max(b.1)));
+    }
+    let did = match result {
+        Ok(did) => did,
+        Err(e) => {
+            let what = format!("{e:#}");
+            jobs.iter().for_each(|job| fail(job, anyhow::anyhow!("{what}")));
+            return true;
+        }
+    };
+    open.extend(jobs.into_iter().zip(turns).filter_map(|(job, turn)| turn.end(job, rules)));
+    did
 }
 
 #[cfg(test)]
@@ -274,8 +359,39 @@ mod tests {
         known: Vec<Vec<usize>>,
         passes: Vec<usize>,
         turns: usize,
+        /// can it write two at once, and how often has it: every third time it says no, or stops after a while
+        together: bool,
+        both: usize,
     }
     impl Writer for Counter {
+        fn write_both(&mut self, asks: [Ask; 2], tell: &mut dyn FnMut(usize, News) -> bool) -> Result<bool> {
+            self.both += 1;
+            if !self.together || self.both % 3 == 1 {
+                return Ok(false);
+            }
+            let mut texts = asks.map(|a| (a.prompt, a.most));
+            for (i, (text, _)) in texts.iter().enumerate() {
+                assert!(text[text.len() - 1] != END, "asked to go on with an answer that is over");
+                tell(i, News::Reads { known: text.len() - 1 });
+            }
+            for round in 0.. {
+                let mut more = round < 40 || self.both % 3 == 0;
+                for (i, (text, left)) in texts.iter_mut().enumerate() {
+                    let last = text[text.len() - 1];
+                    let new: Vec<usize> = (0..last).rev().take((1 + i).min(*left)).collect();
+                    *left -= new.len();
+                    text.extend(&new);
+                    self.passes.push(text[0]);
+                    more &= tell(i, News::Wrote(new)) && *left > 0;
+                }
+                std::thread::sleep(Duration::from_micros(300));
+                if !more {
+                    break;
+                }
+            }
+            self.known.extend(texts.map(|t| t.0));
+            Ok(self.both % 3 == 0)
+        }
         fn context(&self) -> usize {
             1000
         }
@@ -325,6 +441,9 @@ mod tests {
         allowed(prompts, turn, parallel, thoughts, None)
     }
     fn allowed(prompts: &[(Vec<usize>, usize)], turn: u64, parallel: usize, thoughts: usize, budget: Option<usize>) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+        written_by(&mut Counter::default(), prompts, turn, parallel, thoughts, budget)
+    }
+    fn written_by(writer: &mut Counter, prompts: &[(Vec<usize>, usize)], turn: u64, parallel: usize, thoughts: usize, budget: Option<usize>) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
         let (jobs, queue) = channel();
         let hear: Vec<_> = prompts.iter().map(|(prompt, most)| {
             let (news, hears) = channel();
@@ -333,8 +452,7 @@ mod tests {
             hears
         }).collect();
         drop(jobs);
-        let mut writer = Counter::default();
-        run(&mut writer, &queue, &Rules { turn: Duration::from_millis(turn), parallel, end: END, thoughts, loops: true, ends: [ANSWER, 901], closing: CLOSING.to_vec() });
+        run(writer, &queue, &Rules { turn: Duration::from_millis(turn), parallel, end: END, thoughts, loops: true, ends: [ANSWER, 901], closing: CLOSING.to_vec() });
         let mut known = vec![];
         let texts = hear.iter().map(|h| {
             let mut text = vec![];
@@ -349,7 +467,7 @@ mod tests {
             known.push(all[0]);
             text
         }).collect();
-        (texts, known, writer.passes)
+        (texts, known, writer.passes.clone())
     }
 
     fn prompts() -> Vec<(Vec<usize>, usize)> {
@@ -367,6 +485,20 @@ mod tests {
             for parallel in 1..=4 {
                 let (got, known, _) = all(&prompts(), turn, parallel);
                 assert!(got == want && known == [0; 4], "turns of {turn} ms, {parallel} at once");
+            }
+        }
+    }
+
+    #[test]
+    fn two_at_once_are_as_if_alone() {
+        for prompts in [prompts(), prompts()[..2].to_vec(), vec![(vec![100, 300], 999), (vec![200, 250], 999)], vec![(vec![100, 300], 90), (vec![200, 301], 91), (vec![300, 9], 999)]] {
+            for thoughts in [0, 40] {
+                let (want, ..) = allowed(&prompts, 0, 4, thoughts, None);
+                let mut writer = Counter { together: true, ..Default::default() };
+                let (texts, known, _) = written_by(&mut writer, &prompts, 1, 4, thoughts, None);
+                assert!(writer.both > 1, "never two at once");
+                assert_eq!(known, vec![0; prompts.len()]);
+                assert_eq!(texts, want);
             }
         }
     }

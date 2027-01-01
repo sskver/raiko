@@ -22,6 +22,13 @@ impl Engine<'_> {
         self.other.as_ref().is_some_and(|o| text(o) && text(&self.c))
     }
 
+    /// Are the two conversations on the card those of these prompts, up to their last token?
+    pub fn holds(&self, a: &[usize], b: &[usize]) -> bool {
+        let Some(other) = &self.other else { return false };
+        let at = |c: &Conversation, p: &[usize]| !c.broken && p.len() == c.tokens.len() + 1 && p.starts_with(&c.tokens);
+        at(&self.c, a) && at(other, b) || at(&self.c, b) && at(other, a)
+    }
+
     /// `swap` between two conversations that only have text: nobody has to look at their places.
     pub fn swap_text(&mut self) -> Result<()> {
         self.swap()?;

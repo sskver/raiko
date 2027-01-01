@@ -1218,6 +1218,23 @@ states and index lie in between. One alone loses nothing. Two whole sets of buff
   cancels, fails and refuses between turns, and was seen to fail with each of these two bugs put back.
 - `Engine::reset` forgot only one of the two at first. `raiko test` saw it, the server never would have.
 
+### Two answers in one pass (`raiko pair`)
+
+Matrices, hyper-connections, experts and the head only know rows, so a pass can have tokens of both conversations on the card
+(src/engine/pair.rs): first those of one, then the other's. Attention, recurrent states, the search and the n-grams run for each.
+
+| tokens of both | 2 | 5 | 8 | 12 | 16 |
+|---|---|---|---|---|---|
+| two passes, ms | 12.90 | 16.28 | 18.96 | 25.09 | 26.27 |
+| one for both | **8.81** | **12.01** | **14.49** | **19.74** | **23.15** |
+
+- 56 passes of 14 shapes, drafts taken back in between: all logits and drafts are the same to the last bit as alone.
+- Writing (src/engine/duet.rs), 20 answers, all the same text: by turns 288.7 tok/s, at once 333.4. Thoughts and chats 1.19 to 1.23x. Two that
+  copy gain nothing, for a copy fills a pass by itself: then each has its own.
+- In `serve`, two requests at once, s until both are done: lots of thoughts 13.5 -> **11.5**, two documents 10.2 -> 9.3, mixed 12.1 -> 11.2, where
+  the first one is done after 7.5 and not 12.1. At first each still had its turn of 2 s before they were put together: 12.4 for the thoughts.
+- Not yet: images, one drafting step for both.
+
 ## Images
 
 The image part is 27 layers, 1152 wide, that look at patches of 16x16 pixels. Each 32x32 pixels end as a token. It is a file of its own
