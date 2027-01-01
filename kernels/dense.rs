@@ -26,17 +26,24 @@ pub unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P
 ) {
     unsafe {
         let (rows, width) = (rows as usize, if half { CHUNK / 2 } else { CHUNKS * CHUNK });
-        let (t, x) = (thread(), shared());
+        let (t, x, step) = (thread(), shared(), threads());
         let scales = x + T * width;
+        let n4 = T * width / 16;
         let mut e = t;
-        while e < T * width / 16 {
+        while e + step < n4 {
+            let a = load4(xq.add(e * 4));
+            let b = load4(xq.add((e + step) * 4));
+            put4(x + e * 16, a);
+            put4(x + (e + step) * 16, b);
+            e += step * 2;
+        }
+        if e < n4 {
             put4(x + e * 16, load4(xq.add(e * 4)));
-            e += threads();
         }
         let mut e = t;
         while e < T * width / 32 {
             put_f32(scales + e * 4, load_f32(xd.add(e)));
-            e += threads();
+            e += step;
         }
         barrier();
 
@@ -45,7 +52,9 @@ pub unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P
         let lanes = 32 / per;
         // where this lane reads in a chunk: in `half` the chunk is two rows, and both read the same input
         let xl = lane % lanes;
-        let mut row = (at * (threads() / 32) + warp) * R * per;
+        let xb = hidden(x + xl * 16);
+        let sb = hidden(scales + (xl / 2) * 4);
+        let mut row = (at * (step / 32) + warp) * R * per;
         while row < rows {
             let mut w = [[[0u32; 4]; CHUNKS]; R];
             let mut s = [[0f32; CHUNKS]; R];
@@ -65,8 +74,7 @@ pub unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P
             while c < CHUNKS {
                 let mut k = 0;
                 while k < T {
-                    let at = k * width + c * CHUNK + xl * 16;
-                    let (v, vs) = (get4(x + at), get_f32(scales + at / 32 * 4));
+                    let (v, vs) = (get4(xb + k * width + c * CHUNK), get_f32(sb + k * (width / 8) + c * 64));
                     let mut r = 0;
                     while r < R {
                         let w = w[r][c];
@@ -81,7 +89,7 @@ pub unsafe fn dense<const CHUNKS: usize, const R: usize, const T: usize, const P
             let (i, v) = lane_sums(acc, lane, lanes);
             let (r, k) = (i / T, i % T);
             store_if(i < R * T && xl.is_multiple_of(lanes / P), y.add(k * rows + row + r * per + lane / lanes), v);
-            row += of * (threads() / 32) * R * per;
+            row += of * (step / 32) * R * per;
         }
     }
 }
@@ -107,6 +115,11 @@ dense! {
     dense_512_5: 1, 4, 5, false;
     dense_512_6: 1, 4, 6, false;
     dense_512_7: 1, 4, 7, false;
+    dense1_2048_3: 4, 1, 3, false;
+    dense1_2048_4: 4, 1, 4, false;
+    dense1_2048_5: 4, 1, 5, false;
+    dense1_2048_6: 4, 1, 6, false;
+    dense1_2048_7: 4, 1, 7, false;
     dense_2048_1: 4, 2, 1, false;
     dense_2048_2: 4, 2, 2, false;
     dense_2048_3: 4, 2, 3, false;
@@ -185,80 +198,122 @@ pub unsafe fn packed<const BITS: usize, const PAIRS: usize, const CHUNKS: usize,
 ) {
     unsafe {
         let (rows, width) = (rows as usize, CHUNKS * CHUNK);
-        let (t, x) = (thread(), shared());
+        let (t, x, step) = (thread(), shared(), threads());
         let scales = x + T * width;
+        let n4 = T * width / 16;
         let mut e = t;
-        while e < T * width / 16 {
+        while e + step < n4 {
+            let a = load4(xq.add(e * 4));
+            let b = load4(xq.add((e + step) * 4));
+            put4(x + e * 16, a);
+            put4(x + (e + step) * 16, b);
+            e += step * 2;
+        }
+        if e < n4 {
             put4(x + e * 16, load4(xq.add(e * 4)));
-            e += threads();
         }
         let mut e = t;
         while e < T * width / 32 {
             put_f32(scales + e * 4, load_f32(xd.add(e)));
-            e += threads();
+            e += step;
         }
         barrier();
         let (warp, lane) = (t / 32, t % 32);
-        let mut row = (at * (threads() / 32) + warp) * R;
+        let xb = hidden(x + lane * 16);
+        let sb = hidden(scales + (lane / 2) * 4);
+        let mut row = (at * (step / 32) + warp) * R;
         while row < rows {
-            let mut w = [[[0u32; 4]; PAIRS]; R];
-            let mut top = [[[0u32; 2]; PAIRS]; R];
-            let mut s = [[0f32; CHUNKS]; R];
-            let mut r = 0;
-            while r < R {
-                let mut c = 0;
-                while c < CHUNKS {
-                    if c % 2 == 0 {
-                        let p = c / 2;
-                        w[r][p] = load4(q.byte_add((row + r) * width / 2 + p * CHUNK + lane * 16));
-                        if BITS == 6 {
-                            top[r][p] = load2(high.add(((row + r) * (width / 32) + p * 32 + lane) * 2));
-                        }
-                    }
-                    s[r][c] = load_half(d.add(((row + r) * width + c * CHUNK + lane * 16) / 32));
-                    c += 1;
-                }
-                r += 1;
-            }
             let mut acc = [0f32; P]; // [R][T]
-            let mut c = 0;
-            while c < CHUNKS {
-                let (p, odd) = (c / 2, c % 2);
-                // once for all tokens
-                let mut u = [[0u32; 4]; R];
+            if BITS == 4 && R == 1 && PAIRS >= 4 && T >= 4 {
+                let load_pair = |p: usize| {
+                    let w = load4(q.byte_add(row * width / 2 + p * CHUNK + lane * 16));
+                    let s0 = load_half(d.add((row * width + p * 2 * CHUNK + lane * 16) / 32));
+                    let s1 = load_half(d.add((row * width + (p * 2 + 1) * CHUNK + lane * 16) / 32));
+                    (w, s0, s1)
+                };
+                let (mut cur, mut p, pairs) = (load_pair(0), 0, times(PAIRS));
+                while p < pairs {
+                    let (w, s0, s1) = cur;
+                    if p + 1 < pairs {
+                        cur = load_pair(p + 1);
+                    }
+                    let u0 = [w[0] & 0xf0f0_f0f0, w[1] & 0xf0f0_f0f0, w[2] & 0xf0f0_f0f0, w[3] & 0xf0f0_f0f0];
+                    let u1 = [(w[0] << 4) & 0xf0f0_f0f0, (w[1] << 4) & 0xf0f0_f0f0, (w[2] << 4) & 0xf0f0_f0f0, (w[3] << 4) & 0xf0f0_f0f0];
+                    let (xbp, sbp) = (xb + p * 2 * CHUNK, sb + p * 128);
+                    let mut k = 0;
+                    while k < T {
+                        let (v0, vs0) = (get4(xbp + k * width), get_f32(sbp + k * (width / 8)));
+                        let sum0 = dot4(u0[0], v0[0], dot4(u0[1], v0[1], dot4(u0[2], v0[2], dot4(u0[3], v0[3], 0))));
+                        acc[k] = fma(s0 * vs0, sum0 as f32, acc[k]);
+                        k += 1;
+                    }
+                    let mut k = 0;
+                    while k < T {
+                        let (v1, vs1) = (get4(xbp + k * width + CHUNK), get_f32(sbp + k * (width / 8) + 64));
+                        let sum1 = dot4(u1[0], v1[0], dot4(u1[1], v1[1], dot4(u1[2], v1[2], dot4(u1[3], v1[3], 0))));
+                        acc[k] = fma(s1 * vs1, sum1 as f32, acc[k]);
+                        k += 1;
+                    }
+                    p += 1;
+                }
+            } else {
+                let mut w = [[[0u32; 4]; PAIRS]; R];
+                let mut top = [[[0u32; 2]; PAIRS]; R];
+                let mut s = [[0f32; CHUNKS]; R];
                 let mut r = 0;
                 while r < R {
-                    let w = w[r][p];
-                    let mut j = 0;
-                    while j < 4 {
-                        u[r][j] = if BITS == 4 {
-                            (if odd == 0 { w[j] } else { w[j] << 4 }) & 0xf0f0_f0f0
-                        } else {
-                            (if odd == 0 { w[j] >> 2 } else { w[j] << 2 }) & 0x3c3c_3c3c | (top[r][p][odd] << ((3 - j) * 2)) & 0xc0c0_c0c0
-                        };
-                        j += 1;
+                    let mut c = 0;
+                    while c < CHUNKS {
+                        if c % 2 == 0 {
+                            let p = c / 2;
+                            w[r][p] = load4(q.byte_add((row + r) * width / 2 + p * CHUNK + lane * 16));
+                            if BITS == 6 {
+                                top[r][p] = load2(high.add(((row + r) * (width / 32) + p * 32 + lane) * 2));
+                            }
+                        }
+                        s[r][c] = load_half(d.add(((row + r) * width + c * CHUNK + lane * 16) / 32));
+                        c += 1;
                     }
                     r += 1;
                 }
-                let mut k = 0;
-                while k < T {
-                    let at = k * width + c * CHUNK + lane * 16;
-                    let (v, vs) = (get4(x + at), get_f32(scales + at / 32 * 4));
+                let mut c = 0;
+                while c < CHUNKS {
+                    let (p, odd) = (c / 2, c % 2);
+                    // once for all tokens
+                    let mut u = [[0u32; 4]; R];
                     let mut r = 0;
                     while r < R {
-                        let w = u[r];
-                        let sum = dot4(w[0], v[0], dot4(w[1], v[1], dot4(w[2], v[2], dot4(w[3], v[3], 0))));
-                        acc[r * T + k] = fma(s[r][c] * vs, sum as f32, acc[r * T + k]);
+                        let w = w[r][p];
+                        let mut j = 0;
+                        while j < 4 {
+                            u[r][j] = if BITS == 4 {
+                                (if odd == 0 { w[j] } else { w[j] << 4 }) & 0xf0f0_f0f0
+                            } else {
+                                (if odd == 0 { w[j] >> 2 } else { w[j] << 2 }) & 0x3c3c_3c3c | (top[r][p][odd] << ((3 - j) * 2)) & 0xc0c0_c0c0
+                            };
+                            j += 1;
+                        }
                         r += 1;
                     }
-                    k += 1;
+                    let mut k = 0;
+                    while k < T {
+                        let (v, vs) = (get4(xb + k * width + c * CHUNK), get_f32(sb + k * (width / 8) + c * 64));
+                        let mut r = 0;
+                        while r < R {
+                            let w = u[r];
+                            let sum = dot4(w[0], v[0], dot4(w[1], v[1], dot4(w[2], v[2], dot4(w[3], v[3], 0))));
+                            acc[r * T + k] = fma(s[r][c] * vs, sum as f32, acc[r * T + k]);
+                            r += 1;
+                        }
+                        k += 1;
+                    }
+                    c += 1;
                 }
-                c += 1;
             }
             let (i, v) = lane_sums(acc, lane, 32);
             let (r, k) = (i / T, i % T);
             store_if(i < R * T && lane.is_multiple_of(32 / P), y.add(k * rows + row + r), v);
-            row += of * (threads() / 32) * R;
+            row += of * (step / 32) * R;
         }
     }
 }

@@ -192,9 +192,9 @@ impl<'a> Spine<'a> {
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
             "spine_next", "spine_gate_q", "spine_round", "spine_seen", "spine_look", "spine_look_8", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
-            "dense_512_3", "dense_512_4", "dense_512_5", "dense_2048_3", "dense_2048_4", "dense_2048_5", "dense_2048_8", "dense_4096_4", "dense_4096_5", "dense_6144_4", "dense_6144_5", "recurrent_4", "recurrent_5",
+            "dense_512_3", "dense_512_4", "dense_512_5", "dense1_2048_3", "dense1_2048_4", "dense1_2048_5", "dense_2048_3", "dense_2048_4", "dense_2048_5", "dense_2048_8", "dense_4096_4", "dense_4096_5", "dense_6144_4", "dense_6144_5", "recurrent_4", "recurrent_5",
             "coarse_2048_3", "coarse_2048_4", "coarse_2048_5", "coarse_2048_8", "coarse_4096_4", "coarse_4096_5", "coarse_6144_4", "coarse_6144_5",
-            "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
+            "dense_512_6", "dense_512_7", "dense1_2048_6", "dense1_2048_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
         }
@@ -391,9 +391,12 @@ impl<'a> Spine<'a> {
     fn dense(&self, w: &Matrix, t: usize, [xq, xs]: [u64; 2], width: usize, y: u64) -> Result<()> {
         let rows = w.s.bytes * 16 / width;
         ensure!(rows * t <= ROOM, "a matrix makes too much");
-        let kind = if w.coarse { "coarse" } else { "dense" };
-        // two blocks must fit a core with their inputs
-        let blocks = (rows / 16).clamp(8, if width > N { 160 } else { 480 });
+        let narrow = !w.coarse && width == N && rows <= 640 && (3..=7).contains(&t);
+        let kind = if w.coarse { "coarse" } else if narrow { "dense1" } else { "dense" };
+        // blocks that match each kernel's rows-per-block and the card's 80 cores
+        let per = if width == 512 { 32 } else if narrow || width > N && !(w.coarse && width == 4096 && t == 1) { 8 } else { 16 };
+        let cap = if width > N { 160 } else { 480 };
+        let blocks = (rows / per).clamp(8, cap);
         self.run(&format!("{kind}_{width}_{t}"), blocks, 256, t * width * 9 / 8, &[w.q.ptr, w.s.ptr, xq, xs, y, rows as u64])
     }
     /// The same for one row of f32, with one of the matrices for the first rows, in bf16 if it is not `packed`.
