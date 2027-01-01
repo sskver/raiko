@@ -112,6 +112,8 @@ pub enum Memory {
 
 /// All that belongs to one conversation. The weights, the kernels and the work buffers know of none.
 pub struct Conversation {
+    /// its answer was stopped before the end, so somebody will go on with exactly this
+    pub open: bool,
     /// of each layer
     pub memory: Vec<Memory>,
     pub tokens: Vec<usize>,
@@ -166,6 +168,7 @@ impl Conversation {
             kept: 0,
             logged: 0,
             back: false,
+            open: false,
         })
     }
     /// Of the last pass, only the first `n` tokens stay.

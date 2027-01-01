@@ -426,7 +426,7 @@ impl Cache {
         let goes_on = |c: &Conversation| {
             let same = common(&c.tokens, prompt);
             // one that is there as a whole is better than one that has to go back, however much they share
-            if c.broken || 2 * same < c.tokens.len() { (false, 0) } else { (same == c.tokens.len(), same) }
+            if c.broken || (c.open || 2 * same < c.tokens.len()) && same < c.tokens.len() { (false, 0) } else { (same == c.tokens.len(), same) }
         };
         let (this, other) = (goes_on(&e.c), e.other.as_ref().map(goes_on));
         if other.is_some_and(|o| o > this) {

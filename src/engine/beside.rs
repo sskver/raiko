@@ -106,7 +106,7 @@ impl Engine<'_> {
             None => None,
         };
         let prev_lists = self.c.prev_lists.iter().map(|b| self.gpu.zeros(b.bytes)).collect::<Result<Vec<_>>>()?;
-        let new = Conversation { memory, tokens: vec![], broken: false, notes, far: None, prev_lists, prev_scored: 0.into(), prev_keep: 0.into(), kept: 0, logged: 0, back: true };
+        let new = Conversation { memory, tokens: vec![], broken: false, notes, far: None, prev_lists, prev_scored: 0.into(), prev_keep: 0.into(), kept: 0, logged: 0, back: true, open: false };
         self.wipe(&new)?;
         self.exchange_words()?;
         self.aside = self.c.far.take();

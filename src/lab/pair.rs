@@ -125,11 +125,14 @@ pub fn writer(e: Engine, m: &Model, spine: Option<Spine>, text: &[usize], n: usi
     }
     let short = short.context("the model never writes what comes next in this text")?;
     let mut bad = 0;
+    let alike = [&text[..short * 3 / 4], &text[text.len() - short / 4..]].concat();
     for (name, a, b, bent) in [
         ("one begins with all of the other", text, &text[..short], false),
         // neither is taken for the other at first, and after one more token it is
         ("the same, just over twice as long", &text[..2 * short + 1], &text[..short], false),
         ("the other way round", &text[..short], text, false),
+        // as two agents with the same tools, whose own part is still short
+        ("they begin alike", &text[..short], &alike, false),
         ("both are the same", text, text, false),
         ("after an image", &text[..short], &text[text.len() / 2..], true),
     ] {

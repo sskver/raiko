@@ -66,16 +66,22 @@ impl Writer for Raiko<'_> {
         // the tools and the system prompt end with the first two messages: new conversations start with the same
         let marks = ask.prompt.iter().enumerate().filter(|(_, t)| **t == end).map(|(i, _)| i + 1).take(2).filter(|m| m + ANSWER < ask.prompt.len()).collect();
         let mut o = Options { n: ask.most, sampler: ask.sampler, sure: self.sure, likeliest: false, endless: false, watch: false, slow: false, copy: true, marks };
-        let mut left = ask.most;
-        let mut tell = |news: News| match news {
-            News::Wrote(mut new) => {
-                new.truncate(left);
-                left -= new.len();
-                tell(News::Wrote(new))
-            }
-            reads => tell(reads),
+        let (mut left, mut stopped) = (ask.most, false);
+        let mut tell = |news: News| {
+            let go_on = match news {
+                News::Wrote(mut new) => {
+                    new.truncate(left);
+                    left -= new.len();
+                    let over = left == 0 || new.contains(&end);
+                    tell(News::Wrote(new)) || over
+                }
+                reads => tell(reads),
+            };
+            stopped |= !go_on;
+            go_on
         };
         generate(&mut self.e, self.m, &ask.prompt, &mut o, self.spine.as_ref(), &mut self.cache, &mut tell)?;
+        self.e.c.open = stopped;
         Ok(())
     }
 
