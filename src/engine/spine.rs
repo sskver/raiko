@@ -729,7 +729,7 @@ impl<'a> Spine<'a> {
         let [k, v] = seen.kv[l];
         let list = if self.moved[l].get() { &self.places[l] } else { &self.lists[l] };
         let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
-        self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
+        self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 84_224, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
         let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
         self.run("spine_gather", rows * NQH, 256, 256, &args)?;
         self.dense(&layer.output, rows, t, NQH * HD, b("y"))

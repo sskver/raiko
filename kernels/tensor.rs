@@ -69,11 +69,16 @@ pub unsafe fn load_sums(at: usize) -> Sums {
 /// To shared memory as rows of 20 floats, of which 16 count.
 #[inline(always)]
 pub unsafe fn store_sums(at: usize, s: Sums) {
+    unsafe { store_sums_strided(at, s, 20) }
+}
+/// To shared memory as rows of `pitch` floats (a multiple of 4), of which 16 count.
+#[inline(always)]
+pub unsafe fn store_sums_strided(at: usize, s: Sums, pitch: usize) {
     unsafe {
         asm!(
-            "wmma.store.d.sync.aligned.row.m16n16k16.shared.f32 [{}], {{{}, {}, {}, {}, {}, {}, {}, {}}}, 20;",
+            "wmma.store.d.sync.aligned.row.m16n16k16.shared.f32 [{}], {{{}, {}, {}, {}, {}, {}, {}, {}}}, {};",
             in(reg32) at as u32, in(reg32) s[0], in(reg32) s[1], in(reg32) s[2], in(reg32) s[3],
-            in(reg32) s[4], in(reg32) s[5], in(reg32) s[6], in(reg32) s[7], options(nostack)
+            in(reg32) s[4], in(reg32) s[5], in(reg32) s[6], in(reg32) s[7], in(reg32) pitch as u32, options(nostack)
         )
     }
 }

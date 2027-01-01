@@ -426,7 +426,7 @@ unsafe fn cell(i: usize, list: *const u32, far: usize, near: usize, blocks: usiz
 }
 
 /// All queries of one of the model's two heads of keys and values, and CELLS of its tokens: an unfinished softmax, relative to
-/// its largest score. Grid NKV * blocks / 16, block 256, 93,184 bytes.
+/// its largest score. Grid NKV * blocks / 16, block 256, 84,224 bytes.
 #[inline(always)]
 unsafe fn look<const INT8: bool>(
     q: *const f32,       // [ROWS][NQH][HD]
@@ -439,27 +439,19 @@ unsafe fn look<const INT8: bool>(
         let (t, sm) = (thread(), shared());
         let warp = t / 32;
         let (share, kv) = (block() / NKV, block() % NKV);
-        let queries = sm; // f16 [64][PITCH]
-        let cells = queries + 64 * PITCH * 2; // f16 [CELLS][PITCH], keys, then values
-        let scores = cells + CELLS * PITCH * 2; // f32 [64][CELLS]
-        let weights = scores + 64 * CELLS * 4; // f16 [64][CELLS + 8]
-        let fetch = |from: *const u16| {
-            let mut i = 0;
-            while i < CELLS * HD / 2048 {
-                let e = i * 2048 + t * 8;
-                let (c, d) = (e / HD, e % HD);
-                let (token, _) = cell(share * CELLS + c, list, far as usize, near as usize, blocks as usize, len as usize, own, ring, base);
-                put4(cells + (c * PITCH + d) * 2, crate::cells::open::<INT8>(crate::cells::load::<INT8>(from, token, kv, d)));
-                i += 1;
-            }
-        };
+        let queries = sm; // f16 [64][PITCH] (33,792 B)
+        let cells = queries + 64 * PITCH * 2; // f16 [CELLS][PITCH], keys, then values (33,792 B)
+        let scores = cells + CELLS * PITCH * 2; // f32 [64][CELLS] (16,384 B)
+        let cell_tok = scores + 64 * CELLS * 4; // u32 [CELLS]: token index or u32::MAX if dead (256 B)
+        let weights = sm; // f16 [64][CELLS + 8], aliases dead `queries` after QK (9,216 B)
+
         stamp(1);
-        put_f32(scores + (t / 16 * 20 + t % 16) * 4, t as u32 as f32);
-        barrier();
-        // which of the 16 x 16 values of a piece this lane has, the hardware tells
-        let mine = load_sums(scores).map(|v| v as u32 as usize);
-        let mut i = 0;
-        while i < 64 * HD / 1024 {
+        if t < CELLS {
+            let (tok, live) = cell(share * CELLS + t, list, far as usize, near as usize, blocks as usize, len as usize, own, ring, base);
+            put(cell_tok + t * 4, if live { tok as u32 } else { u32::MAX });
+        }
+        let (mut i, q_iters) = (0, times(64 * HD / 1024));
+        while i < q_iters {
             let e = i * 1024 + t * 4;
             let (r, d) = (e / HD, e % HD);
             let live = r < QUERIES;
@@ -468,14 +460,23 @@ unsafe fn look<const INT8: bool>(
             put2(queries + (r * PITCH + d) * 2, [pack(v[0], v[1]), pack(v[2], v[3])]);
             i += 1;
         }
+        barrier();
         stamp(2);
-        fetch(keys);
+        let (mut i, kv_iters) = (0, times(CELLS * HD / 2048));
+        while i < kv_iters {
+            let e = i * 2048 + t * 8;
+            let (c, d) = (e / HD, e % HD);
+            let tok = get(cell_tok + c * 4);
+            let token = if tok == u32::MAX { 0 } else { tok as usize };
+            put4(cells + (c * PITCH + d) * 2, crate::cells::open::<INT8>(crate::cells::load::<INT8>(keys, token, kv, d)));
+            i += 1;
+        }
         barrier();
         stamp(3);
         let (rows, side) = (warp / 2 * 16, warp % 2);
         let mut s = [[0f32; 8]; 2];
-        let mut d = 0;
-        while d < HD / 16 {
+        let (mut d, ds) = (0, times(HD / 16));
+        while d < ds {
             let a = load_inputs(queries + (rows * PITCH + d * 16) * 2, PITCH);
             let mut j = 0;
             while j < 2 {
@@ -484,20 +485,27 @@ unsafe fn look<const INT8: bool>(
             }
             d += 1;
         }
-        let mut i = 0;
-        while i < 16 {
-            let e = hidden(mine[i % 8]);
-            put_f32(scores + ((rows + e / 16) * CELLS + side * 32 + i / 8 * 16 + e % 16) * 4, s[i / 8][i % 8]);
-            i += 1;
-        }
+        store_sums_strided(scores + (rows * CELLS + side * 32) * 4, s[0], CELLS);
+        store_sums_strided(scores + (rows * CELLS + side * 32 + 16) * 4, s[1], CELLS);
         barrier();
         stamp(4);
+        // issue values loads before softmax so HBM latency hides behind exp/reduction
+        let mut vals = [[0u32; 4]; CELLS * HD / 2048];
+        let mut i = 0;
+        while i < CELLS * HD / 2048 {
+            let e = i * 2048 + t * 8;
+            let (c, d) = (e / HD, e % HD);
+            let tok = get(cell_tok + c * 4);
+            let token = if tok == u32::MAX { 0 } else { tok as usize };
+            vals[i] = crate::cells::load_early::<INT8>(values, token, kv, d);
+            i += 1;
+        }
         // four lanes a row
         let (row, first) = (t / 4, t % 4 * 16);
         let mut v = [f32::NEG_INFINITY; 16];
         let (mut most, mut i) = (f32::NEG_INFINITY, 0);
         while i < 16 {
-            let (_, live) = cell(share * CELLS + first + i, list, far as usize, near as usize, blocks as usize, len as usize, own, ring, base);
+            let live = get(cell_tok + (first + i) * 4) != u32::MAX;
             v[i] = if live { get_f32(scores + (row * CELLS + first + i) * 4) * (1.0 / 16.0) } else { v[i] };
             most = larger(most, v[i]);
             i += 1;
@@ -517,12 +525,18 @@ unsafe fn look<const INT8: bool>(
         store_if(one, sums.add((place + if one { row } else { 0 }) * 2), most);
         store_if(one, sums.add((place + if one { row } else { 0 }) * 2 + 1), sum);
         stamp(5);
-        fetch(values);
+        let mut i = 0;
+        while i < CELLS * HD / 2048 {
+            let e = i * 2048 + t * 8;
+            let (c, d) = (e / HD, e % HD);
+            put4(cells + (c * PITCH + d) * 2, crate::cells::open::<INT8>(vals[i]));
+            i += 1;
+        }
         barrier();
         stamp(6);
         let mut o = [[0f32; 8]; 8];
-        let mut c = 0;
-        while c < CELLS / 16 {
+        let (mut c, cs) = (0, times(CELLS / 16));
+        while c < cs {
             let a = load_inputs(weights + (rows * (CELLS + 8) + c * 16) * 2, CELLS + 8);
             let mut j = 0;
             while j < 8 {
@@ -531,19 +545,17 @@ unsafe fn look<const INT8: bool>(
             }
             c += 1;
         }
-        // a lane has values all over a piece. In shared memory, where queries and cells were, they come together again: writing
-        // each to where it belongs took longer than all the rest
+        // all warps are done with weights and cells; write the 64 x HD output tiles into shared memory
         barrier();
-        let mut i = 0;
-        while i < 64 {
-            let e = hidden(mine[i % 8]);
-            put_f32(queries + ((rows + e / 16) * HD + side * 128 + i / 8 * 16 + e % 16) * 4, o[i / 8][i % 8]);
-            i += 1;
+        let mut j = 0;
+        while j < 8 {
+            store_sums_strided(sm + (rows * HD + side * 128 + j * 16) * 4, o[j], HD);
+            j += 1;
         }
         barrier();
         let (mut e, end) = (t, hidden(QUERIES * HD / 4));
         while e < end {
-            store4(part.add(place * HD + e * 4), get4_f32(queries + e * 16));
+            store4(part.add(place * HD + e * 4), get4_f32(sm + e * 16));
             e += threads();
         }
         stamp(7);
