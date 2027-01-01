@@ -103,7 +103,8 @@ impl Engine<'_> {
             }
             None => None,
         };
-        let new = Conversation { memory, tokens: vec![], broken: false, notes, far: None, kept: 0, logged: 0, back: true };
+        let prev_lists = self.c.prev_lists.iter().map(|b| self.gpu.zeros(b.bytes)).collect::<Result<Vec<_>>>()?;
+        let new = Conversation { memory, tokens: vec![], broken: false, notes, far: None, prev_lists, prev_scored: 0.into(), prev_keep: 0.into(), kept: 0, logged: 0, back: true };
         self.wipe(&new)?;
         self.exchange_words()?;
         self.aside = self.c.far.take();
@@ -138,6 +139,7 @@ impl Engine<'_> {
         }
         self.placed = 0;
         self.c.notes.iter().for_each(Notes::forget_scores);
+        self.c.prev_scored.set(0);
         Ok(())
     }
     /// Each conversation has its own ring of the n-gram layer's last inputs.
@@ -181,6 +183,7 @@ impl Engine<'_> {
         // whichever way, this is the one from the back now
         self.wipe(&front)?;
         self.c.notes.iter().for_each(Notes::forget_scores);
+        self.c.prev_scored.set(0);
         // all blocks are at their own numbers, and the next pass sees to it that the finished ones are in RAM
         self.c.far = self.aside.take();
         self.c.far.as_mut().map_or(Ok(()), |f| f.reset())

@@ -121,6 +121,10 @@ pub struct Conversation {
     pub notes: Option<Notes>,
     /// old keys and values in RAM, if the context may get longer than the card has room for
     pub far: Option<Far>,
+    /// last short pass's chosen block IDs per attention layer (`[WIDE][KEEP]`), used to seed the exact filter
+    prev_lists: Vec<Buffer>,
+    pub(crate) prev_scored: Cell<usize>,
+    prev_keep: Cell<usize>,
     /// tokens of the last pass that stay
     pub kept: usize,
     /// of those, the ones whose updates recurrent states still wait for
@@ -148,12 +152,17 @@ impl Conversation {
                 }
             })
         };
+        let attns = m.layers.iter().filter(|k| **k == Kind::Attention).count();
+        let prev_lists = (0..attns).map(|_| gpu.zeros(WIDE * KEEP * 4)).collect::<Result<Vec<_>>>()?;
         Ok(Self {
             memory: m.layers.iter().map(memory).collect::<Result<_>>()?,
             tokens: vec![],
             broken: false,
             notes: None,
             far: None,
+            prev_lists,
+            prev_scored: Cell::new(0),
+            prev_keep: Cell::new(0),
             kept: 0,
             logged: 0,
             back: false,
@@ -166,6 +175,7 @@ impl Conversation {
         (self.logged, self.kept) = (n, n);
         if n == 0 {
             self.notes.iter().for_each(Notes::forget_scores);
+            self.prev_scored.set(0);
         }
     }
 }
@@ -220,6 +230,8 @@ pub struct Kernels {
     choose_some: Kernel,
     choose_final: Kernel,
     choose_narrow: Kernel,
+    choose_seed: Kernel,
+    choose_filter_final: Kernel,
     gather: Kernel,
     pub ngram_gate: Kernel,
     pub ngram_conv: Kernel,
@@ -386,6 +398,8 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
         choose_some: large.kernel("choose_some")?,
         choose_final: large.kernel("choose_final")?,
         choose_narrow: large.kernel("choose_narrow")?,
+        choose_seed: large.kernel("choose_seed")?,
+        choose_filter_final: large.kernel("choose_filter_final")?,
         gather: large.kernel("attention_gather")?,
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
@@ -745,6 +759,7 @@ impl<'a> Engine<'a> {
             notes.rings.iter().try_for_each(Buffer::clear)?;
             notes.forget_scores();
         }
+        self.c.prev_scored.set(0);
         if let Some(far) = &mut self.c.far {
             far.reset()?;
         }
@@ -982,6 +997,7 @@ impl<'a> Engine<'a> {
         if let Some(notes) = &self.c.notes {
             notes.forget_scores();
         }
+        self.c.prev_scored.set(0);
     }
 
     /// The same with old keys and values in RAM. See `Far::take_over` for what has to be on the card.
@@ -1109,15 +1125,23 @@ impl<'a> Engine<'a> {
                     let prepare = if chooses { (&self.k.index, IXH + 2) } else { (&self.k.prepare, NQH + NKV + IXH + 2) };
                     prepare.0.launch(t * prepare.1, (256, 1), 32 + HD * 4, &args)?;
                     let notes = self.c.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.lists[i])));
+                    let attn = attention(l);
                     let mut list = &self.long.1.list;
                     if chooses {
                         let save = notes.filter(|(n, _)| self.keep <= n.cap);
                         if let Some((_, dest)) = save {
                             list = dest;
+                        } else if self.keep <= KEEP {
+                            list = &self.c.prev_lists[attn];
                         }
+                        let prev = if self.c.prev_scored.get() > 0 && self.c.kept > 0 && self.c.kept <= self.c.prev_scored.get() && self.c.prev_keep.get() == self.keep && self.keep <= KEEP {
+                            list.ptr + ((self.c.kept - 1) * self.keep * 4) as u64
+                        } else {
+                            0
+                        };
                         // few cores can choose, so the others do the matrix meanwhile
                         self.score(t, self.c.tokens.len(), s.iq.ptr, pooled, false, None)?;
-                        self.choose_beside(t, self.long.1.scores.ptr, i, list, save.is_some())?;
+                        self.choose_beside(t, self.long.1.scores.ptr, i, list, save.is_some(), prev)?;
                         self.k.cells.launch(t * (NQH + NKV), (256, 1), 32 + HD * 4, &args)?;
                     }
                     let asked = chooses;
@@ -1183,23 +1207,36 @@ impl<'a> Engine<'a> {
         if blocks / parts <= keep || t * parts * keep * 8 > self.long.1.some.bytes { 1 } else { parts }
     }
     /// `choose_from` for a short pass at the end of the tokens, and an attention layer's first matrix.
-    fn choose_beside(&self, t: usize, scores: u64, w: &Dense, list: &Buffer, save_scores: bool) -> Result<()> {
+    fn choose_beside(&self, t: usize, scores: u64, w: &Dense, list: &Buffer, save_scores: bool, prev: u64) -> Result<()> {
         let (s, long, position) = (&self.w, &self.long.1, self.c.tokens.len());
         let parts = self.choosers(t, position, self.keep);
+        let cap = (long.some.bytes / (t * 8)).min(8192);
+        let use_filter = parts > 1 && self.keep <= KEEP && cap >= self.keep * 4;
         let to = if parts > 1 { &long.some } else { list };
+        let stride = (self.context / POOL) as u64;
         let [t64, keep, parts64] = [t, self.keep, parts].map(|n| n as u64);
         let k = self.k.of(t);
         let kernel = match w { Dense::Eight(_) => &k.choose_dense, Dense::Six(_) => &k.choose_six };
+        let bounds_ptr = if use_filter { long.bounds.ptr } else { 0 };
+        let cap_arg = if use_filter { cap as u64 } else { save_scores as u64 };
         let args = [
-            &[scores, (self.context / POOL) as u64, to.ptr, keep, position as u64, parts64], &pointers(w.slice())[..],
+            &[scores, stride, to.ptr, bounds_ptr, cap_arg, keep, position as u64, parts64], &pointers(w.slice())[..],
             &[s.xq.ptr, s.xs.ptr, s.rows.ptr, ATTENTION_ROWS as u64],
         ].concat();
         // SAFETY: choose.rs's parameters
         unsafe {
+            if use_filter {
+                self.k.choose_seed.launch(t, (256, 1), 1024 + 64 + 8 + 128 + 1024 * 8, &[scores, stride, prev, keep, long.bounds.ptr, keep, position as u64])?;
+            }
             kernel.launch(t * parts + 480, (256, 1), t * N * 9 / 8, &args)?;
             if parts > 1 {
                 let out_scores = if save_scores { list.ptr + (t * self.keep * 4) as u64 } else { 0 };
-                self.k.choose_final.launch(t, (256, 1), 1024 + 64 + 16, &[long.some.ptr, list.ptr, out_scores, t64, keep, parts64])?;
+                if use_filter {
+                    let shared = 1024 + 64 + 8 + self.keep.next_power_of_two() * 8;
+                    self.k.choose_filter_final.launch(t, (256, 1), shared, &[scores, stride, long.some.ptr, long.bounds.ptr, list.ptr, out_scores, t64, keep, position as u64, cap as u64])?;
+                } else {
+                    self.k.choose_final.launch(t, (256, 1), 1024 + 64 + 16, &[long.some.ptr, list.ptr, out_scores, t64, keep, parts64])?;
+                }
             }
         }
         Ok(())
@@ -1373,6 +1410,9 @@ impl<'a> Engine<'a> {
         unsafe { self.head([at(&self.w.xq, N), at(&self.w.xs, N / 8)], rows)? };
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
+        let chose = (self.c.tokens.len() + t) / POOL > self.keep && self.keep <= KEEP;
+        self.c.prev_scored.set(if chose { t } else { 0 });
+        self.c.prev_keep.set(self.keep);
         self.c.tokens.extend(tokens);
         self.c.broken = false;
         self.c.kept = t;

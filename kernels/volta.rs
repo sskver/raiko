@@ -194,6 +194,42 @@ pub unsafe fn count_if(yes: bool, at: usize) {
             in(reg32) yes as u32, in(reg32) at as u32, options(nostack));
     }
 }
+/// Bitwise-ORs `bits` into a shared-memory word, if `yes`.
+#[inline(always)]
+pub unsafe fn or_shared_if(yes: bool, at: usize, bits: u32) {
+    unsafe {
+        asm!("{{ .reg .pred yes; setp.ne.s32 yes, {y}, 0; @yes red.shared.or.b32 [{a}], {b}; }}",
+            y = in(reg32) yes as u32, a = in(reg32) at as u32, b = in(reg32) bits, options(nostack));
+    }
+}
+/// Atomically adds `v` to a global u32 and returns its previous value.
+#[inline(always)]
+pub unsafe fn atomic_add_u32(p: *mut u32, v: u32) -> u32 {
+    let old: u32;
+    unsafe { asm!("atom.global.add.u32 {}, [{}], {};", out(reg32) old, in(reg64) p, in(reg32) v, options(nostack)) };
+    old
+}
+/// Broadcasts `v` from `lane` to all lanes of the warp.
+#[inline(always)]
+pub fn shfl_idx_u32(v: u32, lane: u32) -> u32 {
+    let out: u32;
+    unsafe { asm!("shfl.sync.idx.b32 {}, {}, {}, 31, 0xffffffff;", out(reg32) out, in(reg32) v, in(reg32) lane, options(nostack)) };
+    out
+}
+/// Max of a u32 across all 32 lanes of a warp.
+#[inline(always)]
+pub fn lane_max_u32(mut v: u32) -> u32 {
+    let mut o = 16u32;
+    while o > 0 {
+        let other: u32;
+        unsafe { asm!("shfl.sync.bfly.b32 {}, {}, {}, 31, 0xffffffff;", out(reg32) other, in(reg32) v, in(reg32) o, options(nostack)) };
+        if other > v {
+            v = other;
+        }
+        o /= 2;
+    }
+    v
+}
 /// The sum over each group of `lanes` (a power of two) neighbouring lanes of the warp, in all of them.
 #[inline(always)]
 pub fn lane_sum(mut v: f32, lanes: usize) -> f32 {

@@ -613,26 +613,40 @@ fn few(gpu: &Gpu) -> Result<()> {
     Ok(())
 }
 
-/// The search for the best index blocks: one core a token, and many.
+/// The search for the best index blocks: one core a token, many, and the exact lower-bound filter with fallback.
 fn choose(gpu: &Gpu) -> Result<()> {
     const KEEP: usize = 512;
+    const CAP: usize = 8192;
     const T: usize = 8;
     let module = gpu.module(PTX, Some(64))?;
     let (one, some, last) = (module.kernel("choose_best")?, module.kernel("choose_some")?, module.kernel("choose_final")?);
+    let (seed_k, filter_k, ffinal_k) = (module.kernel("choose_seed")?, module.kernel("choose_filter")?, module.kernel("choose_filter_final")?);
     let most = 1 << 18;
-    let (list, room) = (gpu.zeros(T * KEEP * 4)?, gpu.alloc(T * 32 * KEEP * 8)?);
+    let (list, room, bounds) = (gpu.zeros(T * KEEP * 4)?, gpu.alloc(T * 32 * KEEP * 8)?, gpu.zeros(T * 4 * 4)?);
     let mut x = 7u32;
-    // many scores are 0, as real ones are; and once only 50 different ones, so that ties decide
-    for (what, kinds) in [("scores", 0), ("50 different scores", 50)] {
-        let v: Vec<f32> = (0..T * most).map(|_| {
-            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-            let v = (x as f32 / u32::MAX as f32 - 0.4).max(0.0);
-            if kinds > 0 { (v * kinds as f32).floor() } else { v }
-        }).collect();
-        let scores = gpu.upload(&v)?;
-        for blocks in [2048usize, 4100, 8192, 16384, 53001, 126003, 248000] {
-            for t in [1usize, 5, 8] {
-                // the tokens stand at different places of their block
+    let mut next_u32 = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    // realistic correlated multi-token scores (50% shared heavy-tailed peak across tokens), plus ties, zeros, and sudden shift
+    let base_scores: Vec<f32> = (0..most).map(|_| {
+        let u = next_u32() as f32 / u32::MAX as f32;
+        if u > 0.995 { 10.0 + u * 5.0 } else { (u - 0.5).max(0.0) }
+    }).collect();
+    let correlated: Vec<f32> = (0..T * most).map(|i| {
+        let b = base_scores[i % most];
+        let noise = (next_u32() as f32 / u32::MAX as f32 - 0.5) * 2.0;
+        (b + noise).max(0.0)
+    }).collect();
+    let cases: [(&str, Vec<f32>); 5] = [
+        ("correlated", correlated),
+        ("50 different scores", (0..T * most).map(|_| ((next_u32() as f32 / u32::MAX as f32 - 0.4).max(0.0) * 50.0).floor()).collect()),
+        ("binary ties", (0..T * most).map(|_| if next_u32() % 5 == 0 { 1.0 } else { 0.0 }).collect()),
+        ("all zeros", vec![0.0; T * most]),
+        ("sudden shift", (0..T * most).map(|i| if i % most < 8000 { 10.0 + (next_u32() % 100) as f32 } else { (next_u32() as f32 / u32::MAX as f32 - 0.8).max(0.0) }).collect()),
+    ];
+    let mut prev_host = vec![0u32; KEEP];
+    for (what, v) in &cases {
+        let scores = gpu.upload(v)?;
+        for blocks in [2048usize, 4100, 15000, 50000, 125000] {
+            for t in [1usize, 4, 8] {
                 let position = (blocks * 4 - 3) as u64;
                 let shared = 1024 + 64 + 16;
                 list.clear()?;
@@ -640,9 +654,13 @@ fn choose(gpu: &Gpu) -> Result<()> {
                 let old = best(gpu, || unsafe { one.launch(t, (256, 1), shared, &[scores.ptr, most as u64, list.ptr, KEEP as u64, position]) })?;
                 let read = || -> Result<Vec<u32>> { Ok(list.read_f32(t * KEEP)?.iter().map(|v| v.to_bits()).collect()) };
                 let want = read()?;
-                ensure!(want.iter().any(|b| *b > 0), "nothing chosen");
+                if *what != "all zeros" {
+                    ensure!(want.iter().any(|b| *b > 0), "nothing chosen");
+                } else {
+                    ensure!(want[..KEEP].iter().enumerate().all(|(i, b)| *b == i as u32), "all zeros must pick 0..KEEP");
+                }
                 print!("{what:<20} {:>8} tokens {t} a pass, us: {:>7.1}", blocks * 4, old * 1e3);
-                for parts in [4usize, 8, 16, 32] {
+                for parts in [4usize, 8, 16] {
                     if (blocks - 1) / parts <= KEEP {
                         continue;
                     }
@@ -652,10 +670,38 @@ fn choose(gpu: &Gpu) -> Result<()> {
                         some.launch(t * parts, (256, 1), shared, &[scores.ptr, most as u64, room.ptr, t as u64, KEEP as u64, position, parts as u64])?;
                         last.launch(t, (256, 1), shared, &[room.ptr, list.ptr, 0, t as u64, KEEP as u64, parts as u64])
                     })?;
-                    ensure!(read()? == want, "{blocks} blocks, {t} tokens, {parts} parts: other blocks");
-                    print!("  {parts:>2}: {:>6.1}", ms * 1e3);
+                    ensure!(read()? == want, "{what} {blocks} blocks, {t} tokens, {parts} parts: some+final differs");
+                    print!("  s{parts}:{:>5.1}", ms * 1e3);
                 }
+                // test exact filter with (a) stale/sudden-change prev, (b) fresh prev (want[0..KEEP]), and (c) null prev
+                let parts = match blocks { 0..8192 => 4, 8192..32768 => 4, 32768..98304 => 8, _ => 16 };
+                let seed_sh = 1024 + 64 + 8 + 128 + 1024 * 8;
+                let fin_sh = 1024 + 64 + 8 + KEEP * 8;
+                let stale_prev = gpu.upload(&prev_host)?;
+                let fresh_prev = gpu.upload(&want[..KEEP])?;
+                for (tag, prev_ptr) in [("null", 0u64), ("stale", stale_prev.ptr), ("fresh", fresh_prev.ptr)] {
+                    list.clear()?;
+                    // SAFETY: choose_seed + choose_filter + choose_filter_final parameters
+                    let fms = best(gpu, || unsafe {
+                        seed_k.launch(t, (256, 1), seed_sh, &[scores.ptr, most as u64, prev_ptr, KEEP as u64, bounds.ptr, KEEP as u64, position])?;
+                        filter_k.launch(t * parts, (256, 1), 0, &[scores.ptr, most as u64, room.ptr, bounds.ptr, t as u64, KEEP as u64, position, parts as u64, CAP as u64])?;
+                        ffinal_k.launch(t, (256, 1), fin_sh, &[scores.ptr, most as u64, room.ptr, bounds.ptr, list.ptr, 0, t as u64, KEEP as u64, position, CAP as u64])
+                    })?;
+                    ensure!(read()? == want, "{what} {blocks} blocks, {t} tokens, filter({tag}): differs from choose_best");
+                    if tag == "fresh" {
+                        print!("  flt:{:>5.1}", fms * 1e3);
+                    }
+                }
+                // also force overflow fallback with tiny cap = KEEP
+                list.clear()?;
+                unsafe {
+                    seed_k.launch(t, (256, 1), seed_sh, &[scores.ptr, most as u64, stale_prev.ptr, KEEP as u64, bounds.ptr, KEEP as u64, position])?;
+                    filter_k.launch(t * parts, (256, 1), 0, &[scores.ptr, most as u64, room.ptr, bounds.ptr, t as u64, KEEP as u64, position, parts as u64, KEEP as u64])?;
+                    ffinal_k.launch(t, (256, 1), fin_sh, &[scores.ptr, most as u64, room.ptr, bounds.ptr, list.ptr, 0, t as u64, KEEP as u64, position, KEEP as u64])?;
+                }
+                ensure!(read()? == want, "{what} {blocks} blocks, {t} tokens, forced fallback: differs from choose_best");
                 println!();
+                prev_host.copy_from_slice(&want[..KEEP]);
             }
         }
     }

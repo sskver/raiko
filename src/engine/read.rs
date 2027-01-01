@@ -104,6 +104,8 @@ pub struct Work {
     pub list: Buffer,
     /// what the first half of the search leaves for the second, for the tokens of a short pass
     pub some: Buffer,
+    /// per-token `[lb, b_cut, count, pad]` for exact lower-bound filtering
+    pub bounds: Buffer,
     counts: Buffer,
 }
 
@@ -180,6 +182,7 @@ impl Work {
             scores: gpu.alloc(ATTEND * context / POOL * 4)?,
             list: gpu.alloc(ATTEND * keep * 4)?,
             some: gpu.alloc(WIDE * CHOOSERS * keep * 8)?,
+            bounds: gpu.zeros(WIDE * 4 * 4)?,
             counts: gpu.zeros(ATTEND / 2 * 4)?,
         })
     }
@@ -611,6 +614,7 @@ impl Engine<'_> {
         self.c.broken = false;
         self.c.logged = 0;
         self.c.notes.iter().for_each(|n| n.forget_scores());
+        self.c.prev_scored.set(0);
         Ok(())
     }
 }
