@@ -716,12 +716,12 @@ impl<'a> Spine<'a> {
         both("slot_init")?;
         self.plain("slot_init.down.weight", "", b("both"), b("t1"), 2 * N)?;
         silu(b("t1"), b("low"), 6 * 512)?;
-        self.run("spine_slots", 6 * 8, 256, 0, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), seen.size.to_bits() as u64])?;
+        let rows = self.rows.get();
+        self.run("spine_slots", (rows - 1) * 8, 128, 512 * 4, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), seen.size.to_bits() as u64])?;
         add(b("first"), b("raw"), b("h"), N)?;
 
         self.plain("context_proj.weight", "", b("six"), b("base"), 6 * N)?;
         self.run("spine_context", 5 * 8, 256, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
-        let rows = self.rows.get();
         let [q, s] = [b("tq"), b("ts")];
         self.run("spine_norm_q", LAYERS, 1024, 128, &[b("t1"), 0, w("context_norm.weight"), b("t2"), q, s])?;
         for (l, layer) in self.layers.iter().enumerate() {
@@ -739,8 +739,8 @@ impl<'a> Spine<'a> {
         let [q_norm, k_norm, q_scale, sinks] = layer.rest.each_ref().map(|b| b.ptr);
         let keys = 2 * NQH * HD;
         let stride = QKV as u64;
-        let args = [b("rows"), q_norm, k_norm, q_scale, b("rope"), b("turned_q"), b("turned_k"), stride];
-        self.run("spine_turn", ROWS * (NQH + NKV), 256, 32 + HD * 4, &args)?;
+        let args = [b("rows"), q_norm, k_norm, q_scale, b("rope"), b("turned_q"), b("turned_k"), stride, rows as u64];
+        self.run("spine_turn", rows * (NQH + NKV), 256, 32 + HD * 4, &args)?;
         let shares = (seen.blocks * POOL).div_ceil(SHARE);
         ensure!(shares <= SHARES, "too many cells");
         let [k, v] = seen.kv[l];
@@ -748,7 +748,7 @@ impl<'a> Spine<'a> {
         let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
         self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 84_224, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
         let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
-        self.run("spine_gather", rows * NQH, 256, 256, &args)?;
+        self.run("spine_gather", rows * NQH, 256, 800, &args)?;
         self.dense(&layer.output, rows, t, NQH * HD, b("y"))
     }
 

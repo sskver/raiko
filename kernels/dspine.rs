@@ -113,19 +113,44 @@ pub unsafe extern "ptx-kernel" fn spine_add(x: *const f32, base: *const f32, y: 
     }
 }
 
-/// The rows after the first: size (slot + low up). Grid (ROWS - 1) * 8, block 256.
+/// The rows after the first: size (slot + low up). Grid (rows - 1) * 8, block 128, 2048 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_slots(low: *const f32, up: *const u16, slot: *const f32, y: *mut f32, size: f32) {
     unsafe {
-        let at = block() * 256 + thread();
-        let (row, c) = (at / N, at % N);
-        let (mut sum, mut r) = (0.0, 0);
-        while r < 512 {
-            let u = f32::from_bits(load_u16(up.add((row * 512 + r) * N + c)) << 16);
-            sum = fma(load_f32(low.add(row * 512 + r)), u, sum);
+        let (t, sm) = (thread(), shared());
+        let pair = block() * 128 + t;
+        let (row, cp) = (pair / (N / 2), pair % (N / 2));
+        // stage low[row][0..512] once for all 128 threads in the block (4 floats each)
+        put4(sm + t * 16, load4(low.add(row * 512 + t * 4) as *const u32));
+        barrier();
+        let mut up_col = (up as *const u32).add(row * 512 * (N / 2) + cp);
+        let (mut sum0, mut sum1, mut r, end) = (0.0, 0.0, 0usize, times(32));
+        while r < end {
+            let mut u = [0u32; 16];
+            let mut i = 0;
+            while i < 16 {
+                u[i] = load_u32(up_col.add(i * (N / 2)));
+                i += 1;
+            }
+            let mut g = 0;
+            while g < 4 {
+                let l = get4_f32(sm + (r * 16 + g * 4) * 4);
+                let mut k = 0;
+                while k < 4 {
+                    let [a, b] = wide(u[g * 4 + k]);
+                    sum0 = fma(l[k], a, sum0);
+                    sum1 = fma(l[k], b, sum1);
+                    k += 1;
+                }
+                g += 1;
+            }
+            up_col = up_col.add(16 * (N / 2));
             r += 1;
         }
-        store_if(true, y.add(at), size * (load_f32(slot.add(at)) + sum));
+        let at = pair * 2;
+        let s = load2(slot.add(at) as *const u32).map(f32::from_bits);
+        store_if(true, y.add(at), size * (s[0] + sum0));
+        store_if(true, y.add(at + 1), size * (s[1] + sum1));
     }
 }
 /// For each layer: base + its shares of the six inputs. Grid 5 * 8, block 256.
@@ -145,18 +170,18 @@ pub unsafe extern "ptx-kernel" fn spine_context(base: *const f32, six: *const f3
 
 /// The queries, then the keys, of rows `stride` apart: normed by 1 + gamma, turned by the row's position, and the queries scaled by
 /// 1 + scale. In a row, the queries are 2 HD apart, and the keys come after them. rope: [ROWS][cosines, sines].
-/// Grid ROWS * (NQH + NKV), block 256.
+/// Grid rows * (NQH + NKV), block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_turn(
-    x: *const f32, q_gamma: *const f32, k_gamma: *const f32, scale: *const f32, rope: *const f32, q: *mut f32, k: *mut f32, stride: u32,
+    x: *const f32, q_gamma: *const f32, k_gamma: *const f32, scale: *const f32, rope: *const f32, q: *mut f32, k: *mut f32, stride: u32, rows: u32,
 ) {
     unsafe {
-        let (t, at, sm) = (thread(), block(), shared());
-        let asks = at < ROWS * NQH;
-        let (row, head) = if asks { (at / NQH, at % NQH) } else { ((at - ROWS * NQH) / NKV, (at - ROWS * NQH) % NKV) };
+        let (t, at, sm, rows) = (thread(), block(), shared(), rows as usize);
+        let asks = at < rows * NQH;
+        let (row, head) = if asks { (at / NQH, at % NQH) } else { ((at - rows * NQH) / NKV, (at - rows * NQH) % NKV) };
         let from = if asks { head * 2 * HD } else { (2 * NQH + head) * HD };
         let gamma = if asks { q_gamma } else { k_gamma };
-        let y = if asks { q.add(at * HD) } else { k.add((at - ROWS * NQH) * HD) };
+        let y = if asks { q.add(at * HD) } else { k.add((at - rows * NQH) * HD) };
         let v = load_f32(x.add(row * stride as usize + from + t));
         let r = inverse_sqrt(fma(whole_block(sm, lane_sum(v * v, 32), |a, b| a + b), 1.0 / HD as f32, 1e-6));
         let v = v * r * (1.0 + load_f32(gamma.add(t)));
@@ -636,14 +661,14 @@ look! {
     spine_look_8: true;
 }
 /// Finishes a head of a row: the shares, the rows up to this one, and nothing; gated, as int8. raw: [ROWS][QKV values], the
-/// queries with their gates first, the rows' values `values_at` further. Grid ROWS * NQH, block 256, 256 bytes.
+/// queries with their gates first, the rows' values `values_at` further. Grid rows * NQH, block 256, 800 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_gather(
     q: *const f32, k: *const f32, raw: *const f32, step: u32, values_at: u32, part: *const f32, sums: *const f32, shares: u32, sinks: *const f32,
     yq: *mut i8, ys: *mut f32,
 ) {
     unsafe {
-        let (t, sm, shares) = (thread(), shared(), shares as usize);
+        let (t, sm) = (thread(), shared());
         let (row, head) = (block() / NQH, block() % NQH);
         let kv = head / (NQH / NKV);
         let raw = |row: usize, at: usize| load_f32(raw.add(row * step as usize + at));
@@ -655,7 +680,8 @@ pub unsafe extern "ptx-kernel" fn spine_gather(
             j += 1;
         }
         barrier();
-        let place = |share: usize| (share * NKV + kv) * QUERIES + row * 8 + head % 8;
+        let base_place = kv * QUERIES + row * 8 + head % 8;
+        let share_step = NKV * QUERIES;
         let sink = load_f32(sinks.add(head));
         let mut own = [f32::NEG_INFINITY; ROWS];
         let (mut most, mut j) = (sink, 0);
@@ -669,17 +695,38 @@ pub unsafe extern "ptx-kernel" fn spine_gather(
             most = larger(most, own[j]);
             j += 1;
         }
-        let mut s = 0;
-        while s < shares {
-            most = larger(most, load_f32(sums.add(place(s) * 2)));
-            s += 1;
+        // warp 0 loads all shares' (top, all) once (shares <= 64, SHARES = 33), finds global max, and computes `exp(top - most)` in parallel
+        let by_all = sm + 256; // [64][by, all]
+        let most_sm = sm + 768;
+        if uniform(t / 32 == 0) {
+            let live0 = (t as u32) < shares;
+            let p0 = base_place + (if live0 { t } else { 0 }) * share_step;
+            let [top0, all0] = load2(sums.add(p0 * 2) as *const u32).map(f32::from_bits);
+            let (top0, all0) = if live0 { (top0, all0) } else { (f32::NEG_INFINITY, 0.0) };
+            let live1 = (t as u32 + 32) < shares;
+            let [top1, all1] = if live1 {
+                let p1 = base_place + (t + 32) * share_step;
+                load2(sums.add(p1 * 2) as *const u32).map(f32::from_bits)
+            } else {
+                [f32::NEG_INFINITY, 0.0]
+            };
+            let m = larger(most, lane_max(larger(top0, top1)));
+            put_f32(by_all + t * 8, if live0 && all0 > 0.0 { exp(top0 - m) } else { 0.0 });
+            put_f32(by_all + t * 8 + 4, all0);
+            if live1 {
+                put_f32(by_all + (t + 32) * 8, if all1 > 0.0 { exp(top1 - m) } else { 0.0 });
+                put_f32(by_all + (t + 32) * 8 + 4, all1);
+            }
+            put_f32_if(t == 0, most_sm, m);
         }
+        barrier();
+        most = get_f32(most_sm);
         let (mut o, mut sum) = (0.0, exp(sink - most));
-        let mut s = 0;
+        let mut s = 0u32;
         while s < shares {
-            let [top, all] = load2(sums.add(place(s) * 2) as *const u32).map(f32::from_bits);
-            let by = if all > 0.0 { exp(top - most) } else { 0.0 };
-            o = fma(by, load_f32(part.add(place(s) * HD + t)), o);
+            let by = get_f32(by_all + s as usize * 8);
+            let all = get_f32(by_all + s as usize * 8 + 4);
+            o = fma(by, load_f32(part.add((base_place + s as usize * share_step) * HD + t)), o);
             sum = fma(by, all, sum);
             s += 1;
         }
