@@ -8,6 +8,7 @@ pub mod comeback;
 pub mod first;
 pub mod picks;
 pub mod pictures;
+pub mod two;
 
 use std::time::Instant;
 
