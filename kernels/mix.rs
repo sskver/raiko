@@ -130,25 +130,19 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
             us3 = load_half(a.up_scale.add(at / 32));
         }
 
-        // the streams and norms of this block's columns, a warp a token
+        // the streams of this block's columns, a warp a token (norm is loaded after meet #1)
         let aligned = T > 4;
         let (token, live, col) = (if aligned { if warp < T { warp } else { 0 } } else { warp % T }, warp < T, b * COLS + lane);
-        let (mut new, mut streams, mut norm) = (0.0, [0f32; HC], [0f32; HC]);
+        let (mut new, mut streams) = (0.0, [0f32; HC]);
         if hidden(warp) < T {
             new = load_f32(a.last.add(token * N + col));
             let mut c = 0;
             while c < HC {
                 streams[c] = read(a.r.add(token * D + c * N + col));
-                norm[c] = load_f32(a.norm.add(c * N + col));
                 c += 1;
             }
         }
 
-        if hidden(warp) == 0 {
-            let at = place(LR + group);
-            put4(extra + lane * 16, load4(a.down.byte_add(at)));
-            put_f32(extra + SLICE + lane / 2 * 4, load_half(a.down_scale.add(at / 32)));
-        }
         if hidden(t) < T * HC {
             put_f32(gain + t * 4, 2.0 * sigmoid(load_f32(a.last_inject.add(t)) * (1.0 / HC as f32)));
         }
@@ -172,6 +166,11 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
         stamp_after(4, slice_norm.to_bits());
         barrier();
         stamp(5);
+        if hidden(warp) == 0 {
+            let at = place(LR + group);
+            put4(extra + lane * 16, load4(a.down.byte_add(at)));
+            put_f32(extra + SLICE + lane / 2 * 4, load_half(a.down_scale.add(at / 32)));
+        }
         let mut c = 0;
         while c < HC {
             streams[c] = fma(new, get_f32(gain + (token * HC + c) * 4), streams[c]);
@@ -297,7 +296,7 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
         let mut c = 0;
         while c < HC {
             store_if(live, a.r.add(token * D + c * N + col), streams[c]);
-            streams[c] *= norm[c];
+            streams[c] *= load_f32(a.norm.add(c * N + col));
             c += 1;
         }
 
