@@ -170,6 +170,7 @@ pub struct Spine<'a> {
     logits: Buffer,
     kept: Buffer,
     b: HashMap<&'static str, Buffer>,
+    lists_all: Rc<Buffer>,
     lists: Vec<Buffer>,
     /// where those blocks are, if `moved` says that it is not at their number
     places: Vec<Buffer>,
@@ -294,6 +295,8 @@ impl<'a> Spine<'a> {
             let rows = [floats("tail_corrector.gate_proj.weight")?, floats("tail_corrector.up_proj.weight")?].concat();
             Ok(rows.chunks_exact(N).skip(part).step_by(2).flatten().copied().collect())
         };
+        let lists_all = Rc::new(gpu.zeros(READS.len() * CELLS * 4)?);
+        let lists = (0..READS.len()).map(|i| Buffer::part(&lists_all, i * CELLS * 4, CELLS * 4)).collect();
         Ok(Self {
             rows: Cell::new(ROWS),
             m,
@@ -315,7 +318,8 @@ impl<'a> Spine<'a> {
             logits: gpu.alloc(ROWS * VOCAB * 4)?,
             kept: gpu.upload(KEPT.as_flattened())?,
             b: BUFFERS.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
-            lists: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
+            lists_all,
+            lists,
             places: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
             moved: READS.map(|_| Cell::new(false)),
             part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
@@ -482,8 +486,9 @@ impl<'a> Spine<'a> {
         let before = len.saturating_sub(NEAR) / POOL;
         let far = if before > FAR { FAR } else { 0 };
         if far > 0 {
-            for (i, moved) in self.moved.iter().enumerate() {
-                moved.set(e.best_blocks(i, before, FAR, &self.lists[i], &self.places[i])?);
+            let moved = e.best_blocks_all(before, FAR, &self.lists_all, CELLS, &self.lists, &self.places)?;
+            for (slot, m) in self.moved.iter().zip(moved) {
+                slot.set(m);
             }
         }
         let near = if far > 0 { before } else { 0 };

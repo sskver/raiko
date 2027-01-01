@@ -97,7 +97,9 @@ impl Engine<'_> {
         let notes = match &self.c.notes {
             Some(n) => {
                 let rings = n.rings.iter().map(|_| piece()).collect::<Result<Vec<_>>>()?;
-                Some(Notes { rings: rings.try_into().ok().context("the notes' rings")?, scores: n.scores.clone(), scored: false.into() })
+                let layer_bytes = n.lists[0].bytes;
+                let lists = (0..n.lists.len()).map(|i| Buffer::part(&n.lists_all, i * layer_bytes, layer_bytes)).collect();
+                Some(Notes { rings: rings.try_into().ok().context("the notes' rings")?, lists_all: n.lists_all.clone(), lists, cap: n.cap, scored: 0.into(), scored_keep: 0.into() })
             }
             None => None,
         };

@@ -164,6 +164,9 @@ impl Conversation {
         assert!(n <= self.logged, "only the last short pass can be taken back");
         self.tokens.truncate(self.tokens.len() - self.kept + n);
         (self.logged, self.kept) = (n, n);
+        if n == 0 {
+            self.notes.iter().for_each(Notes::forget_scores);
+        }
     }
 }
 
@@ -216,6 +219,7 @@ pub struct Kernels {
     pub choose: Kernel,
     choose_some: Kernel,
     choose_final: Kernel,
+    choose_narrow: Kernel,
     gather: Kernel,
     pub ngram_gate: Kernel,
     pub ngram_conv: Kernel,
@@ -381,6 +385,7 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
         choose: large.kernel("choose_best")?,
         choose_some: large.kernel("choose_some")?,
         choose_final: large.kernel("choose_final")?,
+        choose_narrow: large.kernel("choose_narrow")?,
         gather: large.kernel("attention_gather")?,
         ngram_gate: small.kernel("ngram_gate")?,
         ngram_conv: large.kernel("ngram_conv")?,
@@ -411,9 +416,14 @@ pub fn fit(n: usize) -> usize {
 /// not matter which pass a token came with, and those taken back are written over.
 pub struct Notes {
     rings: [Buffer; NOTES],
-    /// for each of READS how well the index blocks suit each token of the last short pass, if it has asked
-    scores: Rc<Vec<Buffer>>,
-    scored: Cell<bool>,
+    /// for each of READS the chosen block IDs and their scores for each token of the last short pass: [READS][WIDE * cap * 2]
+    lists_all: Rc<Buffer>,
+    lists: Vec<Buffer>,
+    cap: usize,
+    /// tokens in the last short pass that filled `lists`, or 0 when stale (after a long pass, snapshot, or conversation switch)
+    scored: Cell<usize>,
+    /// `keep` used by that pass
+    scored_keep: Cell<usize>,
 }
 /// The places: what the head reads, the mixer inputs of dspine.rs's TAPS and STATES, and the index queries of its READS.
 const NOTES: usize = 1 + TAPS.len() + STATES.len() + READS.len();
@@ -435,7 +445,7 @@ impl Notes {
         (&self.rings[i], self.rings[i].bytes / HISTORY)
     }
     pub fn forget_scores(&self) {
-        self.scored.set(false);
+        self.scored.set(0);
     }
     /// The buffer and the byte where a token's row starts, and the row's bytes.
     pub fn row(&self, spot: Spot, position: usize) -> (&Buffer, usize, usize) {
@@ -733,7 +743,7 @@ impl<'a> Engine<'a> {
         self.words.clear()?;
         if let Some(notes) = &self.c.notes {
             notes.rings.iter().try_for_each(Buffer::clear)?;
-            notes.scored.set(false);
+            notes.forget_scores();
         }
         if let Some(far) = &mut self.c.far {
             far.reset()?;
@@ -868,8 +878,11 @@ impl<'a> Engine<'a> {
     pub fn take_notes(&mut self) -> Result<()> {
         let row = |i: usize| if i < NOTES - READS.len() { N } else { IXH * IXD };
         let rings = (0..NOTES).map(|i| self.gpu.zeros(HISTORY * row(i) * 4)).collect::<Result<Vec<_>>>()?;
-        let scores = READS.iter().map(|_| self.gpu.alloc(WIDE * (self.context / POOL) * 4)).collect::<Result<Vec<_>>>()?;
-        self.c.notes = rings.try_into().ok().map(|rings| Notes { rings, scores: scores.into(), scored: Cell::new(false) });
+        let cap = self.keep.max(KEEP);
+        let layer_bytes = WIDE * cap * 2 * 4;
+        let lists_all = Rc::new(self.gpu.alloc(READS.len() * layer_bytes)?);
+        let lists = (0..READS.len()).map(|i| Buffer::part(&lists_all, i * layer_bytes, layer_bytes)).collect();
+        self.c.notes = rings.try_into().ok().map(|rings| Notes { rings, lists_all, lists, cap, scored: Cell::new(0), scored_keep: Cell::new(0) });
         Ok(())
     }
     /// Notes what a layer reads (`query`: its index queries, once it has made them).
@@ -886,24 +899,69 @@ impl<'a> Engine<'a> {
     pub fn note_hidden(&self, from: &Buffer, position: usize, t: usize) -> Result<()> {
         self.c.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, 0, t))
     }
+    /// Can `choose_narrow` derive `keep` best of `0..blocks` directly from the model's last short-pass lists?
+    fn can_narrow(&self, notes: &Notes, blocks: usize, keep: usize) -> Option<(usize, usize)> {
+        let t = notes.scored.get();
+        let in_keep = notes.scored_keep.get();
+        let total = self.c.tokens.len() / POOL;
+        if t > 0 && self.c.kept > 0 && self.c.kept <= t && in_keep == self.keep && total > in_keep && blocks <= total && in_keep >= keep + (total - blocks) {
+            Some((t, in_keep))
+        } else {
+            None
+        }
+    }
     /// Lists the `keep` best of the first `blocks` index blocks for the last token, in DSpine 2's READS[i].
     /// Then `places` gets where they are on the card, if that is not the same.
     pub fn best_blocks(&self, i: usize, blocks: usize, keep: usize, list: &Buffer, places: &Buffer) -> Result<bool> {
         let notes = self.c.notes.as_ref().context("nobody takes notes")?;
-        let stride = self.context / POOL;
-        let scores = if notes.scored.get() {
-            notes.scores[i].ptr + ((self.c.kept - 1) * stride * 4) as u64
+        ensure!(keep < blocks && list.bytes >= keep * 4, "{keep} of {blocks} blocks");
+        if let Some((t, in_keep)) = self.can_narrow(notes, blocks, keep) {
+            let layer_stride = (WIDE * notes.cap * 2) as u64;
+            let in_ptr = notes.lists_all.ptr + (i as u64) * layer_stride * 4;
+            let token_off = ((self.c.kept - 1) * in_keep) as u64;
+            let score_off = ((t + self.c.kept - 1) * in_keep) as u64;
+            let shared = 1024 + 64 + 8 + in_keep * 8;
+            // SAFETY: choose_narrow's parameters, 1 layer from `in_ptr` to `list`
+            unsafe {
+                self.k.choose_narrow.launch(1, (256, 1), shared, &[in_ptr, list.ptr, layer_stride, 0, token_off, score_off, in_keep as u64, keep as u64, blocks as u64])?;
+            }
         } else {
             let Memory::Attention { pooled, .. } = &self.c.memory[READS[i]] else { bail!("layer {} is no attention", READS[i]) };
             let (ring, at, _) = notes.row(Spot::Query(i), self.c.tokens.len() - 1);
             self.score_blocks(1, blocks, ring.ptr + at as u64, pooled, false, &self.long.1.scores)?;
-            self.long.1.scores.ptr
-        };
-        ensure!(keep < blocks && list.bytes >= keep * 4, "{keep} of {blocks} blocks");
-        self.choose_from(1, blocks * POOL - 1, scores, list, keep)?;
+            self.choose_from(1, blocks * POOL - 1, self.long.1.scores.ptr, list, keep)?;
+        }
         let Some(far) = self.c.far.as_ref().filter(|f| f.full()) else { return Ok(false) };
         far.bring(attention(READS[i]), list, None, keep, places, self.memory(READS[i]))?;
         Ok(true)
+    }
+    /// The same for all `READS` layers at once, writing into contiguous `lists_all` (`out_stride` u32s per layer).
+    pub fn best_blocks_all(&self, blocks: usize, keep: usize, lists_all: &Buffer, out_stride: usize, lists: &[Buffer], places: &[Buffer]) -> Result<[bool; READS.len()]> {
+        let notes = self.c.notes.as_ref().context("nobody takes notes")?;
+        ensure!(keep < blocks && out_stride >= keep && lists_all.bytes >= READS.len() * out_stride * 4, "{keep} of {blocks} blocks");
+        if let Some((t, in_keep)) = self.can_narrow(notes, blocks, keep) {
+            let in_stride = (WIDE * notes.cap * 2) as u64;
+            let token_off = ((self.c.kept - 1) * in_keep) as u64;
+            let score_off = ((t + self.c.kept - 1) * in_keep) as u64;
+            let shared = 1024 + 64 + 8 + in_keep * 8;
+            // SAFETY: choose_narrow's parameters across all READS layers
+            unsafe {
+                self.k.choose_narrow.launch(READS.len(), (256, 1), shared, &[notes.lists_all.ptr, lists_all.ptr, in_stride, out_stride as u64, token_off, score_off, in_keep as u64, keep as u64, blocks as u64])?;
+            }
+            let mut moved = [false; READS.len()];
+            if let Some(far) = self.c.far.as_ref().filter(|f| f.full()) {
+                for i in 0..READS.len() {
+                    far.bring(attention(READS[i]), &lists[i], None, keep, &places[i], self.memory(READS[i]))?;
+                    moved[i] = true;
+                }
+            }
+            return Ok(moved);
+        }
+        let mut moved = [false; READS.len()];
+        for i in 0..READS.len() {
+            moved[i] = self.best_blocks(i, blocks, keep, &lists[i], &places[i])?;
+        }
+        Ok(moved)
     }
     /// Keys and values of an attention layer, or the state and log of a recurrent one.
     pub fn memory(&self, l: usize) -> [&Buffer; 2] {
@@ -922,7 +980,7 @@ impl<'a> Engine<'a> {
         self.c.kept = logged;
         self.c.logged = logged;
         if let Some(notes) = &self.c.notes {
-            notes.scored.set(false);
+            notes.forget_scores();
         }
     }
 
@@ -1050,19 +1108,23 @@ impl<'a> Engine<'a> {
                     args.extend(home);
                     let prepare = if chooses { (&self.k.index, IXH + 2) } else { (&self.k.prepare, NQH + NKV + IXH + 2) };
                     prepare.0.launch(t * prepare.1, (256, 1), 32 + HD * 4, &args)?;
-                    let notes = self.c.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
+                    let notes = self.c.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.lists[i])));
+                    let mut list = &self.long.1.list;
                     if chooses {
+                        let save = notes.filter(|(n, _)| self.keep <= n.cap);
+                        if let Some((_, dest)) = save {
+                            list = dest;
+                        }
                         // few cores can choose, so the others do the matrix meanwhile
-                        let scores = notes.map_or(&self.long.1.scores, |n| n.1);
-                        self.score(t, self.c.tokens.len(), s.iq.ptr, pooled, false, Some(scores))?;
-                        self.choose_beside(t, scores.ptr, i)?;
+                        self.score(t, self.c.tokens.len(), s.iq.ptr, pooled, false, None)?;
+                        self.choose_beside(t, self.long.1.scores.ptr, i, list, save.is_some())?;
                         self.k.cells.launch(t * (NQH + NKV), (256, 1), 32 + HD * 4, &args)?;
                     }
                     let asked = chooses;
                     if let Some((notes, _)) = notes {
-                        notes.scored.set(asked);
+                        notes.scored.set(if asked && self.keep <= notes.cap { t } else { 0 });
+                        notes.scored_keep.set(self.keep);
                     }
-                    let mut list = &self.long.1.list;
                     if let (true, Some(far)) = (asked, self.c.far.as_ref().filter(|f| f.full())) {
                         far.bring(attention(l), list, None, t * self.keep, &far.places, [keys, values])?;
                         list = &far.places;
@@ -1121,10 +1183,10 @@ impl<'a> Engine<'a> {
         if blocks / parts <= keep || t * parts * keep * 8 > self.long.1.some.bytes { 1 } else { parts }
     }
     /// `choose_from` for a short pass at the end of the tokens, and an attention layer's first matrix.
-    fn choose_beside(&self, t: usize, scores: u64, w: &Dense) -> Result<()> {
+    fn choose_beside(&self, t: usize, scores: u64, w: &Dense, list: &Buffer, save_scores: bool) -> Result<()> {
         let (s, long, position) = (&self.w, &self.long.1, self.c.tokens.len());
         let parts = self.choosers(t, position, self.keep);
-        let to = if parts > 1 { &long.some } else { &long.list };
+        let to = if parts > 1 { &long.some } else { list };
         let [t64, keep, parts64] = [t, self.keep, parts].map(|n| n as u64);
         let k = self.k.of(t);
         let kernel = match w { Dense::Eight(_) => &k.choose_dense, Dense::Six(_) => &k.choose_six };
@@ -1136,7 +1198,8 @@ impl<'a> Engine<'a> {
         unsafe {
             kernel.launch(t * parts + 480, (256, 1), t * N * 9 / 8, &args)?;
             if parts > 1 {
-                self.k.choose_final.launch(t, (256, 1), 1024 + 64 + 16, &[long.some.ptr, long.list.ptr, t64, keep, parts64])?;
+                let out_scores = if save_scores { list.ptr + (t * self.keep * 4) as u64 } else { 0 };
+                self.k.choose_final.launch(t, (256, 1), 1024 + 64 + 16, &[long.some.ptr, list.ptr, out_scores, t64, keep, parts64])?;
             }
         }
         Ok(())
@@ -1153,7 +1216,7 @@ impl<'a> Engine<'a> {
             }
             let [t64, keep, parts64] = [t, keep, parts].map(|n| n as u64);
             self.k.choose_some.launch(t * parts, (256, 1), SHARED, &[scores, stride, some.ptr, t64, keep, position as u64, parts64])?;
-            self.k.choose_final.launch(t, (256, 1), SHARED, &[some.ptr, list.ptr, t64, keep, parts64])
+            self.k.choose_final.launch(t, (256, 1), SHARED, &[some.ptr, list.ptr, 0, t64, keep, parts64])
         }
     }
 

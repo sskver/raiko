@@ -309,9 +309,10 @@ unsafe fn choose_part<const T: usize>(scores: *const f32, stride: u32, to: *mut 
         }
         let (first, end) = (blocks * part / parts, blocks * (part + 1) / parts);
         let to = to.add(block() * keep);
+        let scores_to = if parts > 1 { to } else { to.add(T * keep) };
         let numbers = if parts > 1 { to.add(T * parts * keep) } else { to };
         best(scores.add(token * stride as usize + first) as *const u32, end - first, keep, |yes, place, b, v| {
-            store_int_if(yes && parts > 1, to.add(place) as *mut i32, v as i32);
+            store_int_if(yes, scores_to.add(place) as *mut i32, v as i32);
             store_int_if(yes, numbers.add(place) as *mut i32, (first + b) as i32);
         });
     }
@@ -369,16 +370,109 @@ choose_beside! {
     choose_dense_16, choose_six_16: 16, 1;
 }
 
-/// Second half: the best of those, as `choose_best` lists them.
+/// Second half: the best of those, as `choose_best` lists them. If `out_scores` is non-null, writes each kept block's score there.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn choose_final(some: *const u32, list: *mut u32, tokens: u32, keep: u32, parts: u32) {
+pub unsafe extern "ptx-kernel" fn choose_final(some: *const u32, list: *mut u32, out_scores: *mut u32, tokens: u32, keep: u32, parts: u32) {
     unsafe {
         let (token, keep) = (block(), keep as usize);
         let all = parts as usize * keep;
         let from = some.add(token * all);
         let numbers = from.add(tokens as usize * all);
         let list = list.add(token * keep);
-        best(from, all, keep, |yes, place, b, _| store_int_if(yes, list.add(place) as *mut i32, load_u32(numbers.add(if yes { b } else { 0 })) as i32));
+        let has_scores = !out_scores.is_null();
+        let out_scores = if has_scores { out_scores.add(token * keep) } else { out_scores };
+        best(from, all, keep, |yes, place, b, v| {
+            store_int_if(yes, list.add(place) as *mut i32, load_u32(numbers.add(if yes { b } else { 0 })) as i32);
+            store_int_if(yes && has_scores, out_scores.add(place) as *mut i32, v as i32);
+        });
+    }
+}
+
+/// Picks the `out_keep` best blocks from `in_keep` already-sorted `(id, score)` entries that are `< before`, keeping ascending
+/// block-id order and lowest-id tie-breaking. Grid: layers, block: 256, shared: `1024 + 64 + 8 + in_keep * 8` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_narrow(
+    in_lists: *const u32, out_lists: *mut u32, in_layer_stride: u32, out_layer_stride: u32,
+    token_offset: u32, score_offset: u32, in_keep: u32, out_keep: u32, before: u32,
+) {
+    unsafe {
+        let (t, warp, sm) = (thread(), thread() / 32, shared());
+        let layer = block();
+        let ids = in_lists.add(layer * in_layer_stride as usize + token_offset as usize);
+        let scores = in_lists.add(layer * in_layer_stride as usize + score_offset as usize);
+        let out = out_lists.add(layer * out_layer_stride as usize);
+        let in_keep = in_keep as usize;
+        let (counters, sums, found) = (sm, sm + 1024, sm + 1024 + 64);
+        let sm_ids = sm + 1024 + 64 + 8;
+        let sm_scores = sm_ids + in_keep * 4;
+
+        let mut j = t;
+        while j < in_keep {
+            put(sm_ids + j * 4, load_u32(ids.add(j)));
+            put(sm_scores + j * 4, load_u32(scores.add(j)));
+            j += 256;
+        }
+        barrier();
+
+        let (mut last, mut left) = (0u32, out_keep);
+        for shift in [24u32, 16, 8, 0] {
+            put(counters + t * 4, 0);
+            barrier();
+            let mut j = t;
+            while j < in_keep {
+                let id = get(sm_ids + j * 4);
+                let s = get(sm_scores + j * 4);
+                let same = id < before && (shift == 24 || s >> (shift + 8) == last);
+                count_if(same, counters + ((s >> shift) & 255) as usize * 4);
+                j += 256;
+            }
+            barrier();
+            let own = get(counters + t * 4);
+            let (below, all) = lanes_below_u32(own);
+            put_if(t % 32 == 0, sums + warp * 4, all);
+            barrier();
+            let (mut above, mut w) = (all - below - own, 0);
+            while w < 8 {
+                above += if w > warp { get(sums + w * 4) } else { 0 };
+                w += 1;
+            }
+            let here = above < left && left <= above + own;
+            put_if(here, found, t as u32);
+            put_if(here, found + 4, left - above);
+            barrier();
+            last = last << 8 | get(found);
+            left = get(found + 4);
+            barrier();
+        }
+
+        let (mut better, mut equal, mut start) = (0u32, 0u32, 0usize);
+        while start < in_keep {
+            let j = start + t;
+            let live = j < in_keep;
+            let id = if live { get(sm_ids + j * 4) } else { 0 };
+            let s = if live { get(sm_scores + j * 4) } else { 0 };
+            let valid = live && id < before;
+            let (is_better, is_equal) = (valid && s > last, valid && s == last);
+            let (below_b, all_b) = lanes_below_bool(is_better);
+            let (below_e, all_e) = lanes_below_bool(is_equal);
+            put_if(t % 32 == 0, sums + warp * 8, all_b);
+            put_if(t % 32 == 0, sums + warp * 8 + 4, all_e);
+            barrier();
+            let (mut rank_b, mut rank_e, mut w) = (better + below_b, equal + below_e, 0);
+            while w < 8 {
+                let (x, y) = (get(sums + w * 8), get(sums + w * 8 + 4));
+                rank_b += if w < warp { x } else { 0 };
+                rank_e += if w < warp { y } else { 0 };
+                better += x;
+                equal += y;
+                w += 1;
+            }
+            let kept = is_better || is_equal && rank_e < left;
+            let place = rank_b + if rank_e < left { rank_e } else { left };
+            store_int_if(kept, out.add(if kept { place as usize } else { 0 }) as *mut i32, id as i32);
+            barrier();
+            start += 256;
+        }
     }
 }
 

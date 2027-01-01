@@ -145,6 +145,35 @@ pub fn lanes_below(v: f32) -> (f32, f32) {
     }
     (below, all)
 }
+/// The sum of a u32 over the warp's lanes below this one, and over the whole warp.
+#[inline(always)]
+pub fn lanes_below_u32(v: u32) -> (u32, u32) {
+    let (mut all, mut below, lane, mut o) = (v, 0u32, (thread() % 32) as u32, 1u32);
+    while o < 32 {
+        let other: u32;
+        unsafe { asm!("shfl.sync.bfly.b32 {}, {}, {}, 31, 0xffffffff;", out(reg32) other, in(reg32) all, in(reg32) o, options(nostack)) };
+        below += if lane & o != 0 { other } else { 0 };
+        all += other;
+        o *= 2;
+    }
+    (below, all)
+}
+/// For a boolean per lane: how many lanes below this one are true, and how many in the warp are true.
+#[inline(always)]
+pub fn lanes_below_bool(yes: bool) -> (u32, u32) {
+    let (mask, lt, below, all): (u32, u32, u32, u32);
+    unsafe {
+        asm!(
+            "{{ .reg .pred p; setp.ne.u32 p, {y}, 0; vote.sync.ballot.b32 {m}, p, 0xffffffff; }}",
+            "mov.u32 {lt}, %lanemask_lt;",
+            y = in(reg32) yes as u32, m = out(reg32) mask, lt = out(reg32) lt,
+            options(nostack)
+        );
+        asm!("popc.b32 {}, {};", out(reg32) below, in(reg32) mask & lt, options(pure, nomem, nostack));
+        asm!("popc.b32 {}, {};", out(reg32) all, in(reg32) mask, options(pure, nomem, nostack));
+    }
+    (below, all)
+}
 /// Adds 1 to a counter in shared memory, if `yes`.
 #[inline(always)]
 pub unsafe fn count_if(yes: bool, at: usize) {

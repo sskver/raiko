@@ -650,7 +650,7 @@ fn choose(gpu: &Gpu) -> Result<()> {
                     // SAFETY: the same
                     let ms = best(gpu, || unsafe {
                         some.launch(t * parts, (256, 1), shared, &[scores.ptr, most as u64, room.ptr, t as u64, KEEP as u64, position, parts as u64])?;
-                        last.launch(t, (256, 1), shared, &[room.ptr, list.ptr, t as u64, KEEP as u64, parts as u64])
+                        last.launch(t, (256, 1), shared, &[room.ptr, list.ptr, 0, t as u64, KEEP as u64, parts as u64])
                     })?;
                     ensure!(read()? == want, "{blocks} blocks, {t} tokens, {parts} parts: other blocks");
                     print!("  {parts:>2}: {:>6.1}", ms * 1e3);
