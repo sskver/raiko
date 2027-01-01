@@ -39,33 +39,36 @@ impl Line {
         Self { sampler, sure: sure.unwrap_or(LEAST), copies, lately: SPINE_ROWS as f32, anchor: first, copied: false, prepared: 0, asked: 0, proposed: 0 }
     }
 
-    /// Drafts for what comes next. The engine has to be at this conversation.
-    fn propose(&mut self, e: &Engine, spine: Option<&Spine>) -> Result<Vec<Draft>> {
-        let mut drafts = self.copies.draft(spine.is_some());
-        (self.copied, self.prepared) = (!drafts.is_empty(), 0);
-        if let Some(s) = spine.filter(|_| !self.copied) {
-            let repeats = self.copies.draft(false).len() == WIDE - 1;
-            s.rows.set(if repeats { SPINE_ROWS } else { rows(self.lately) });
-            drafts = s.drafts(e, self.anchor, How { sampler: &mut self.sampler, likeliest: false, least: self.sure, told: &[] })?;
-            self.prepared = drafts.len();
-            self.asked = s.rows.get();
-            if drafts.len() == SPINE_ROWS {
-                drafts.extend(self.copies.further(&drafts));
-            }
+    /// Copied drafts for what comes next. If there are none, `asked` says how many the drafter should make.
+    fn copy(&mut self, drafter: bool) -> Vec<Draft> {
+        let drafts = self.copies.draft(drafter);
+        (self.copied, self.prepared, self.proposed) = (!drafts.is_empty(), 0, drafts.len());
+        let repeats = self.copies.draft(false).len() == WIDE - 1;
+        self.asked = if repeats { SPINE_ROWS } else { rows(self.lately) };
+        drafts
+    }
+    fn how(&mut self) -> How<'_> {
+        How { sampler: &mut self.sampler, likeliest: false, least: self.sure, told: &[] }
+    }
+    /// The drafter's, and copied ones after them where the text goes as it went before.
+    fn drafted(&mut self, mut drafts: Vec<Draft>) -> Vec<Draft> {
+        self.prepared = drafts.len();
+        if drafts.len() == SPINE_ROWS {
+            drafts.extend(self.copies.further(&drafts));
         }
         self.proposed = drafts.len();
-        Ok(drafts)
+        drafts
     }
 
     /// What of its drafts stays, and the token after them. `best`: the model's best tokens at each row of this answer.
-    fn judge(&mut self, drafts: &[Draft], best: &[Vec<(usize, f32)>], end: usize) -> Vec<usize> {
+    fn judge(&mut self, drafts: &[Draft], best: &[Vec<(usize, f32)>], end: usize, drafter: bool) -> Vec<usize> {
         let odds: Vec<_> = best.iter().map(|b| self.sampler.target(b)).collect();
         let mut new = self.sampler.verify(drafts, &odds);
         if let Some(i) = new.iter().position(|t| *t == end) {
             new.truncate(i + 1);
         }
         let right = new.iter().zip(drafts).take_while(|(a, b)| **a == b.token).count();
-        if !self.copied && self.asked > 0 {
+        if !self.copied && drafter {
             // drafts that had no room in the pass were not tried
             let used = self.prepared.min(drafts.len());
             self.lately = learn(self.lately, self.asked, used, right.min(used));
@@ -87,6 +90,32 @@ fn fit_both(drafts: &mut [Vec<Draft>; 2]) {
     }
 }
 
+/// Drafts for both. The engine is at the first before and after it.
+fn propose(e: &mut Engine, spine: Option<&Spine>, lines: &mut [Line; 2]) -> Result<[Vec<Draft>; 2]> {
+    let mut drafts = lines.each_mut().map(|l| l.copy(spine.is_some()));
+    let Some(s) = spine else { return Ok(drafts) };
+    let wanted = lines.each_ref().map(|l| !l.copied);
+    if wanted == [true; 2] {
+        let a = s.look_as(0, e, lines[0].anchor)?;
+        e.swap_text()?;
+        let b = s.look_as(1, e, lines[1].anchor);
+        e.swap_text()?;
+        let (b, asked) = (b?, lines.each_ref().map(|l| l.asked));
+        let [a, b] = s.draft_both(e, [&a, &b], asked, lines.each_mut().map(Line::how))?;
+        return Ok([lines[0].drafted(a), lines[1].drafted(b)]);
+    }
+    for i in 0..2 {
+        if wanted[i] {
+            s.rows.set(lines[i].asked);
+            let made = s.drafts(e, lines[i].anchor, lines[i].how())?;
+            drafts[i] = lines[i].drafted(made);
+        }
+        // twice, so it ends where it began
+        e.swap_text()?;
+    }
+    Ok(drafts)
+}
+
 /// Writes both answers in the same passes, the first for the conversation that the engine is at. After each round `tell` gets what was
 /// written for both. Goes on until it says false, or one of them has come to its `end`, or has no room left.
 pub fn both(
@@ -97,12 +126,8 @@ pub fn both(
         if !room(e.c.tokens.len()) || !room(e.other.as_ref().context("there is no other conversation")?.tokens.len()) {
             return Ok(());
         }
-        let mut drafts = [vec![], vec![]];
-        for (line, drafts) in lines.iter_mut().zip(&mut drafts) {
-            *drafts = line.propose(e, spine)?;
-            // twice, so it ends where it began
-            e.swap_text()?;
-        }
+        let mut drafts = propose(e, spine, lines)?;
+        let drafter = spine.is_some();
         let with = |line: &Line, drafts: &[Draft]| std::iter::once(line.anchor).chain(drafts.iter().map(|d| d.token)).collect::<Vec<_>>();
         let new = if drafts[0].len() + drafts[1].len() + 2 > WIDE + GIVEN_UP {
             // long copies: what they bring is worth a pass for each
@@ -110,7 +135,7 @@ pub fn both(
             for i in 0..2 {
                 let tokens = with(&lines[i], &drafts[i]);
                 e.forward(&tokens, tokens.len(), None, None)?;
-                new[i] = lines[i].judge(&drafts[i], &e.top(tokens.len(), picks)?, end);
+                new[i] = lines[i].judge(&drafts[i], &e.top(tokens.len(), picks)?, end, drafter);
                 e.keep(new[i].len());
                 e.swap_text()?;
             }
@@ -121,7 +146,7 @@ pub fn both(
             e.forward_pair([&tokens[0], &tokens[1]])?;
             let best = e.top(tokens[0].len() + tokens[1].len(), picks)?;
             let (a, b) = best.split_at(tokens[0].len());
-            let new = [lines[0].judge(&drafts[0], a, end), lines[1].judge(&drafts[1], b, end)];
+            let new = [lines[0].judge(&drafts[0], a, end, drafter), lines[1].judge(&drafts[1], b, end, drafter)];
             e.keep_pair([new[0].len(), new[1].len()])?;
             new
         };

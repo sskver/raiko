@@ -27,8 +27,10 @@ const SHARE: usize = 64;
 const SHARES: usize = CELLS / SHARE + 1;
 /// Rows that a layer makes for its attention: queries with their gates, keys, values.
 const QKV: usize = (2 * NQH + 2 * NKV) * HD;
-/// Values in each of the buffers between the steps: no step makes more.
-const ROOM: usize = WIDE * RECURRENT_ROWS;
+/// Values in each of the buffers between the steps: no step makes more, `top` for two conversations the most.
+const ROOM: usize = 2 * ROWS * 5 * LANES;
+/// The row where a second conversation begins, if there is none.
+const ALONE: usize = u32::MAX as usize;
 /// Narrow matrices are filled up with zeros to this, which dense.rs can do.
 const NARROW: usize = 512;
 const FF_ROWS: usize = 6144;
@@ -78,6 +80,8 @@ impl Spoil {
 
 /// Where the engine has what is not copied, and how much of it counts.
 pub struct Inputs {
+    /// whose buffers have what is copied: the first conversation's of a step, or the second's
+    side: usize,
     /// of the anchor's embedding
     size: f32,
     /// tokens so far
@@ -94,6 +98,36 @@ pub struct Inputs {
     logged: usize,
     /// where blocks are, see Engine::home
     home: Vec<[u64; 3]>,
+}
+
+/// The rows of a step that belong to one conversation.
+struct Side<'s> {
+    seen: &'s Inputs,
+    first: usize,
+    rows: usize,
+}
+
+/// What a conversation has for itself in a step: copies of what the model left, and the blocks it looks at.
+struct Own {
+    b: HashMap<&'static str, Buffer>,
+    lists_all: Rc<Buffer>,
+    lists: Vec<Buffer>,
+    /// where those blocks are, if `moved` says that it is not at their number
+    places: Vec<Buffer>,
+    moved: [Cell<bool>; LAYERS],
+}
+impl Own {
+    fn new(gpu: &Gpu) -> Result<Self> {
+        let lists_all = Rc::new(gpu.zeros(READS.len() * CELLS * 4)?);
+        let lists = (0..READS.len()).map(|i| Buffer::part(&lists_all, i * CELLS * 4, CELLS * 4)).collect();
+        Ok(Self {
+            b: OWN.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(OWN_ROOM * 4)?))).collect::<Result<_>>()?,
+            lists_all,
+            lists,
+            places: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
+            moved: READS.map(|_| Cell::new(false)),
+        })
+    }
 }
 
 /// A matrix of 4 or 8 bits and its scales.
@@ -170,11 +204,7 @@ pub struct Spine<'a> {
     logits: Buffer,
     kept: Buffer,
     b: HashMap<&'static str, Buffer>,
-    lists_all: Rc<Buffer>,
-    lists: Vec<Buffer>,
-    /// where those blocks are, if `moved` says that it is not at their number
-    places: Vec<Buffer>,
-    moved: [Cell<bool>; LAYERS],
+    own: [Own; 2],
     part: Buffer,
     /// pinned host staging for async `raw` and `rope` upload (two slots), plus precomputed rope speeds
     staging: Store,
@@ -182,10 +212,13 @@ pub struct Spine<'a> {
     rope_speeds: [f64; NROT / 2],
 }
 
-const BUFFERS: [&str; 34] = [
-    "raw", "six", "rms", "low", "fused", "both", "first", "base", "contexts", "h", "x", "xq", "xs", "conv", "cq", "cs", "dynamic", "rows", "turned_q", "turned_k",
-    "y", "y2", "y3", "tq", "ts", "t1", "t2", "sums", "rope", "history", "tokens", "scores", "out", "zero",
+const BUFFERS: [&str; 29] = [
+    "rms", "low", "fused", "both", "first", "base", "h", "x", "xq", "xs", "conv", "cq", "cs", "dynamic", "rows", "turned_q", "turned_k", "y",
+    "y2", "y3", "tq", "ts", "t1", "t2", "sums", "history", "tokens", "scores", "zero",
 ];
+/// Those of `Own`, with TENS, and the values in each.
+const OWN: [&str; 5] = ["raw", "six", "contexts", "rope", "out"];
+const OWN_ROOM: usize = (ROWS + 3) * N;
 
 impl<'a> Spine<'a> {
     /// `coarse`: the large matrices in 4 bits, which drafts as well and is faster. In 8 each step is closer to Tencent's.
@@ -201,6 +234,17 @@ impl<'a> Spine<'a> {
             "dense_512_6", "dense_512_7", "dense1_2048_6", "dense1_2048_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
+        }
+        // for the rows of two conversations
+        for t in 7..=2 * ROWS {
+            for (width, kinds) in [(512, &["dense"][..]), (N, &["dense", "coarse"]), (4096, &["coarse"]), (FF_ROWS, &["coarse"])] {
+                for kind in kinds {
+                    let name = format!("{kind}_{width}_{t}");
+                    if t != 13 || width <= N {
+                        k.insert(name.clone(), module.kernel(&name)?);
+                    }
+                }
+            }
         }
         let floats = |name: &str| file.floats(name);
         let vector = |name: &str| gpu.upload(&floats(name)?);
@@ -306,8 +350,6 @@ impl<'a> Spine<'a> {
             let rows = [floats("tail_corrector.gate_proj.weight")?, floats("tail_corrector.up_proj.weight")?].concat();
             Ok(rows.chunks_exact(N).skip(part).step_by(2).flatten().copied().collect())
         };
-        let lists_all = Rc::new(gpu.zeros(READS.len() * CELLS * 4)?);
-        let lists = (0..READS.len()).map(|i| Buffer::part(&lists_all, i * CELLS * 4, CELLS * 4)).collect();
         let staging = gpu.store(Place::Ram, 2 * (N + ROWS * NROT) * 4)?;
         let rope_speeds = std::array::from_fn(|i| 1e7f64.powf(-2.0 * i as f64 / NROT as f64));
         Ok(Self {
@@ -328,13 +370,10 @@ impl<'a> Spine<'a> {
             tail_norms: [vector("tail_corrector.h_norm.weight")?, vector("tail_corrector.embed_norm.weight")?],
             embed,
             head: head.into(),
-            logits: gpu.alloc(ROWS * VOCAB * 4)?,
+            logits: gpu.alloc(2 * ROWS * VOCAB * 4)?,
             kept: gpu.upload(KEPT.as_flattened())?,
-            b: BUFFERS.iter().chain(&TENS.concat()).map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
-            lists_all,
-            lists,
-            places: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
-            moved: READS.map(|_| Cell::new(false)),
+            b: BUFFERS.iter().map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
+            own: [Own::new(gpu)?, Own::new(gpu)?],
             part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
             staging,
             slot: Cell::new(0),
@@ -403,6 +442,9 @@ impl<'a> Spine<'a> {
     fn at(&self, name: &str, values: usize) -> u64 {
         self.b[name].ptr + (values * 4) as u64
     }
+    fn own(&self, side: usize, name: &str, values: usize) -> u64 {
+        self.own[side].b[name].ptr + (values * 4) as u64
+    }
     /// y = W x for `t` rows of int8 x, that many values wide.
     fn dense(&self, w: &Matrix, t: usize, [xq, xs]: [u64; 2], width: usize, y: u64) -> Result<()> {
         let rows = w.s.bytes * 16 / width;
@@ -432,7 +474,7 @@ impl<'a> Spine<'a> {
     }
 
     /// Sends what only the CPU knows, all of it before the first launch. Returns the size of the anchor's embedding.
-    fn send(&self, anchor: usize, place: usize, write_out: bool) -> Result<f32> {
+    fn send(&self, side: usize, anchor: usize, place: usize, write_out: bool) -> Result<f32> {
         let mut raw = [0.0f32; N];
         self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, anchor, &mut raw);
         const PAIRS: usize = NROT / 2;
@@ -448,10 +490,10 @@ impl<'a> Spine<'a> {
         self.slot.set(1 - self.slot.get());
         self.staging.write(base, &raw)?;
         self.staging.write(base + N * 4, &rope)?;
-        self.staging.load(base, &self.b["raw"], 0, N * 4)?;
-        self.staging.load(base + N * 4, &self.b["rope"], 0, ROWS * NROT * 4)?;
+        self.staging.load(base, &self.own[side].b["raw"], 0, N * 4)?;
+        self.staging.load(base + N * 4, &self.own[side].b["rope"], 0, ROWS * NROT * 4)?;
         if write_out {
-            self.b["out"].write(0, &[anchor as u32, 0, 1f32.to_bits()])?;
+            self.own[side].b["out"].write(0, &[anchor as u32, 0, 1f32.to_bits()])?;
         }
         Ok((raw.iter().map(|v| v * v).sum::<f32>() / N as f32).max(1e-6).sqrt())
     }
@@ -459,12 +501,12 @@ impl<'a> Spine<'a> {
     /// Puts inputs that the CPU has where a draft wants them.
     pub fn place(&self, seen: &Seen) -> Result<(Inputs, Vec<Buffer>)> {
         let halves = |v: &[f32]| v.iter().map(|v| f16::from_f32(*v).to_bits()).collect::<Vec<_>>();
-        self.b["six"].write(0, &seen.taps)?;
-        self.b["six"].write(5 * N * 4, &seen.hidden)?;
+        self.own[0].b["six"].write(0, &seen.taps)?;
+        self.own[0].b["six"].write(5 * N * 4, &seen.hidden)?;
         let mut own = vec![];
         for (i, [state, before]) in seen.states.iter().enumerate() {
             self.b["t1"].write(0, before)?;
-            self.round(self.at("t1", 0), 0, 0.0, TENS[i].map(|b| self.at(b, 0)), 3 * N)?;
+            self.round(self.at("t1", 0), 0, 0.0, TENS[i].map(|b| self.own(0, b, 0)), 3 * N)?;
             own.push(self.gpu.upload(state)?);
         }
         for v in seen.kv.iter().flatten() {
@@ -473,7 +515,8 @@ impl<'a> Spine<'a> {
         let log = self.gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?;
         let cells = seen.kv[0][0].len() / NKV / HD;
         let inputs = Inputs {
-            size: self.send(seen.anchor, seen.position, true)?,
+            side: 0,
+            size: self.send(0, seen.anchor, seen.position, true)?,
             len: seen.position,
             kv: own[2..].chunks_exact(2).map(|b| [b[0].ptr, b[1].ptr]).collect(),
             far: 0,
@@ -489,9 +532,13 @@ impl<'a> Spine<'a> {
     }
     /// The same with what the engine knows after its last token.
     pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
+        self.look_as(0, e, anchor)
+    }
+    /// The same for the first (0) or the second (1) conversation of a step.
+    pub fn look_as(&self, side: usize, e: &Engine, anchor: usize) -> Result<Inputs> {
         let (notes, len) = (e.c.notes.as_ref().context("nobody takes notes")?, e.c.tokens.len());
         ensure!(len > 0, "nothing to go on from");
-        let size = self.send(anchor, e.next_place()?, false)?;
+        let size = self.send(side, anchor, e.next_place()?, false)?;
         let mut args = vec![];
         for i in 0..=TAPS.len() {
             let (ring, at, _) = notes.row(if i < TAPS.len() { Spot::Tap(i) } else { Spot::Hidden }, len - 1);
@@ -504,23 +551,23 @@ impl<'a> Spine<'a> {
                 args.push(if len >= back { ring.ptr + at as u64 } else { self.at("zero", 0) });
             }
         }
-        args.push(self.at("six", 0));
-        args.extend(TENS.iter().flatten().map(|b| self.at(b, 0)));
-        args.push(self.at("out", 0));
+        args.push(self.own(side, "six", 0));
+        args.extend(TENS.iter().flatten().map(|b| self.own(side, b, 0)));
+        args.push(self.own(side, "out", 0));
         args.push(anchor as u64);
         self.run("spine_seen", 12 * N / 256, 256, 0, &args)?;
         // whole blocks before the last NEAR tokens. If none has to be left out, there is nothing to choose
         let before = len.saturating_sub(NEAR) / POOL;
-        let far = if before > FAR { FAR } else { 0 };
+        let (far, own) = (if before > FAR { FAR } else { 0 }, &self.own[side]);
         if far > 0 {
-            let moved = e.best_blocks_all(before, FAR, &self.lists_all, CELLS, &self.lists, &self.places)?;
-            for (slot, m) in self.moved.iter().zip(moved) {
+            let moved = e.best_blocks_all(before, FAR, &own.lists_all, CELLS, &own.lists, &own.places)?;
+            for (slot, m) in own.moved.iter().zip(moved) {
                 slot.set(m);
             }
         }
         let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs { size, len, kv: of(&READS), small: e.small, far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.c.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
+        Ok(Inputs { side, size, len, kv: of(&READS), small: e.small, far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.c.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
     }
     /// For checks: makes something of what `look` has found wrong.
     pub fn spoil(&self, e: &Engine, seen: &mut Inputs, what: Spoil) -> Result<()> {
@@ -529,12 +576,12 @@ impl<'a> Spine<'a> {
         let old = seen.len.checked_sub(1 + BACK + 3).context("a longer text")? + 2;
         let six = |i: usize, spot: Spot| {
             let (ring, at, row) = notes.row(spot, old);
-            self.b["six"].copy_part(i * row, ring, at, row)
+            self.own[0].b["six"].copy_part(i * row, ring, at, row)
         };
         let three = |of: &dyn Fn(usize) -> usize| -> Result<()> {
             for (i, ten) in TENS.iter().enumerate() {
                 for k in 0..3 {
-                    let to = [self.b[ten[0]].ptr + (k * N) as u64, self.b[ten[1]].ptr + (k * N / 8) as u64];
+                    let to = [self.own(0, ten[0], k * N / 4), self.own(0, ten[1], k * N / 32)];
                     let (ring, at, _) = notes.row(Spot::State(i), of(k));
                     self.round(ring.ptr + at as u64, 0, 0.0, to, N)?;
                 }
@@ -563,11 +610,11 @@ impl<'a> Spine<'a> {
     pub fn given(&self, seen: &Inputs) -> Result<Vec<(String, Vec<u32>)>> {
         self.gpu.sync()?;
         let bits = |b: &Buffer, n: usize| Ok::<_, anyhow::Error>(b.read_f32(n)?.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
-        let mut all = vec![("six".to_string(), bits(&self.b["six"], 6 * N)?)];
+        let mut all = vec![("six".to_string(), bits(&self.own[0].b["six"], 6 * N)?)];
         for ([q, s], l) in TENS.iter().zip(STATES) {
-            all.push((format!("before {l}"), [bits(&self.b[q], 3 * N / 4)?, bits(&self.b[s], 3 * N / 32)?].concat()));
+            all.push((format!("before {l}"), [bits(&self.own[0].b[q], 3 * N / 4)?, bits(&self.own[0].b[s], 3 * N / 32)?].concat()));
         }
-        for (list, l) in self.lists.iter().zip(READS) {
+        for (list, l) in self.own[0].lists.iter().zip(READS) {
             let mut blocks = bits(list, seen.far)?;
             blocks.sort_unstable();
             let near = (seen.near..seen.near + seen.blocks - seen.far).map(|b| b as u32);
@@ -582,8 +629,18 @@ impl<'a> Spine<'a> {
     }
 
     /// The tokens after the anchor, as SpineReference::draft. The engine lends its head. `tap` sees the steps.
-    pub fn draft(&self, e: &Engine, seen: &Inputs, how: How, mut tap: Option<Look>) -> Result<Vec<Draft>> {
-        let How { sampler, likeliest, least, told } = how;
+    pub fn draft(&self, e: &Engine, seen: &Inputs, how: How, tap: Option<Look>) -> Result<Vec<Draft>> {
+        self.step(e, &[Side { seen, first: 0, rows: self.rows.get() }], &mut [how], tap)?.pop().context("no drafts")
+    }
+
+    /// Drafts for two conversations at once, each as if alone. `look_as` has been at the first as 0 and at the second as 1.
+    pub fn draft_both(&self, e: &Engine, [a, b]: [&Inputs; 2], [ra, rb]: [usize; 2], mut hows: [How; 2]) -> Result<[Vec<Draft>; 2]> {
+        ensure!(a.side == 0 && b.side == 1 && [ra, rb].iter().all(|r| [4, 5, ROWS].contains(r)), "{ra} and {rb} rows");
+        let sides = [Side { seen: a, first: 0, rows: ra }, Side { seen: b, first: ra, rows: rb }];
+        self.step(e, &sides, &mut hows, None)?.try_into().ok().context("drafts for two")
+    }
+
+    fn step(&self, e: &Engine, sides: &[Side], hows: &mut [How], mut tap: Option<Look>) -> Result<Vec<Vec<Draft>>> {
         let b = |name: &str| self.b[name].ptr;
         let (x, c, t) = ([b("xq"), b("xs")], [b("cq"), b("cs")], [b("tq"), b("ts")]);
         let look = |tap: &mut Option<Look>, name: &str, buffer: &str, values: usize| -> Result<()> {
@@ -593,31 +650,46 @@ impl<'a> Spine<'a> {
             }
             Ok(())
         };
-        let rows = self.rows.get();
+        let rows = sides.iter().map(|s| s.rows).sum::<usize>();
         let all = rows * N;
-        self.start(seen, &mut tap)?;
+        let second = sides.get(1).map_or(ALONE, |s| s.first);
+        // a row for each conversation, and 0 if there is no second one
+        let own = |name: &str, values: usize| [0, 1].map(|i| if i < sides.len() { self.own(i, name, values) } else { 0 });
+        for side in sides {
+            self.start(side, &mut tap)?;
+        }
         self.run("spine_norm_q", rows, 1024, 128, &[b("h"), 0, self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
         for (l, layer) in self.layers.iter().enumerate() {
             look(&mut tap, &format!("h_in{l}"), "h", all)?;
             let begin = |half: &Half, to: [u64; 2]| -> Result<()> {
                 self.dense(&half.dynamic, rows, x, N, b("dynamic"))?;
-                self.run("spine_conv", rows * 8, 256, 0, &[b("x"), b("dynamic"), half.base.ptr, b("conv"), to[0], to[1]])
+                self.run("spine_conv", rows * 8, 256, 0, &[b("x"), b("dynamic"), half.base.ptr, b("conv"), to[0], to[1], second as u64])
             };
             // the recurrent part wants it after the model's last three inputs
-            let first = match (&layer.recurrent, RECURRENT[l]) {
-                (Some(_), Some((state, _))) => [b(TENS[state][0]) + (3 * N) as u64, self.at(TENS[state][1], 3 * N / 32)],
-                _ => c,
+            let after = |side: usize| match (&layer.recurrent, RECURRENT[l]) {
+                (Some(_), Some((state, _))) => Some([self.own(side, TENS[state][0], 3 * N / 4), self.own(side, TENS[state][1], 3 * N / 32)]),
+                _ => None,
             };
-            let end = |half: &Half, parts: [u64; 3], more: u64, norm: &Buffer| {
+            let first = after(0).filter(|_| sides.len() == 1).unwrap_or(c);
+            let end = |half: &Half, parts: [u64; 3], [more, more_second]: [u64; 2], norm: &Buffer| {
                 let base = half.base.ptr + (2 * N * 4) as u64;
-                let args = [parts[0], parts[1], parts[2], self.at("dynamic", 256), base, more, b("h"), norm.ptr, b("x"), x[0], x[1]];
+                let args = [
+                    parts[0], parts[1], parts[2], self.at("dynamic", 256), base, more, b("h"), norm.ptr, b("x"), x[0], x[1], second as u64, more_second,
+                ];
                 self.run("spine_next", rows, 1024, 128, &args)
             };
 
             begin(&layer.attention, first)?;
+            // the rows of two are not together there, so each has its own copy too
+            for (i, side) in sides.iter().enumerate().filter(|_| sides.len() > 1) {
+                if let Some(to) = after(i) {
+                    let args = [self.at("x", side.first * N), self.at("dynamic", side.first * 512), layer.attention.base.ptr, self.at("conv", side.first * N), to[0], to[1], ALONE as u64];
+                    self.run("spine_conv", side.rows * 8, 256, 0, &args)?;
+                }
+            }
             look(&mut tap, &format!("ak{l}"), "dynamic", rows * 512)?;
             look(&mut tap, &format!("hnc_a{l}"), "conv", all)?;
-            self.attention(l, layer, seen, first)?;
+            self.attention(l, layer, sides, first)?;
             look(&mut tap, &format!("ao_raw{l}"), "y", all)?;
             self.round(b("y"), 0, 0.0, t, all)?;
             self.dense(&layer.adapt[0], rows, t, N, b("t1"))?;
@@ -625,13 +697,13 @@ impl<'a> Spine<'a> {
             self.dense(&layer.adapt[1], rows, t, NARROW, b("y2"))?;
             let mut third = 0;
             if let (Some(r), Some((state, _))) = (&layer.recurrent, RECURRENT[l]) {
-                self.recurrent(r, seen, state)?;
+                self.recurrent(r, sides, state)?;
                 third = b("y3");
             }
             let bridge = l.checked_sub(LAYERS - self.bridges.len()).map(|n| &self.bridges[n]);
-            end(&layer.attention, [b("y"), b("y2"), third], 0, bridge.map_or(&layer.mlp.norm, |b| &b.norms[0]))?;
+            end(&layer.attention, [b("y"), b("y2"), third], [0; 2], bridge.map_or(&layer.mlp.norm, |b| &b.norms[0]))?;
             if let Some(bridge) = bridge {
-                self.bridge(bridge)?;
+                self.bridge(bridge, rows, second, own("raw", 0))?;
                 self.run("spine_norm_q", rows, 1024, 128, &[b("h"), 0, layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
             }
             look(&mut tap, &format!("h_mid{l}"), "h", all)?;
@@ -641,7 +713,7 @@ impl<'a> Spine<'a> {
             self.run("spine_gate_q", rows * FF_ROWS / 256, 256, 0, &[b("rows"), 2 * FF_ROWS as u64, FF_ROWS as u64, 1, t[0], t[1]])?;
             self.dense(&layer.down, rows, t, FF_ROWS, b("y"))?;
             look(&mut tap, &format!("mo{l}"), "y", all)?;
-            let (more, norm) = self.layers.get(l + 1).map_or((0, &self.last_norm), |n| (self.at("contexts", (l + 1) * N), &n.attention.norm));
+            let (more, norm) = self.layers.get(l + 1).map_or(([0; 2], &self.last_norm), |n| (own("contexts", (l + 1) * N), &n.attention.norm));
             end(&layer.mlp, [b("y"), 0, 0], more, norm)?;
         }
         look(&mut tap, "h_raw", "x", all)?;
@@ -654,128 +726,145 @@ impl<'a> Spine<'a> {
         // the last part: a token depends on the one before
         self.run("spine_norm_q", rows, 1024, 128, &[b("x"), 0, self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
         self.dense(&self.tail[0], rows, c, N, b("rows"))?;
-        let greedy = likeliest || sampler.temperature <= 0.0;
-        let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
         let [head, scales] = e.head_rows();
-        for s in 0..rows {
-            let (out, tokens) = (|s: usize| self.at("out", s * SPINE_OUT), self.at("tokens", s * SPINE_CANDIDATES));
-            self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr(), self.embed[1].ptr(), self.tail_norms[1].ptr, t[0], t[1]])?;
-            let after = |w: &Matrix, width: usize, y: u64| {
-                let rows = w.s.bytes * 16 / width;
-                let args = [out(s), w.q.ptr, w.s.ptr, t[0], t[1], y, rows as u64];
-                self.run(&format!("coarse_after_{width}"), (rows / 16).min(480), 256, width * 9 / 8, &args)
-            };
-            after(&self.tail[1], N, b("t1"))?;
-            self.run("spine_mingle", 2 * N / 256, 256, 0, &[out(s), self.at("rows", s * 4 * N), b("t1"), t[0], t[1]])?;
-            after(&self.tail[2], 2 * N, b("t2"))?;
-            self.run("spine_score", SPINE_CANDIDATES / 4, 128, 0, &[out(s), head.ptr, scales.ptr, tokens, self.at("x", s * N), b("t2"), b("scores")])?;
-            if let Some(tap) = &mut tap {
-                self.gpu.sync()?;
-                let mut best = self.b["scores"].read_f32(SPINE_CANDIDATES)?;
-                best.sort_by(|a, b| b.total_cmp(a));
-                tap(&format!("scores{s}"), &best[..16]);
+        for s in 0..sides.iter().map(|s| s.rows).max().unwrap_or(0) {
+            for (i, (side, how)) in sides.iter().zip(&mut *hows).enumerate().filter(|(_, (side, _))| s < side.rows) {
+                let row = side.first + s;
+                let (out, tokens) = (|s: usize| self.own(i, "out", s * SPINE_OUT), self.at("tokens", row * SPINE_CANDIDATES));
+                self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr(), self.embed[1].ptr(), self.tail_norms[1].ptr, t[0], t[1]])?;
+                let after = |w: &Matrix, width: usize, y: u64| {
+                    let rows = w.s.bytes * 16 / width;
+                    let args = [out(s), w.q.ptr, w.s.ptr, t[0], t[1], y, rows as u64];
+                    self.run(&format!("coarse_after_{width}"), (rows / 16).min(480), 256, width * 9 / 8, &args)
+                };
+                after(&self.tail[1], N, b("t1"))?;
+                self.run("spine_mingle", 2 * N / 256, 256, 0, &[out(s), self.at("rows", row * 4 * N), b("t1"), t[0], t[1]])?;
+                after(&self.tail[2], 2 * N, b("t2"))?;
+                self.run("spine_score", SPINE_CANDIDATES / 4, 128, 0, &[out(s), head.ptr, scales.ptr, tokens, self.at("x", row * N), b("t2"), b("scores")])?;
+                if let Some(tap) = &mut tap {
+                    self.gpu.sync()?;
+                    let mut best = self.b["scores"].read_f32(SPINE_CANDIDATES)?;
+                    best.sort_by(|a, b| b.total_cmp(a));
+                    tap(&format!("scores{s}"), &best[..16]);
+                }
+                let sampler = &mut *how.sampler;
+                let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
+                let chance = if how.likeliest || sampler.temperature <= 0.0 { -1.0 } else { sampler.chance() };
+                let told = how.told.get(s).map_or(u32::MAX, |t| *t as u32);
+                let kept = self.kept.ptr + (s * SPINE_SURE * 4) as u64;
+                let how = [sharp.to_bits() as u64, sampler.top_k as u64, sampler.top_p.to_bits() as u64, chance.to_bits() as u64, told as u64, kept, how.least.to_bits() as u64];
+                self.run("spine_draw", 1, 256, SPINE_BEST * 8 + SPINE_CANDIDATES * 4, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
             }
-            let chance = if greedy { -1.0 } else { sampler.chance() };
-            let how = [sharp.to_bits() as u64, sampler.top_k as u64, sampler.top_p.to_bits() as u64, chance.to_bits() as u64, told.get(s).map_or(u32::MAX, |t| *t as u32) as u64, self.kept.ptr + (s * SPINE_SURE * 4) as u64, least.to_bits() as u64];
-            self.run("spine_draw", 1, 256, SPINE_BEST * 8 + SPINE_CANDIDATES * 4, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
         }
         self.gpu.sync()?;
-        let out = self.b["out"].read_f32((rows + 1) * SPINE_OUT)?;
-        let draft = |o: &[f32]| {
-            let token = |v: f32| v.to_bits() as usize;
-            let all = o[3..][..SPINE_BEST].iter().map(|t| token(*t)).zip(o[3 + SPINE_BEST..].iter().copied()).filter(|o| o.1 > 0.0);
-            Draft { token: token(o[0]), sure: o[1], odds: if greedy { vec![(token(o[0]), 1.0)] } else { all.collect() } }
+        let read = |(i, (side, how)): (usize, (&Side, &How))| {
+            let out = self.own[i].b["out"].read_f32((side.rows + 1) * SPINE_OUT)?;
+            let greedy = how.likeliest || how.sampler.temperature <= 0.0;
+            let draft = |o: &[f32]| {
+                let token = |v: f32| v.to_bits() as usize;
+                let all = o[3..][..SPINE_BEST].iter().map(|t| token(*t)).zip(o[3 + SPINE_BEST..].iter().copied()).filter(|o| o.1 > 0.0);
+                Draft { token: token(o[0]), sure: o[1], odds: if greedy { vec![(token(o[0]), 1.0)] } else { all.collect() } }
+            };
+            Ok(out.chunks_exact(SPINE_OUT).skip(1).take_while(|o| o[0].to_bits() != u32::MAX).map(draft).collect())
         };
-        Ok(out.chunks_exact(SPINE_OUT).skip(1).take_while(|o| o[0].to_bits() != u32::MAX).map(draft).collect())
+        sides.iter().zip(&*hows).enumerate().map(read).collect()
     }
 
     /// "six" and the anchor to "h", the first layer's part of "contexts" in it.
-    fn start(&self, seen: &Inputs, tap: &mut Option<Look>) -> Result<()> {
+    fn start(&self, side: &Side, tap: &mut Option<Look>) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
         let w = |name: &str| self.first[name].ptr;
+        let (seen, rows, h) = (side.seen, side.rows, self.at("h", side.first * N));
+        let own = |name: &str, values: usize| self.own(seen.side, name, values);
         let mut look = |name: &str, buffer: &str| -> Result<()> {
             if let Some(tap) = tap {
                 self.gpu.sync()?;
-                tap(name, &self.b[buffer].read_f32(N)?);
+                tap(name, &self.b.get(buffer).unwrap_or_else(|| &self.own[0].b[buffer]).read_f32(N)?);
             }
             Ok(())
         };
         let silu = |x: u64, y: u64, values: usize| self.run("spine_gate", values / 256, 256, 0, &[x, 0, y]);
         let add = |x: u64, base: u64, y: u64, values: usize| self.run("spine_add", values / 256, 256, 0, &[x, base, y, N as u64, 1f32.to_bits() as u64]);
 
-        self.run("spine_norm", 5, 256, 32, &[b("six"), 0, w("aux_fusion.norms"), b("rms"), N as u64])?;
+        self.run("spine_norm", 5, 256, 32, &[own("six", 0), 0, w("aux_fusion.norms"), b("rms"), N as u64])?;
         self.plain("aux_fusion.down.weight", "", b("rms"), b("t1"), 5 * N)?;
         silu(b("t1"), b("low"), 512)?;
         self.plain("aux_fusion.up.weight", "", b("low"), b("fused"), 512)?;
-        add(self.at("six", 5 * N), 0, b("fused"), N)?;
+        add(own("six", 5 * N), 0, b("fused"), N)?;
         look("h_fused", "fused")?;
-        let both = |part: &str| self.run("spine_norm", 2, 256, 32, &[b("raw"), b("fused"), w(&format!("{part}.both_norms")), b("both"), N as u64]);
+        let both = |part: &str| self.run("spine_norm", 2, 256, 32, &[own("raw", 0), b("fused"), w(&format!("{part}.both_norms")), b("both"), N as u64]);
         both("mtp_slot0")?;
         self.plain("mtp_slot0.eh_proj.weight", "mtp_slot0.gate", b("both"), b("first"), 2 * N)?;
         look("mtp_delta", "first")?;
         both("slot_init")?;
         self.plain("slot_init.down.weight", "", b("both"), b("t1"), 2 * N)?;
         silu(b("t1"), b("low"), 6 * 512)?;
-        let rows = self.rows.get();
-        self.run("spine_slots", (rows - 1) * 8, 128, 512 * 4, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), seen.size.to_bits() as u64])?;
-        add(b("first"), b("raw"), b("h"), N)?;
+        self.run("spine_slots", (rows - 1) * 8, 128, 512 * 4, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), h + (N * 4) as u64, seen.size.to_bits() as u64])?;
+        add(b("first"), own("raw", 0), h, N)?;
 
-        self.plain("context_proj.weight", "", b("six"), b("base"), 6 * N)?;
-        self.run("spine_context", 5 * 8, 256, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
+        self.plain("context_proj.weight", "", own("six", 0), b("base"), 6 * N)?;
+        self.run("spine_context", 5 * 8, 256, 0, &[b("base"), own("six", 0), self.share.ptr, b("t1")])?;
         let [q, s] = [b("tq"), b("ts")];
         self.run("spine_norm_q", LAYERS, 1024, 128, &[b("t1"), 0, w("context_norm.weight"), b("t2"), q, s])?;
         for (l, layer) in self.layers.iter().enumerate() {
-            self.dense(&layer.inject, 1, [q + (l * N) as u64, s + (l * N / 8) as u64], N, self.at("contexts", l * N))?;
+            self.dense(&layer.inject, 1, [q + (l * N) as u64, s + (l * N / 8) as u64], N, own("contexts", l * N))?;
         }
         look("ctxd0", "contexts")?;
-        add(b("contexts"), 0, b("h"), rows * N)
+        add(own("contexts", 0), 0, h, rows * N)
     }
 
     /// The first convolution to "y".
-    fn attention(&self, l: usize, layer: &Layer, seen: &Inputs, c: [u64; 2]) -> Result<()> {
+    fn attention(&self, l: usize, layer: &Layer, sides: &[Side], c: [u64; 2]) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let (t, rows) = ([b("tq"), b("ts")], self.rows.get());
+        let (t, rows) = ([b("tq"), b("ts")], sides.iter().map(|s| s.rows).sum::<usize>());
         self.dense(&layer.qkv, rows, c, N, b("rows"))?;
         let [q_norm, k_norm, q_scale, sinks] = layer.rest.each_ref().map(|b| b.ptr);
         let keys = 2 * NQH * HD;
         let stride = QKV as u64;
-        let args = [b("rows"), q_norm, k_norm, q_scale, b("rope"), b("turned_q"), b("turned_k"), stride, rows as u64];
-        self.run("spine_turn", rows * (NQH + NKV), 256, 32 + HD * 4, &args)?;
-        let shares = (seen.blocks * POOL).div_ceil(SHARE);
-        ensure!(shares <= SHARES, "too many cells");
-        let [k, v] = seen.kv[l];
-        let list = if self.moved[l].get() { &self.places[l] } else { &self.lists[l] };
-        let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
-        self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 84_224, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
-        let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
-        self.run("spine_gather", rows * NQH, 256, 800, &args)?;
+        for Side { seen, first, rows } in sides {
+            let (made, own) = (self.at("rows", first * QKV), &self.own[seen.side]);
+            let args = [made, q_norm, k_norm, q_scale, self.own(seen.side, "rope", 0), b("turned_q"), b("turned_k"), stride, *rows as u64];
+            self.run("spine_turn", rows * (NQH + NKV), 256, 32 + HD * 4, &args)?;
+            let shares = (seen.blocks * POOL).div_ceil(SHARE);
+            ensure!(shares <= SHARES, "too many cells");
+            let [k, v] = seen.kv[l];
+            let list = if own.moved[l].get() { &own.places[l] } else { &own.lists[l] };
+            let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
+            self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 84_224, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
+            let to = [t[0] + (first * NQH * HD) as u64, t[1] + (first * NQH * HD / 8) as u64];
+            let args = [b("turned_q"), b("turned_k"), made, stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, to[0], to[1]];
+            self.run("spine_gather", rows * NQH, 256, 800, &args)?;
+        }
         self.dense(&layer.output, rows, t, NQH * HD, b("y"))
     }
 
     /// The first convolution and the model's state to "y3".
-    fn recurrent(&self, r: &Recurrent, seen: &Inputs, state: usize) -> Result<()> {
+    fn recurrent(&self, r: &Recurrent, sides: &[Side], state: usize) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let (t, rows) = ([b("tq"), b("ts")], self.rows.get());
-        // the model's last three inputs, then the rows, which spine_conv put there
-        let [ten, tens] = TENS[state];
-        self.dense(&r.input, rows + 3, [b(ten), b(tens)], N, b("rows"))?;
-        self.run("spine_past", 3 * NCH / 1024, 256, 0, &[b("rows"), RECURRENT_ROWS as u64, b("history"), NCH as u64])?;
+        let (t, rows) = ([b("tq"), b("ts")], sides.iter().map(|s| s.rows).sum::<usize>());
         let [conv, a, dt, norm] = r.rest.each_ref().map(|b| b.ptr);
-        let [model, log] = seen.states[state];
-        // as if this were the second half of a pass: then the state is only read
-        let args = [
-            self.at("rows", 3 * RECURRENT_ROWS), b("conv"), r.gates.q.ptr, r.gates.s.ptr, conv, a, dt, norm, b("history"), model, t[0], t[1], log, b("t1"),
-            b("zero") + (ROOM * 4 - 8) as u64, seen.logged as u64, WIDE as u64, 3,
-        ];
-        self.run(&format!("recurrent_{rows}"), NVH * 2, 512, rows * (HS * 12 + 128), &args)?;
+        for Side { seen, first, rows } in sides {
+            // the model's last three inputs, then the rows, which spine_conv put there
+            let [ten, tens] = TENS[state].map(|n| self.own(seen.side, n, 0));
+            self.dense(&r.input, rows + 3, [ten, tens], N, b("rows"))?;
+            self.run("spine_past", 3 * NCH / 1024, 256, 0, &[b("rows"), RECURRENT_ROWS as u64, b("history"), NCH as u64])?;
+            let [model, log] = seen.states[state];
+            let to = [t[0] + (first * NVH * HS) as u64, t[1] + (first * NVH * HS / 8) as u64];
+            // as if this were the second half of a pass: then the state is only read
+            let args = [
+                self.at("rows", 3 * RECURRENT_ROWS), self.at("conv", first * N), r.gates.q.ptr, r.gates.s.ptr, conv, a, dt, norm, b("history"), model, to[0], to[1], log,
+                b("t1"), b("zero") + (ROOM * 4 - 8) as u64, seen.logged as u64, WIDE as u64, 3,
+            ];
+            self.run(&format!("recurrent_{rows}"), NVH * 2, 512, rows * (HS * 12 + 128), &args)?;
+        }
         self.dense(&r.output, rows, t, NVH * HS, b("y3"))
     }
 
     /// Changes "h". Its first norm of it is in "x" already.
-    fn bridge(&self, w: &Bridge) -> Result<()> {
+    /// `raw`: the anchors' embeddings.
+    fn bridge(&self, w: &Bridge, rows: usize, second: usize, raw: [u64; 2]) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
         let (x, t) = ([b("xq"), b("xs")], [b("tq"), b("ts")]);
-        let rows = self.rows.get();
         let ask = rows - 1;
         self.dense(&w.read, ask, x, N, b("t1"))?;
         self.run("spine_gate_q", ask * NARROW / 256, 256, 0, &[b("t1"), 2 * NARROW as u64, NARROW as u64, 1, t[0], t[1]])?;
@@ -783,10 +872,10 @@ impl<'a> Spine<'a> {
         self.round(b("x"), b("t2"), w.read_scale, x, ask * N)?;
         self.dense(&self.core_head, ask, x, N, b("rows"))?;
         self.run("spine_guess", ask, 256, 256, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
-        self.run("spine_norm_q_2", 2 * rows, 1024, 128, &[b("y3"), b("raw"), w.norms[1].ptr, b("t2"), t[0], t[1], b("h"), w.norms[2].ptr, b("x"), x[0], x[1], rows as u64])?;
+        self.run("spine_norm_q_2", 2 * rows, 1024, 128, &[b("y3"), raw[0], w.norms[1].ptr, b("t2"), t[0], t[1], b("h"), w.norms[2].ptr, b("x"), x[0], x[1], rows as u64, second as u64, raw[1]])?;
         self.dense(&self.ask[0], rows, x, N, b("turned_q"))?;
         self.dense(&self.ask[1], rows, t, N, b("turned_k"))?;
-        self.run("spine_tell", rows, 256, 0, &[b("turned_q"), b("turned_k"), b("t2")])?;
+        self.run("spine_tell", rows, 256, 0, &[b("turned_q"), b("turned_k"), b("t2"), second as u64])?;
         self.round(b("t2"), 0, 0.0, t, rows * NARROW)?;
         self.dense(&w.write, rows, t, NARROW, b("t2"))?;
         self.run("spine_write", rows, 256, 32, &[b("h"), b("t2"), w.write_scale.to_bits() as u64])

@@ -191,6 +191,7 @@ pub fn run(e: &mut Engine, spine: Option<&Spine>, texts: &[Vec<usize>]) -> Resul
         read_prompt(e, Some(&mut cache), &text[..start], &[], false)?;
     }
     ensure!(e.other.is_some() && e.plain(), "the two are not both on the card");
+    let mut steps = [0.0f32; 3];
     // `c` is the second one now, and it goes first every other time
     let (mut first, mut bad, mut together, mut count) = (1, vec![], [0.0f64; WIDE + 1], [0usize; WIDE + 1]);
     for (n, sizes) in std::iter::repeat_n(PASSES, ROUNDS).flatten().enumerate() {
@@ -208,6 +209,31 @@ pub fn run(e: &mut Engine, spine: Option<&Spine>, texts: &[Vec<usize>]) -> Resul
         let (x, y) = logits.split_at(tokens[0].len() * VOCAB);
         let got = [hash(x), hash(y)];
         e.keep_pair(order.map(|i| sizes[i].1))?;
+        if let Some(s) = spine {
+            // one step for both, of any sizes
+            let anchors = [texts[order[0]][e.c.tokens.len()], texts[order[1]][e.other.as_ref().context("the other")?.tokens.len()]];
+            let rows = [[7, 7], [4, 7], [5, 4], [7, 5], [4, 4]][n % 5];
+            let a = s.look_as(0, e, anchors[0])?;
+            e.swap()?;
+            let b = s.look_as(1, e, anchors[1])?;
+            e.swap()?;
+            let mut samplers = [1, 2].map(|seed| Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed });
+            let hows = samplers.each_mut().map(|sampler| How { sampler, likeliest: true, least: 0.0, told: &[] });
+            let start = Instant::now();
+            let both = s.draft_both(e, [&a, &b], rows, hows)?;
+            let made = start.elapsed().as_secs_f32();
+            for k in 0..2 {
+                let got: Vec<_> = both[k].iter().map(|d| [d.token as u32, d.sure.to_bits()]).collect();
+                if got != alone[order[k]][n].1[..rows[k]] {
+                    bad.push(format!("drafts of {} in a step for both after pass {n}, {rows:?} rows", ["a", "b"][order[k]]));
+                }
+            }
+            if rows == [7, 7] {
+                let start = Instant::now();
+                s.draft(e, &a, How { sampler: &mut samplers[0], likeliest: true, least: 0.0, told: &[] }, None)?;
+                steps = [steps[0] + 1e3 * made, steps[1] + 1e3 * start.elapsed().as_secs_f32(), steps[2] + 1.0];
+            }
+        }
         for k in 0..2 {
             let i = order[k];
             let token = texts[i][e.c.tokens.len()];
@@ -223,6 +249,7 @@ pub fn run(e: &mut Engine, spine: Option<&Spine>, texts: &[Vec<usize>]) -> Resul
         }
     }
     println!("{} passes for two: {} things differ from each alone {:?}", PASSES.len() * ROUNDS, bad.len(), &bad[..bad.len().min(6)]);
+    println!("a drafting step of 7 rows for one {:.3} ms, for both {:.3} ms", steps[1] / steps[2], steps[0] / steps[2]);
     println!("tokens in the pass, ms for two passes, for one, gain");
     for t in (1..=WIDE).filter(|t| count[*t] > 0) {
         let n = count[t] as f64;

@@ -288,11 +288,14 @@ pub unsafe extern "ptx-kernel" fn spine_guess(logits: *const f32, embed: *const 
         }
     }
 }
-/// Each row asks the ones before and itself what they were told, a warp a head of 64. Grid ROWS, block 256.
+/// Each row asks the ones before and itself what they were told, a warp a head of 64, from row `second` on only back to that one.
+/// Grid rows, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_tell(q: *const f32, kv: *const f32, y: *mut f32) {
+pub unsafe extern "ptx-kernel" fn spine_tell(q: *const f32, kv: *const f32, y: *mut f32, second: u32) {
     unsafe {
-        let (row, head, lane) = (block(), thread() / 32, thread() % 32);
+        let (all, head, lane) = (block(), thread() / 32, thread() % 32);
+        let start = if all >= second as usize { second as usize } else { 0 };
+        let (row, q, kv) = (all - start, q.add(start * 512), kv.add(start * 1024));
         let two_q = |r: usize| load2(q.add(r * 512 + head * 64 + lane * 2) as *const u32).map(f32::from_bits);
         let two_kv = |r: usize, off: usize| load2(kv.add(r * 1024 + off + head * 64 + lane * 2) as *const u32).map(f32::from_bits);
         let mine = two_q(row);
@@ -314,7 +317,7 @@ pub unsafe extern "ptx-kernel" fn spine_tell(q: *const f32, kv: *const f32, y: *
             sum += p;
             r += 1;
         }
-        let (at, r) = (y.add(row * 512 + head * 64 + lane * 2), inverse(sum));
+        let (at, r) = (y.add(all * 512 + head * 64 + lane * 2), inverse(sum));
         store_if(true, at, u[0] * r);
         store_if(true, at.add(1), u[1] * r);
     }
@@ -353,11 +356,11 @@ unsafe fn store_quantized(v: f32, xq: *mut i8, xs: *mut f32, at: usize) {
 }
 /// A value of the two-tap convolution. `d`: its row's 4 GROUPS, from the tap of this row on; base: [2][N].
 #[inline(always)]
-unsafe fn convolve(now: f32, before: f32, d: *const f32, base: *const f32, row: usize, c: usize) -> f32 {
+unsafe fn convolve(now: f32, before: f32, d: *const f32, base: *const f32, row: usize, c: usize, after: bool) -> f32 {
     unsafe {
         let d = d.add(row * 4 * GROUPS + c / GROUP);
         let v = now * (load_f32(base.add(c)) + load_f32(d));
-        if row > 0 { fma(before, load_f32(base.add(N + c)) + load_f32(d.add(GROUPS)), v) } else { v }
+        if after { fma(before, load_f32(base.add(N + c)) + load_f32(d.add(GROUPS)), v) } else { v }
     }
 }
 
@@ -383,19 +386,21 @@ pub unsafe extern "ptx-kernel" fn spine_norm_q(h: *const f32, row0: *const f32, 
 }
 
 /// Two independent `spine_norm_q` calls in one launch: blocks `0..rows` norm `(h0, row0, g0) -> (x0, xq0, xs0)`,
-/// blocks `rows..2*rows` norm `(h1, null, g1) -> (x1, xq1, xs1)`. Grid 2 * rows, block 1024, 128 bytes.
+/// with `row_second` for row `second`, blocks `rows..2*rows` norm `(h1, null, g1) -> (x1, xq1, xs1)`. Grid 2 * rows, block 1024, 128 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_norm_q_2(
     h0: *const f32, row0: *const f32, g0: *const f32, x0: *mut f32, xq0: *mut i8, xs0: *mut f32,
-    h1: *const f32, g1: *const f32, x1: *mut f32, xq1: *mut i8, xs1: *mut f32, rows: u32,
+    h1: *const f32, g1: *const f32, x1: *mut f32, xq1: *mut i8, xs1: *mut f32, rows: u32, second: u32, row_second: *const f32,
 ) {
     unsafe {
         let rows = rows as usize;
-        let second = block() >= rows;
-        let row = if second { block() - rows } else { block() };
-        let (h, gamma, x, xq, xs) = if second { (h1, g1, x1, xq1, xs1) } else { (if row == 0 && !row0.is_null() { row0 } else { h0 }, g0, x0, xq0, xs0) };
+        let other = block() >= rows;
+        let row = if other { block() - rows } else { block() };
+        let (h, gamma, x, xq, xs) = if other { (h1, g1, x1, xq1, xs1) } else { (h0, g0, x0, xq0, xs0) };
         let at = |i: usize| row * N + i * 1024 + thread();
-        let v = [load_f32(h.add(at(0))), load_f32(h.add(at(1)))];
+        let special = if other { core::ptr::null() } else if row == 0 { row0 } else if row == second as usize { row_second } else { core::ptr::null() };
+        let (h, from) = if special.is_null() { (h, row * N) } else { (special, 0) };
+        let v = [load_f32(h.add(from + thread())), load_f32(h.add(from + 1024 + thread()))];
         let r = inverse_sqrt(fma(whole_block::<32, true>(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         let mut i = 0;
         while i < 2 {
@@ -407,24 +412,27 @@ pub unsafe extern "ptx-kernel" fn spine_norm_q_2(
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_conv(x: *const f32, dynamic: *const f32, base: *const f32, y: *mut f32, yq: *mut i8, ys: *mut f32) {
+/// The first convolution of each row with the one before it. Row `second` is the first of another conversation, if there is one.
+pub unsafe extern "ptx-kernel" fn spine_conv(x: *const f32, dynamic: *const f32, base: *const f32, y: *mut f32, yq: *mut i8, ys: *mut f32, second: u32) {
     unsafe {
         let at = block() * 256 + thread();
         let (row, c) = (at / N, at % N);
-        let v = convolve(load_f32(x.add(at)), load_f32(x.add(if row > 0 { at - N } else { at })), dynamic, base, row, c);
+        let after = row > 0 && row != second as usize;
+        let v = convolve(load_f32(x.add(at)), load_f32(x.add(if after { at - N } else { at })), dynamic, base, row, c, after);
         store_if(true, y.add(at), v);
         store_quantized(v, yq, ys, at);
     }
 }
 /// The end of a half layer: h += the second convolution of a + b + c (b and c may be missing), + `more` for all rows; then the
-/// norm of h, in floats and as int8. Grid ROWS, block 1024, 128 bytes.
+/// norm of h, in floats and as int8. From row `second` on they are another conversation's, with its `more`. Grid rows, block 1024, 128 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_next(
     a: *const f32, b: *const f32, c: *const f32, dynamic: *const f32, base: *const f32, more: *const f32, h: *mut f32, gamma: *const f32,
-    x: *mut f32, xq: *mut i8, xs: *mut f32,
+    x: *mut f32, xq: *mut i8, xs: *mut f32, second: u32, more_second: *const f32,
 ) {
     unsafe {
         let row = block();
+        let (after, more) = (row > 0 && row != second as usize, if row >= second as usize { more_second } else { more });
         let part = |p: *const f32, at: usize| if p.is_null() { 0.0 } else { load_f32(p.add(at)) };
         let sum = |at: usize| part(a, at) + part(b, at) + part(c, at);
         let mut v = [0f32; 2];
@@ -432,7 +440,7 @@ pub unsafe extern "ptx-kernel" fn spine_next(
         while i < 2 {
             let col = i * 1024 + thread();
             let at = row * N + col;
-            let y = convolve(sum(at), sum(if row > 0 { at - N } else { at }), dynamic, base, row, col);
+            let y = convolve(sum(at), sum(if after { at - N } else { at }), dynamic, base, row, col, after);
             v[i] = read(h.add(at)) + y + part(more, col);
             store_if(true, h.add(at), v[i]);
             i += 1;
