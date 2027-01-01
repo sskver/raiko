@@ -126,16 +126,20 @@ pub fn run(engine: &mut Engine, m: &Model, prompt: &[usize], sizes: &[usize]) ->
     undo(engine, prompt)
 }
 
-/// Reads the prompt in passes of MAXT, in passes of WIDE, and in both by turns with wrong tokens to take back after each. All
-/// must expect the same.
+/// Reads the prompt in passes of MAXT, in passes of WIDE, of all sizes between them, and in those by turns with wrong tokens to take back
+/// after each. All must expect the same.
 pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
     let mut all: Vec<Vec<Vec<(usize, f32)>>> = vec![];
-    for (size, wrong) in [(MAXT, false), (WIDE, false), (WIDE, true)] {
+    let between = |pass: usize| MAXT + 1 + pass % (WIDE - MAXT - 1);
+    let ways: [(&dyn Fn(usize) -> usize, bool); 5] = [
+        (&|_| MAXT, false), (&|_| WIDE, false), (&between, false), (&|pass| if pass.is_multiple_of(3) { MAXT } else { WIDE }, true), (&between, true),
+    ];
+    for (size, wrong) in ways {
         engine.reset()?;
         let (mut at, mut pass, mut best) = (0, 0, vec![]);
         while at < prompt.len() {
             pass += 1;
-            let size = if wrong && pass % 3 == 0 { MAXT } else { size };
+            let size = size(pass);
             let left = prompt.len() - at;
             let t = if wrong { (pass * 7 % size + 1).min(left) } else { fit(left.min(size)) };
             let mut tokens = prompt[at..at + t].to_vec();
@@ -157,7 +161,7 @@ pub fn undo(engine: &mut Engine, prompt: &[usize]) -> Result<()> {
         }
         all.push(best);
     }
-    for (other, what) in all[1..].iter().zip(["passes of 16", "wrong tokens taken back"]) {
+    for (other, what) in all[1..].iter().zip(["passes of 16", "passes of 9 to 15", "wrong tokens taken back", "the same in passes of 9 to 15"]) {
         let same = all[0].iter().zip(other).take_while(|(a, b)| a == b).count();
         println!("{what}: the top 20 logits of {same} of {} tokens are the same to the last bit as in passes of {MAXT}", prompt.len());
         ensure!(same == prompt.len(), "not the same: {what}");

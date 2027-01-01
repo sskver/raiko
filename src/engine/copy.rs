@@ -91,7 +91,7 @@ impl Copies {
 
 /// Drafts of these tokens, for a pass that has `taken` others.
 fn copied(tokens: &[usize], taken: usize) -> Vec<Draft> {
-    // an image cannot be written. What is left before one may not fill a wide pass, and there is none between the two sizes
+    // an image cannot be written
     let n = tokens.iter().take_while(|t| **t < VOCAB).count();
     tokens[..fit(taken + n).saturating_sub(taken)].iter().map(|&token| Draft { token, odds: vec![(token, 1.0)], sure: 1.0 }).collect()
 }
@@ -139,7 +139,7 @@ mod tests {
             c.extend(&text);
             c.extend(&(0..40).collect::<Vec<_>>());
             let n = c.draft(false).len();
-            assert_eq!((n, fit(1 + n)), (if before_it < WIDE - 1 { before_it.min(MAXT - 1) } else { WIDE - 1 }, 1 + n));
+            assert_eq!((n, fit(1 + n)), (if before_it < WIDE - 1 { before_it } else { WIDE - 1 }, 1 + n));
             // the drafter's, and then a copy
             let drafts: Vec<Draft> = (40..47).map(|token| Draft { token, odds: vec![], sure: 1.0 }).collect();
             let n = drafts.len() + c.further(&drafts).len();

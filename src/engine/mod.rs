@@ -307,7 +307,7 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
     };
     let long = read::Kernels::new(gpu, &large, &kv)?;
     let short = Kernels {
-        sized: (1..=MAXT).chain([WIDE]).map(sized).collect::<Result<_>>()?,
+        sized: (1..=WIDE).map(sized).collect::<Result<_>>()?,
         prepare: large.kernel(&kv("attention_prepare"))?,
         index: large.kernel("attention_index")?,
         cells: large.kernel(&kv("attention_cells"))?,
@@ -329,7 +329,7 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
 
 impl Kernels {
     fn of(&self, t: usize) -> &Sized {
-        &self.sized[if t > MAXT { MAXT } else { t - 1 }]
+        &self.sized[t - 1]
     }
 }
 
@@ -340,7 +340,7 @@ pub fn attention(l: usize) -> usize {
 
 /// How many of `n` tokens a short pass takes.
 pub fn fit(n: usize) -> usize {
-    if n >= WIDE { WIDE } else { n.min(MAXT) }
+    n.min(WIDE)
 }
 
 /// The parts of a pass, each with its first token and how many it has, for kernels that take no more than MAXT.
@@ -1174,7 +1174,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Takes 1 to MAXT or WIDE more tokens and leaves the logits after the last `rows` of them on the GPU. With `inputs`, every layer starts from those
+    /// Takes 1 to WIDE more tokens and leaves the logits after the last `rows` of them on the GPU. With `inputs`, every layer starts from those
     /// streams instead of the ones the layer before made; `tap` sees what the layers do.
     pub fn forward(&mut self, tokens: &[usize], rows: usize, inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<()> {
         let t = tokens.len();

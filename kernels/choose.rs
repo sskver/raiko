@@ -359,6 +359,13 @@ choose_beside! {
     choose_dense_6, choose_six_6: 6, 2;
     choose_dense_7, choose_six_7: 7, 2;
     choose_dense_8, choose_six_8: 8, 2;
+    choose_dense_9, choose_six_9: 9, 1;
+    choose_dense_10, choose_six_10: 10, 1;
+    choose_dense_11, choose_six_11: 11, 1;
+    choose_dense_12, choose_six_12: 12, 1;
+    choose_dense_13, choose_six_13: 13, 1;
+    choose_dense_14, choose_six_14: 14, 1;
+    choose_dense_15, choose_six_15: 15, 1;
     choose_dense_16, choose_six_16: 16, 1;
 }
 

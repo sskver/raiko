@@ -599,5 +599,12 @@ kernels! {
     6: route_6 gate_up_4_6 gate_up_5_6 gate_up_6_6 gate_up_14_6 down_4_6 down_5_6 down_6_6;
     7: route_7 gate_up_4_7 gate_up_5_7 gate_up_6_7 gate_up_14_7 down_4_7 down_5_7 down_6_7;
     8: route_8 gate_up_4_8 gate_up_5_8 gate_up_6_8 gate_up_14_8 down_4_8 down_5_8 down_6_8;
+    9: route_9 gate_up_4_9 gate_up_5_9 gate_up_6_9 gate_up_14_9 down_4_9 down_5_9 down_6_9;
+    10: route_10 gate_up_4_10 gate_up_5_10 gate_up_6_10 gate_up_14_10 down_4_10 down_5_10 down_6_10;
+    11: route_11 gate_up_4_11 gate_up_5_11 gate_up_6_11 gate_up_14_11 down_4_11 down_5_11 down_6_11;
+    12: route_12 gate_up_4_12 gate_up_5_12 gate_up_6_12 gate_up_14_12 down_4_12 down_5_12 down_6_12;
+    13: route_13 gate_up_4_13 gate_up_5_13 gate_up_6_13 gate_up_14_13 down_4_13 down_5_13 down_6_13;
+    14: route_14 gate_up_4_14 gate_up_5_14 gate_up_6_14 gate_up_14_14 down_4_14 down_5_14 down_6_14;
+    15: route_15 gate_up_4_15 gate_up_5_15 gate_up_6_15 gate_up_14_15 down_4_15 down_5_15 down_6_15;
     16: route_16 gate_up_4_16 gate_up_5_16 gate_up_6_16 gate_up_14_16 down_4_16 down_5_16 down_6_16;
 }
