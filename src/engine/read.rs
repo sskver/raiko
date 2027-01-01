@@ -521,20 +521,21 @@ impl Engine<'_> {
         let mut t = tokens.len();
         ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
         ensure!(self.c.tokens.len() + t <= self.most(), "more than the {} tokens there is room for", self.most());
-        self.make_room(t)?;
-        ensure!(self.pairs || self.c.far.as_ref().is_none_or(|f| !f.full()), "tokens alone cannot get old blocks out of RAM");
         let mut all = self.c.tokens.clone();
         let before = all.len();
         all.extend(tokens);
         ensure!(!self.c.broken, "the last pass failed: start over, or go back to a snapshot");
         self.settle(tokens)?;
+        // from here on slots may be given up
+        self.c.broken = true;
+        self.make_room(t)?;
+        ensure!(self.pairs || self.c.far.as_ref().is_none_or(|f| !f.full()), "tokens alone cannot get old blocks out of RAM");
         let table = self.m.gguf.tensor("token_embd.weight")?;
         let m = self.m;
         let (mut embeds, mut words) = (self.long.1.embeds.borrow_mut(), self.long.1.words.borrow_mut());
         let (embeds, words) = (embeds.fill::<f32>(t * N)?, words.fill::<u16>(t * N)?);
         embeds.values.par_chunks_exact_mut(N).zip(tokens).for_each(|(e, &t)| self.views.embed(m, table, t, e));
         let mut words = Some(words);
-        self.c.broken = true;
         let (k, s) = &self.long;
         // who looks at the layers wants to see every token
         let last_only = tap.is_none();
