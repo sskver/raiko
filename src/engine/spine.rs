@@ -176,6 +176,10 @@ pub struct Spine<'a> {
     places: Vec<Buffer>,
     moved: [Cell<bool>; LAYERS],
     part: Buffer,
+    /// pinned host staging for async `raw` and `rope` upload (two slots), plus precomputed rope speeds
+    staging: Store,
+    slot: Cell<usize>,
+    rope_speeds: [f64; NROT / 2],
 }
 
 const BUFFERS: [&str; 34] = [
@@ -297,6 +301,8 @@ impl<'a> Spine<'a> {
         };
         let lists_all = Rc::new(gpu.zeros(READS.len() * CELLS * 4)?);
         let lists = (0..READS.len()).map(|i| Buffer::part(&lists_all, i * CELLS * 4, CELLS * 4)).collect();
+        let staging = gpu.store(Place::Ram, 2 * (N + ROWS * NROT) * 4)?;
+        let rope_speeds = std::array::from_fn(|i| 1e7f64.powf(-2.0 * i as f64 / NROT as f64));
         Ok(Self {
             rows: Cell::new(ROWS),
             m,
@@ -323,6 +329,9 @@ impl<'a> Spine<'a> {
             places: READS.iter().map(|_| gpu.zeros(CELLS * 4)).collect::<Result<_>>()?,
             moved: READS.map(|_| Cell::new(false)),
             part: gpu.alloc(SHARES * NKV * 8 * ROWS * HD * 4)?,
+            staging,
+            slot: Cell::new(0),
+            rope_speeds,
         })
     }
 
@@ -416,21 +425,27 @@ impl<'a> Spine<'a> {
     }
 
     /// Sends what only the CPU knows, all of it before the first launch. Returns the size of the anchor's embedding.
-    fn send(&self, anchor: usize, place: usize) -> Result<f32> {
-        let mut raw = vec![0.0; N];
+    fn send(&self, anchor: usize, place: usize, write_out: bool) -> Result<f32> {
+        let mut raw = [0.0f32; N];
         self.m.gguf.row(self.m.gguf.tensor("token_embd.weight")?, anchor, &mut raw);
-        self.b["raw"].write(0, &raw)?;
         const PAIRS: usize = NROT / 2;
-        let speeds: [f64; PAIRS] = std::array::from_fn(|i| 1e7f64.powf(-2.0 * i as f64 / NROT as f64));
         let mut rope = [0f32; ROWS * NROT];
         for (r, row) in rope.chunks_exact_mut(NROT).enumerate() {
-            for (i, speed) in speeds.iter().enumerate() {
+            for (i, speed) in self.rope_speeds.iter().enumerate() {
                 let (sin, cos) = ((place + r) as f64 * speed).sin_cos();
                 (row[i], row[PAIRS + i]) = (cos as f32, sin as f32);
             }
         }
-        self.b["rope"].write(0, &rope)?;
-        self.b["out"].write(0, &[anchor as u32, 0, 1f32.to_bits()])?;
+        let stride = (N + ROWS * NROT) * 4;
+        let base = self.slot.get() * stride;
+        self.slot.set(1 - self.slot.get());
+        self.staging.write(base, &raw)?;
+        self.staging.write(base + N * 4, &rope)?;
+        self.staging.load(base, &self.b["raw"], 0, N * 4)?;
+        self.staging.load(base + N * 4, &self.b["rope"], 0, ROWS * NROT * 4)?;
+        if write_out {
+            self.b["out"].write(0, &[anchor as u32, 0, 1f32.to_bits()])?;
+        }
         Ok((raw.iter().map(|v| v * v).sum::<f32>() / N as f32).max(1e-6).sqrt())
     }
 
@@ -451,7 +466,7 @@ impl<'a> Spine<'a> {
         let log = self.gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?;
         let cells = seen.kv[0][0].len() / NKV / HD;
         let inputs = Inputs {
-            size: self.send(seen.anchor, seen.position)?,
+            size: self.send(seen.anchor, seen.position, true)?,
             len: seen.position,
             kv: own[2..].chunks_exact(2).map(|b| [b[0].ptr, b[1].ptr]).collect(),
             far: 0,
@@ -469,7 +484,7 @@ impl<'a> Spine<'a> {
     pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
         let (notes, len) = (e.c.notes.as_ref().context("nobody takes notes")?, e.c.tokens.len());
         ensure!(len > 0, "nothing to go on from");
-        let size = self.send(anchor, e.next_place()?)?;
+        let size = self.send(anchor, e.next_place()?, false)?;
         let mut args = vec![];
         for i in 0..=TAPS.len() {
             let (ring, at, _) = notes.row(if i < TAPS.len() { Spot::Tap(i) } else { Spot::Hidden }, len - 1);
@@ -484,6 +499,8 @@ impl<'a> Spine<'a> {
         }
         args.push(self.at("six", 0));
         args.extend(TENS.iter().flatten().map(|b| self.at(b, 0)));
+        args.push(self.at("out", 0));
+        args.push(anchor as u64);
         self.run("spine_seen", 12 * N / 256, 256, 0, &args)?;
         // whole blocks before the last NEAR tokens. If none has to be left out, there is nothing to choose
         let before = len.saturating_sub(NEAR) / POOL;
@@ -572,7 +589,7 @@ impl<'a> Spine<'a> {
         let rows = self.rows.get();
         let all = rows * N;
         self.start(seen, &mut tap)?;
-        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), 0, self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
         for (l, layer) in self.layers.iter().enumerate() {
             look(&mut tap, &format!("h_in{l}"), "h", all)?;
             let begin = |half: &Half, to: [u64; 2]| -> Result<()> {
@@ -608,7 +625,7 @@ impl<'a> Spine<'a> {
             end(&layer.attention, [b("y"), b("y2"), third], 0, bridge.map_or(&layer.mlp.norm, |b| &b.norms[0]))?;
             if let Some(bridge) = bridge {
                 self.bridge(bridge)?;
-                self.run("spine_norm_q", rows, 1024, 128, &[b("h"), layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
+                self.run("spine_norm_q", rows, 1024, 128, &[b("h"), 0, layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
             }
             look(&mut tap, &format!("h_mid{l}"), "h", all)?;
 
@@ -628,7 +645,7 @@ impl<'a> Spine<'a> {
         self.run("spine_sift", rows, 256, 128, &[b("t1"), b("tokens"), b("t2")])?;
 
         // the last part: a token depends on the one before
-        self.run("spine_norm_q", rows, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("x"), 0, self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
         self.dense(&self.tail[0], rows, c, N, b("rows"))?;
         let greedy = likeliest || sampler.temperature <= 0.0;
         let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
@@ -678,7 +695,7 @@ impl<'a> Spine<'a> {
         };
         let norm = |x: u64, gamma: &str, y: u64| self.run("spine_norm", 1, 256, 32, &[x, w(gamma), y, 0]);
         let silu = |x: u64, y: u64, values: usize| self.run("spine_gate", values / 256, 256, 0, &[x, 0, y]);
-        let add = |x: u64, y: u64, values: usize| self.run("spine_add", values / 256, 256, 0, &[x, y, N as u64, 1f32.to_bits() as u64]);
+        let add = |x: u64, base: u64, y: u64, values: usize| self.run("spine_add", values / 256, 256, 0, &[x, base, y, N as u64, 1f32.to_bits() as u64]);
 
         for i in 0..5 {
             norm(self.at("six", i * N), &format!("aux_fusion.norms.{i}.weight"), self.at("rms", i * N))?;
@@ -686,7 +703,7 @@ impl<'a> Spine<'a> {
         self.plain("aux_fusion.down.weight", "", b("rms"), b("t1"), 5 * N)?;
         silu(b("t1"), b("low"), 512)?;
         self.plain("aux_fusion.up.weight", "", b("low"), b("fused"), 512)?;
-        add(self.at("six", 5 * N), b("fused"), N)?;
+        add(self.at("six", 5 * N), 0, b("fused"), N)?;
         look("h_fused", "fused")?;
         let both = |part: &str| -> Result<()> {
             norm(b("raw"), &format!("{part}.enorm.weight"), b("both"))?;
@@ -699,19 +716,18 @@ impl<'a> Spine<'a> {
         self.plain("slot_init.down.weight", "", b("both"), b("t1"), 2 * N)?;
         silu(b("t1"), b("low"), 6 * 512)?;
         self.run("spine_slots", 6 * 8, 256, 0, &[b("low"), w("slot_init.up"), w("slot_init.slot_embed"), self.at("h", N), seen.size.to_bits() as u64])?;
-        self.b["h"].copy(0, &self.b["raw"], N * 4)?;
-        add(b("first"), b("h"), N)?;
+        add(b("first"), b("raw"), b("h"), N)?;
 
         self.plain("context_proj.weight", "", b("six"), b("base"), 6 * N)?;
         self.run("spine_context", 5 * 8, 256, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
         let rows = self.rows.get();
         let [q, s] = [b("tq"), b("ts")];
-        self.run("spine_norm_q", LAYERS, 1024, 128, &[b("t1"), w("context_norm.weight"), b("t2"), q, s])?;
+        self.run("spine_norm_q", LAYERS, 1024, 128, &[b("t1"), 0, w("context_norm.weight"), b("t2"), q, s])?;
         for (l, layer) in self.layers.iter().enumerate() {
             self.dense(&layer.inject, 1, [q + (l * N) as u64, s + (l * N / 8) as u64], N, self.at("contexts", l * N))?;
         }
         look("ctxd0", "contexts")?;
-        add(b("contexts"), b("h"), rows * N)
+        add(b("contexts"), 0, b("h"), rows * N)
     }
 
     /// The first convolution to "y".
@@ -765,10 +781,9 @@ impl<'a> Spine<'a> {
         self.dense(&w.read_up, ask, t, NARROW, b("t2"))?;
         self.round(b("x"), b("t2"), w.read_scale, x, ask * N)?;
         self.dense(&self.core_head, ask, x, N, b("rows"))?;
-        self.b["y3"].copy(0, &self.b["raw"], N * 4)?;
         self.run("spine_guess", ask, 256, 256, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
-        self.run("spine_norm_q", rows, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
-        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("y3"), b("raw"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), 0, w.norms[2].ptr, b("x"), x[0], x[1]])?;
         self.dense(&self.ask[0], rows, x, N, b("turned_q"))?;
         self.dense(&self.ask[1], rows, t, N, b("turned_k"))?;
         self.dense(&self.ask[2], rows, t, N, b("t1"))?;

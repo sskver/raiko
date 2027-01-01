@@ -100,13 +100,14 @@ pub unsafe extern "ptx-kernel" fn spine_gate(gate: *const f32, up: *const f32, y
         store_if(true, y.add(at), if up.is_null() { v } else { v * load_f32(up.add(at)) });
     }
 }
-/// y += by x, x again from its start after `every` values. Grid n / 256, block 256.
+/// y = base + by x (or y += by x when `base` is null), x again from its start after `every` values. Grid n / 256, block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_add(x: *const f32, y: *mut f32, every: u32, by: f32) {
+pub unsafe extern "ptx-kernel" fn spine_add(x: *const f32, base: *const f32, y: *mut f32, every: u32, by: f32) {
     unsafe {
         let at = block() * 256 + thread();
         core::hint::assert_unchecked(every > 0);
-        store_if(true, y.add(at), fma(by, load_f32(x.add(at % every as usize)), read(y.add(at))));
+        let src = if base.is_null() { y as *const f32 } else { base };
+        store_if(true, y.add(at), fma(by, load_f32(x.add(at % every as usize)), read(src.add(at))));
     }
 }
 
@@ -328,10 +329,14 @@ unsafe fn convolve(now: f32, before: f32, d: *const f32, base: *const f32, row: 
 
 /// The RMS norm of rows, in floats and as int8. Grid rows, block 1024, 128 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn spine_norm_q(h: *const f32, gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32) {
+/// The RMS norm of rows of N, in floats and as int8. If `row0` is non-null, block 0 reads from `row0` instead of `h`.
+/// Grid rows, block 1024, 128 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn spine_norm_q(h: *const f32, row0: *const f32, gamma: *const f32, x: *mut f32, xq: *mut i8, xs: *mut f32) {
     unsafe {
         let at = |i: usize| block() * N + i * 1024 + thread();
-        let v = [load_f32(h.add(at(0))), load_f32(h.add(at(1)))];
+        let src = if block() == 0 && !row0.is_null() { row0 } else { h };
+        let v = [load_f32(src.add(at(0))), load_f32(src.add(at(1)))];
         let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         let mut i = 0;
         while i < 2 {
@@ -405,10 +410,15 @@ pub unsafe extern "ptx-kernel" fn spine_gate_q(x: *const f32, step: u32, half: u
 pub unsafe extern "ptx-kernel" fn spine_seen(
     h0: *const f32, h1: *const f32, h2: *const f32, h3: *const f32, h4: *const f32, h5: *const f32,
     a0: *const f32, a1: *const f32, a2: *const f32, b0: *const f32, b1: *const f32, b2: *const f32,
-    six: *mut f32, aq: *mut i8, a_s: *mut f32, bq: *mut i8, bs: *mut f32,
+    six: *mut f32, aq: *mut i8, a_s: *mut f32, bq: *mut i8, bs: *mut f32, out: *mut f32, anchor: u32,
 ) {
     unsafe {
         let (row, c) = (block() / (N / 256), block() % (N / 256) * 256 + thread());
+        if block() == 0 && thread() == 0 {
+            store_if(true, out, f32::from_bits(anchor));
+            store_if(true, out.add(1), 0.0);
+            store_if(true, out.add(2), 1.0);
+        }
         let from = match row { 0 => h0, 1 => h1, 2 => h2, 3 => h3, 4 => h4, 5 => h5, 6 => a0, 7 => a1, 8 => a2, 9 => b0, 10 => b1, _ => b2 };
         let v = load_f32(from.add(c));
         if row < 6 {
