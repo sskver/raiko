@@ -1,7 +1,7 @@
 //! What a long pass does between its matrices, which kernels/tile.rs multiplies. The hyper-connection read is taken
 //! apart here: `streams`, down, `low`, up, `mixed`.
 
-use crate::shape::{D, FF, HC, LOW_ROWS, LR, N, PICKS};
+use crate::shape::{D, FF, HC, LOW_ROWS, LR, N, PICKS, SPLIT};
 use crate::volta::*;
 
 /// Blocks of 256 threads for a value each of N.
@@ -81,13 +81,17 @@ pub unsafe extern "ptx-kernel" fn read_streams(
     }
 }
 
-/// low: [tokens][LOW_ROWS]; parts from `read_streams`. Grid tokens, block LR.
+/// low: [tokens][LOW_ROWS], and with `split` the other half of each sum after SPLIT tokens; parts from `read_streams`. Grid tokens, block LR.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn read_low(low: *const f32, x: *mut u16, inject: *mut f32, parts: *const f32) {
+pub unsafe extern "ptx-kernel" fn read_low(low: *const f32, x: *mut u16, inject: *mut f32, parts: *const f32, split: u32) {
     unsafe {
         let (t, token) = (thread(), block());
         let low = low.add(token * LOW_ROWS);
-        store_half_if(true, x.add(token * LR + t), silu(load_f32(low.add(t)) * (1.0 / HC as f32)));
+        let mut sum = load_f32(low.add(t));
+        if split != 0 {
+            sum += load_f32(low.add(SPLIT * LOW_ROWS + t));
+        }
+        store_half_if(true, x.add(token * LR + t), silu(sum * (1.0 / HC as f32)));
         let c = t % HC;
         let (mut gate, mut s) = (0.0, 0);
         while s < HC {

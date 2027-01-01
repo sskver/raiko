@@ -286,7 +286,20 @@ idle cores promise: a block walks all 8,192 columns of the down matrix, however 
 | 128 rows | 93.8 | 123.1 | 139.3 |
 | 64 rows | **92.4** | **121.3** | **138.2** |
 
-Some 15 ms of each are the pass for the last 5 tokens, with the snapshot before it.
+**No pass of its own for the last 5 tokens.** It was for a snapshot before the answer, in case a client leaves out the thoughts. Claude Code
+went on behind the answer in 130 of 132 recorded turns, the other 2 knew nothing at all. With fewer than 1,024 new tokens it is left out.
+
+**Half of the columns a block** for the down matrix, up to 320 tokens: a block walks 4,096 columns, and `read_low` adds the two sums. Not the
+same bits. KL to the original with everything read in passes of 256, 9 texts, 5,805 tokens: 0.0250 before, 0.0251 after; agent and code
+0.0118 and 0.0118, Hungarian 0.0666 and 0.0685. Sure tokens that differ: 20 and 27 of 4,807, 6 of the 7 more in one Hungarian text.
+Whether to halve depends on the size of the whole pass. At first it did on the tokens left, and at the end of every long prompt only the
+last one is: `raiko test` noticed that the last bits then depended on whether somebody looked at the layers.
+
+| ms until the first token | 60 tokens | 100 | 200 | 300 |
+|---|---|---|---|---|
+| 64 rows | 78.3 | 92.4 | 121.3 | 138.2 |
+| and no pass of its own | 64.1 | 79.1 | 105.9 | 123.6 |
+| and half of the columns | **59.3** | **74.7** | **101.6** | **119.4** |
 
 ## Long contexts: the search, int8, a million tokens
 

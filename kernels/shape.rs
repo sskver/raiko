@@ -115,6 +115,8 @@ pub const TILE_STAGE: usize = (TILE + TILE_ROWS) * TILE_PITCH;
 pub const TILE_GAIN: f32 = 64.0;
 /// The most tokens of a block of kernels/few.rs.
 pub const FEW: usize = 32;
+/// Where kernels/few.rs leaves the sums of the second half of the columns, if it takes the halves apart: after so many tokens.
+pub const SPLIT: usize = 320;
 /// Rows of beta and alpha, and of the router, with the empty ones that fill the tile.
 /// Rows of a hyper-connection's down matrix in long passes, the same way.
 pub const LOW_ROWS: usize = LR.next_multiple_of(TILE_ROWS);

@@ -39,6 +39,8 @@ pub struct Kernels {
     thin: [[Kernel; 2]; 3],
     /// those for FEW / 2 tokens with half the rows a block
     half: [Kernel; 3],
+    /// and the same Q8 matrix by halves of its columns, with 128 or 64 rows a block
+    split: [Kernel; 2],
     start: Kernel,
     streams: Kernel,
     low: Kernel,
@@ -114,6 +116,7 @@ impl Kernels {
             few: [[tiles.kernel("few_4_long")?, tiles.kernel("few_5_long")?, tiles.kernel("few_6_long")?, tiles.kernel("few_14_long")?], [tiles.kernel("few_4")?, tiles.kernel("few_5")?, tiles.kernel("few_6")?, tiles.kernel("few_14")?]],
             thin: [[tiles.kernel("few_8_32")?, tiles.kernel("few_8_16")?], [tiles.kernel("few_16_32")?, tiles.kernel("few_16_16")?], [tiles.kernel("few_six_32")?, tiles.kernel("few_six_16")?]],
             half: [tiles.kernel("few_8_16_half")?, tiles.kernel("few_16_16_half")?, tiles.kernel("few_six_16_half")?],
+            split: [tiles.kernel("few_8_16_split")?, tiles.kernel("few_8_16_half_split")?],
             start: k("read_start")?,
             streams: k("read_streams")?,
             low: k("read_low")?,
@@ -151,7 +154,7 @@ impl Work {
             h: halves(PICKS * FF)?,
             x: floats(N)?,
             half_x: halves(N)?,
-            low: floats(LR)?,
+            low: gpu.alloc(most.max(2 * SPLIT) * LR * 4)?,
             gates: floats(HC * HC)?,
             rows: floats(RECURRENT_ROWS)?,
             index_rows: floats(INDEX_ROWS)?,
@@ -314,16 +317,26 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn read_mix(&self, t: usize, w: &Mix, write: bool) -> Result<()> {
+    fn read_mix(&self, t: usize, split: bool, w: &Mix, write: bool) -> Result<()> {
         let (k, s) = &self.long;
         let [norm, dq, ds, uq, us, four] = &w.0;
         // SAFETY: the parameters of read.rs and tile.rs
         unsafe {
             k.streams.launch(t * HC, (256, 1), 32 * (1 + HC), &[s.r.ptr, s.last.ptr, s.inject.ptr, norm.ptr, s.n.ptr, write as u64, four.ptr, s.gates.ptr])?;
             self.lap("mix streams")?;
-            self.tile([dq, ds], 8, D, LR, t, s.n.ptr, s.low.ptr)?;
+            // its 8,192 columns take a block longest: two share them
+            if split {
+                let blocks = t.div_ceil(FEW / 2) * 2 * LR / TILE_ROWS;
+                let half = 2 * blocks <= 80;
+                let kernel = &k.split[half as usize];
+                let before = t.div_ceil(TILE) + t.div_ceil(FEW);
+                let args = [dq.ptr, 0, ds.ptr, 0, D as u64, LR as u64, s.all.ptr + (before * 12) as u64, s.order.ptr, s.n.ptr, D as u64, s.low.ptr];
+                kernel.launch(blocks << half as usize, (256, 1), few_shared(FEW / 2), &args)?;
+            } else {
+                self.tile([dq, ds], 8, D, LR, t, s.n.ptr, s.low.ptr)?;
+            }
             self.lap("mix down")?;
-            k.low.launch(t, (256, 1), 0, &[&s.low, &s.h, &s.inject, &s.gates].map(|b| b.ptr))?;
+            k.low.launch(t, (256, 1), 0, &[s.low.ptr, s.h.ptr, s.inject.ptr, s.gates.ptr, split as u64])?;
             self.tile([uq, us], Q8_TO_HALF, LR, D, t, s.h.ptr, s.rows.ptr)?;
             self.lap("mix up")?;
             k.mixed.launch(t * 8, (256, 1), 0, &[&s.n, &s.rows, &s.x, &s.half_x].map(|b| b.ptr))?;
@@ -524,6 +537,9 @@ impl Engine<'_> {
         let (k, s) = &self.long;
         // who looks at the layers wants to see every token
         let last_only = tap.is_none();
+        // so few that each half of a block's columns has a core. For all of the pass, also where only its last token is left: the sums
+        // are added up in another order, and must not depend on who looks
+        let split = t <= SPLIT;
         let mut see = |name: &str, l: usize, b: &Buffer, t: usize| match &mut tap {
             Some(tap) => tap(name, l, b.read_f32(t * N)?),
             None => Ok(()),
@@ -560,20 +576,20 @@ impl Engine<'_> {
                         self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, n.history.ptr, n.conv.ptr, pos])?;
                     }
                 }
-                self.read_mix(t, &layer.mix[0], write && l != self.m.ngram_layer)?;
+                self.read_mix(t, split, &layer.mix[0], write && l != self.m.ngram_layer)?;
                 see("mixer_in", l, &s.x, t)?;
                 self.note(l, false, &s.x, self.tokens.len(), t)?;
                 t = self.read_mixer(t, l, last_only && l + 1 == self.layers.len())?;
                 self.note(l, true, &s.iq, before + tokens.len() - t, t)?;
                 self.lap("mixer out")?;
                 see("mixer_out", l, &s.last, t)?;
-                self.read_mix(t, &layer.mix[1], true)?;
+                self.read_mix(t, split, &layer.mix[1], true)?;
                 see("ffn_in", l, &s.x, t)?;
                 self.read_experts(t, layer)?;
                 self.lap("sum")?;
                 see("ffn_out", l, &s.last, t)?;
             }
-            self.read_mix(t, &self.head.0, true)?;
+            self.read_mix(t, split, &self.head.0, true)?;
             self.note_hidden(&s.x, before + tokens.len() - t, t)?;
             see("final", self.layers.len(), &s.x, t)?;
             let [q, d] = &self.head.1;
