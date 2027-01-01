@@ -5,65 +5,125 @@ use crate::tensor::*;
 use crate::shape::{IXD as S, IXH as HEADS, POOL};
 use crate::volta::*;
 
-/// Tokens a GPU block of `score` takes, a warp each, and index blocks at once, a lane each.
-const TOKENS: usize = 8;
+/// Index blocks a warp of `choose_score` handles at once, one per lane.
 const AT_ONCE: usize = 32;
 
-/// scores: [tokens][stride], the sum over the heads of what is positive of query . key. Grid: `parts` for every 8
-/// tokens, 256 threads. A key is loaded once for all heads, and the next ones are on their way meanwhile.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn choose_score(
+/// scores: [tokens][stride], the sum over the heads of what is positive of query . key. Grid: `parts` for every `WARPS`
+/// tokens, `WARPS * 32` threads. A key is loaded once for all heads via `load4`, and the next ones are on their way meanwhile.
+#[inline(always)]
+unsafe fn choose_score_impl<const WARPS: usize, const ROUNDS: usize>(
     iq: *const f32, pooled: *const u16, scores: *mut f32, stride: u32, tokens: u32, blocks: u32, parts: u32,
 ) {
     const ROW: usize = S * 4 + 16;
-    const ROUNDS: usize = AT_ONCE * S / 1024;
     unsafe {
         core::hint::assert_unchecked(parts > 0);
         let (t, sm, stride, blocks, parts) = (thread(), shared(), stride as usize, blocks as usize, parts as usize);
         let (warp, lane) = (t / 32, t % 32);
-        let first = block() / parts * TOKENS;
+        let first = block() / parts * WARPS;
         let live = first + warp < tokens as usize;
-        let keys = sm + TOKENS * HEADS * S * 4;
+        let keys = sm + WARPS * HEADS * S * 4;
         let mut i = 0;
-        while i < HEADS * S / 32 {
-            let c = i * 32 + lane;
-            put_f32(sm + (warp * HEADS * S + c) * 4, load_f32(iq.add((if live { first + warp } else { first }) * HEADS * S + c)));
+        while i < HEADS * S / 128 {
+            let c = i * 128 + lane * 4;
+            put4(sm + (warp * HEADS * S + c) * 4, load4(iq.add((if live { first + warp } else { first }) * HEADS * S + c) as *const u32));
             i += 1;
         }
         let fetch = |at: usize| {
-            let mut v = [[0u32; 2]; ROUNDS];
+            let mut v = [[0u32; 4]; ROUNDS];
             let mut i = 0;
             while i < ROUNDS {
-                let e = i * 1024 + t * 4;
+                let e = i * (WARPS * 32 * 8) + t * 8;
                 let b = at + e / S;
-                v[i] = load2(pooled.add(if b < blocks { b } else { 0 } * S + e % S) as *const u32);
+                v[i] = load4(pooled.add(if b < blocks { b } else { 0 } * S + e % S) as *const u32);
                 i += 1;
             }
             v
         };
+        let kb = hidden(keys + lane * ROW);
+        let qb = hidden(sm + warp * HEADS * S * 4);
+        if WARPS == 1 {
+            // 1 warp (0 barriers, 4-5 blocks/SM): stream 4 load4s at a time in 4 rolled iterations to stay spill-free
+            let mut at = block() % parts * AT_ONCE;
+            while at < blocks {
+                let (mut g, groups) = (0usize, times(ROUNDS / 4));
+                while g < groups {
+                    let mut v = [[0u32; 4]; 4];
+                    let mut k = 0;
+                    while k < 4 {
+                        let e = (g * 4 + k) * 256 + t * 8;
+                        let b = at + e / S;
+                        v[k] = load4(pooled.add(if b < blocks { b } else { 0 } * S + e % S) as *const u32);
+                        k += 1;
+                    }
+                    let mut k = 0;
+                    while k < 4 {
+                        let e = (g * 4 + k) * 256 + t * 8;
+                        let dst = keys + e / S * ROW + e % S * 4;
+                        put4(dst, [half(v[k][0]), half(v[k][0] >> 16), half(v[k][1]), half(v[k][1] >> 16)].map(f32::to_bits));
+                        put4(dst + 16, [half(v[k][2]), half(v[k][2] >> 16), half(v[k][3]), half(v[k][3] >> 16)].map(f32::to_bits));
+                        k += 1;
+                    }
+                    g += 1;
+                }
+                warp_sync();
+                let mut dot = [0f32; HEADS];
+                let (mut step, steps) = (0usize, times(S / 8));
+                while step < steps {
+                    let b0 = get4_f32(kb + step * 32);
+                    let b1 = get4_f32(kb + step * 32 + 16);
+                    let mut h = 0;
+                    while h < HEADS {
+                        let a0 = get4_f32(qb + h * S * 4 + step * 32);
+                        let a1 = get4_f32(qb + h * S * 4 + step * 32 + 16);
+                        dot[h] = fma(a0[0], b0[0], fma(a0[1], b0[1], fma(a0[2], b0[2], fma(a0[3], b0[3], dot[h]))));
+                        dot[h] = fma(a1[0], b1[0], fma(a1[1], b1[1], fma(a1[2], b1[2], fma(a1[3], b1[3], dot[h]))));
+                        h += 1;
+                    }
+                    step += 1;
+                }
+                let (mut sum, mut h) = (0.0, 0);
+                while h < HEADS {
+                    sum += larger(dot[h], 0.0);
+                    h += 1;
+                }
+                store_if(at + lane < blocks, scores.add(first * stride + at + lane), sum);
+                warp_sync();
+                at += parts * AT_ONCE;
+            }
+            return;
+        }
         let mut at = block() % parts * AT_ONCE;
         let mut next = fetch(at);
         while at < blocks {
             let mut i = 0;
             while i < ROUNDS {
-                let (e, v) = (i * 1024 + t * 4, next[i]);
-                put4(keys + e / S * ROW + e % S * 4, [half(v[0]), half(v[0] >> 16), half(v[1]), half(v[1] >> 16)].map(f32::to_bits));
+                let (e, v) = (i * (WARPS * 32 * 8) + t * 8, next[i]);
+                let dst = keys + e / S * ROW + e % S * 4;
+                put4(dst, [half(v[0]), half(v[0] >> 16), half(v[1]), half(v[1] >> 16)].map(f32::to_bits));
+                put4(dst + 16, [half(v[2]), half(v[2] >> 16), half(v[3]), half(v[3] >> 16)].map(f32::to_bits));
                 i += 1;
             }
             next = fetch(at + parts * AT_ONCE);
-            barrier();
+            if WARPS == 1 {
+                warp_sync();
+            } else {
+                barrier();
+            }
             if live {
                 let mut dot = [0f32; HEADS];
-                let mut d = 0;
-                while d < S / 4 {
-                    let b = get4_f32(keys + lane * ROW + d * 16);
+                let (mut step, steps) = (0usize, times(S / 8));
+                while step < steps {
+                    let b0 = get4_f32(kb + step * 32);
+                    let b1 = get4_f32(kb + step * 32 + 16);
                     let mut h = 0;
                     while h < HEADS {
-                        let a = get4_f32(sm + ((warp * HEADS + h) * S + d * 4) * 4);
-                        dot[h] = fma(a[0], b[0], fma(a[1], b[1], fma(a[2], b[2], fma(a[3], b[3], dot[h]))));
+                        let a0 = get4_f32(qb + h * S * 4 + step * 32);
+                        let a1 = get4_f32(qb + h * S * 4 + step * 32 + 16);
+                        dot[h] = fma(a0[0], b0[0], fma(a0[1], b0[1], fma(a0[2], b0[2], fma(a0[3], b0[3], dot[h]))));
+                        dot[h] = fma(a1[0], b1[0], fma(a1[1], b1[1], fma(a1[2], b1[2], fma(a1[3], b1[3], dot[h]))));
                         h += 1;
                     }
-                    d += 1;
+                    step += 1;
                 }
                 let (mut sum, mut h) = (0.0, 0);
                 while h < HEADS {
@@ -72,10 +132,35 @@ pub unsafe extern "ptx-kernel" fn choose_score(
                 }
                 store_if(at + lane < blocks, scores.add((first + warp) * stride + at + lane), sum);
             }
-            barrier();
+            if WARPS == 1 {
+                warp_sync();
+            } else {
+                barrier();
+            }
             at += parts * AT_ONCE;
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_score_1(
+    iq: *const f32, pooled: *const u16, scores: *mut f32, stride: u32, tokens: u32, blocks: u32, parts: u32,
+) {
+    unsafe { choose_score_impl::<1, { AT_ONCE * S / 256 }>(iq, pooled, scores, stride, tokens, blocks, parts) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_score_4(
+    iq: *const f32, pooled: *const u16, scores: *mut f32, stride: u32, tokens: u32, blocks: u32, parts: u32,
+) {
+    unsafe { choose_score_impl::<4, { AT_ONCE * S / 1024 }>(iq, pooled, scores, stride, tokens, blocks, parts) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn choose_score(
+    iq: *const f32, pooled: *const u16, scores: *mut f32, stride: u32, tokens: u32, blocks: u32, parts: u32,
+) {
+    unsafe { choose_score_impl::<8, { AT_ONCE * S / 2048 }>(iq, pooled, scores, stride, tokens, blocks, parts) }
 }
 
 /// `choose_score` on the tensor cores, for long passes. A GPU block takes 32 tokens, and `parts` of them share the index

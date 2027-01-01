@@ -225,6 +225,8 @@ pub struct Kernels {
     cells: Kernel,
     pub attend: Kernel,
     pub score: Kernel,
+    score_1: Kernel,
+    score_4: Kernel,
     pub score_read: Kernel,
     pub choose: Kernel,
     choose_some: Kernel,
@@ -393,6 +395,8 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
         cells: large.kernel(&kv("attention_cells"))?,
         attend: large.kernel(&kv("attention_attend"))?,
         score: large.kernel("choose_score")?,
+        score_1: large.kernel("choose_score_1")?,
+        score_4: large.kernel("choose_score_4")?,
         score_read: large.kernel("choose_score_read")?,
         choose: large.kernel("choose_best")?,
         choose_some: large.kernel("choose_some")?,
@@ -407,6 +411,9 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
         sift: large.kernel("head_sift")?,
         judge: large.kernel("judge")?,
     };
+    short.score.prefer_shared()?;
+    short.score_1.prefer_shared()?;
+    short.score_4.prefer_shared()?;
     Ok((short, long))
 }
 
@@ -1176,14 +1183,23 @@ impl<'a> Engine<'a> {
     }
     /// The same for the first `blocks`, however few.
     fn score_blocks(&self, t: usize, blocks: usize, iq: u64, pooled: &Buffer, long: bool, to: &Buffer) -> Result<()> {
-        let parts = blocks.div_ceil(32).min(if long { 160 } else { 80 });
+        let (kernel, warps, cap) = if long {
+            (&self.k.score_read, 8, 160)
+        } else if t == 1 {
+            (&self.k.score_1, 1, 320)
+        } else if t <= 4 {
+            (&self.k.score_4, 4, 240)
+        } else {
+            (&self.k.score, 8, 160 / t.div_ceil(8))
+        };
+        let parts = blocks.div_ceil(32).min(cap);
         let args = [iq, pooled.ptr, to.ptr, (self.context / POOL) as u64, t as u64, blocks as u64, parts as u64];
         // SAFETY: choose.rs's parameters
         unsafe {
             if long {
-                self.k.score_read.launch(t.div_ceil(32) * parts, (256, 1), (32 * IXH + 32) * (IXD + 8) * 2, &args)?;
+                kernel.launch(t.div_ceil(32) * parts, (256, 1), (32 * IXH + 32) * (IXD + 8) * 2, &args)?;
             } else {
-                self.k.score.launch(t.div_ceil(8) * parts, (256, 1), 8 * IXH * IXD * 4 + 32 * (IXD * 4 + 16), &args)?;
+                kernel.launch(t.div_ceil(warps) * parts, ((warps * 32) as u32, 1), warps * IXH * IXD * 4 + 32 * (IXD * 4 + 16), &args)?;
             }
         }
         Ok(())
