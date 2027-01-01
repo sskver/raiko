@@ -12,17 +12,23 @@ fn wide(v: u32) -> [f32; 2] {
     // two bf16
     [f32::from_bits(v << 16), f32::from_bits(v & 0xffff_0000)]
 }
-/// A value of each warp to shared memory at `at` (32 bytes), and what `join` makes of all of them. Has two barriers.
+/// A value of each warp to shared memory at `at` (WARPS * 4 bytes), and what `join` makes of all of them.
+/// When `FIRST` is true, `at` has not been read yet since the last barrier, so no entry barrier is needed.
 #[inline(always)]
-unsafe fn whole_block(at: usize, v: f32, join: impl Fn(f32, f32) -> f32) -> f32 {
+unsafe fn whole_block<const WARPS: usize, const FIRST: bool>(at: usize, v: f32, join: impl Fn(f32, f32) -> f32) -> f32 {
     unsafe {
-        barrier();
+        if !FIRST {
+            barrier();
+        }
         put_f32_if(thread().is_multiple_of(32), at + thread() / 32 * 4, v);
         barrier();
-        let (mut all, mut i) = (get_f32(at), 1);
-        while i < threads() / 32 {
-            all = join(all, get_f32(at + i * 4));
-            i += 1;
+        let first = get4_f32(at);
+        let mut all = join(join(join(first[0], first[1]), first[2]), first[3]);
+        let mut g = 1;
+        while g < WARPS / 4 {
+            let chunk = get4_f32(at + g * 16);
+            all = join(join(join(join(all, chunk[0]), chunk[1]), chunk[2]), chunk[3]);
+            g += 1;
         }
         all
     }
@@ -83,7 +89,7 @@ pub unsafe extern "ptx-kernel" fn spine_norm(x: *const f32, x1: *const f32, gamm
             sum = fma(v[i], v[i], sum);
             i += 1;
         }
-        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(sum, 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let r = inverse_sqrt(fma(whole_block::<8, true>(shared(), lane_sum(sum, 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         let mut i = 0;
         while i < N / 256 {
             let c = i * 256 + t;
@@ -183,7 +189,7 @@ pub unsafe extern "ptx-kernel" fn spine_turn(
         let gamma = if asks { q_gamma } else { k_gamma };
         let y = if asks { q.add(at * HD) } else { k.add((at - rows * NQH) * HD) };
         let v = load_f32(x.add(row * stride as usize + from + t));
-        let r = inverse_sqrt(fma(whole_block(sm, lane_sum(v * v, 32), |a, b| a + b), 1.0 / HD as f32, 1e-6));
+        let r = inverse_sqrt(fma(whole_block::<8, true>(sm, lane_sum(v * v, 32), |a, b| a + b), 1.0 / HD as f32, 1e-6));
         let v = v * r * (1.0 + load_f32(gamma.add(t)));
         put_f32(sm + 32 + t * 4, v);
         barrier();
@@ -325,7 +331,7 @@ pub unsafe extern "ptx-kernel" fn spine_write(h: *mut f32, delta: *const f32, sc
             sum = fma(v[i], v[i], sum);
             i += 1;
         }
-        let mean = whole_block(shared(), lane_sum(sum, 32), |a, b| a + b) * (1.0 / N as f32) + 1e-30;
+        let mean = whole_block::<8, true>(shared(), lane_sum(sum, 32), |a, b| a + b) * (1.0 / N as f32) + 1e-30;
         let by = mean * inverse_sqrt(mean) * scale;
         let mut i = 0;
         while i < N / 256 {
@@ -365,7 +371,7 @@ pub unsafe extern "ptx-kernel" fn spine_norm_q(h: *const f32, row0: *const f32, 
         let at = |i: usize| block() * N + i * 1024 + thread();
         let src = if block() == 0 && !row0.is_null() { row0 } else { h };
         let v = [load_f32(src.add(at(0))), load_f32(src.add(at(1)))];
-        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let r = inverse_sqrt(fma(whole_block::<32, true>(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         let mut i = 0;
         while i < 2 {
             let v = v[i] * r * load_f32(gamma.add(i * 1024 + thread()));
@@ -390,7 +396,7 @@ pub unsafe extern "ptx-kernel" fn spine_norm_q_2(
         let (h, gamma, x, xq, xs) = if second { (h1, g1, x1, xq1, xs1) } else { (if row == 0 && !row0.is_null() { row0 } else { h0 }, g0, x0, xq0, xs0) };
         let at = |i: usize| row * N + i * 1024 + thread();
         let v = [load_f32(h.add(at(0))), load_f32(h.add(at(1)))];
-        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let r = inverse_sqrt(fma(whole_block::<32, true>(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         let mut i = 0;
         while i < 2 {
             let v = v[i] * r * load_f32(gamma.add(i * 1024 + thread()));
@@ -431,7 +437,7 @@ pub unsafe extern "ptx-kernel" fn spine_next(
             store_if(true, h.add(at), v[i]);
             i += 1;
         }
-        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let r = inverse_sqrt(fma(whole_block::<32, true>(shared(), lane_sum(fma(v[0], v[0], v[1] * v[1]), 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         let mut i = 0;
         while i < 2 {
             let col = i * 1024 + thread();
@@ -758,7 +764,7 @@ unsafe fn sift<const MOST: usize>(top: *const f32, tokens: *mut u32, cut: *mut f
             most = larger(most, v[i / EACH][i % EACH]);
             i += 1;
         }
-        let most = whole_block(sm, lane_max(most), larger);
+        let most = whole_block::<8, true>(sm, lane_max(most), larger);
         // the lowest that few enough reach
         let (mut low, mut high) = (most - 64.0, most);
         let (mut n, rounds) = (0, times(18));
@@ -769,7 +775,7 @@ unsafe fn sift<const MOST: usize>(top: *const f32, tokens: *mut u32, cut: *mut f
                 count += if v[0][i] >= middle { 1.0 } else { 0.0 } + if v[1][i] >= middle { 1.0 } else { 0.0 };
                 i += 1;
             }
-            let count = whole_block(sm, lane_sum(count, 32), |a, b| a + b);
+            let count = whole_block::<8, false>(sm, lane_sum(count, 32), |a, b| a + b);
             let fits = count <= MOST as f32;
             (low, high) = if fits { (low, middle) } else { (middle, high) };
             n += 1;
@@ -780,7 +786,7 @@ unsafe fn sift<const MOST: usize>(top: *const f32, tokens: *mut u32, cut: *mut f
             third = larger(third, load_f32(top.add(4 * LANES + i * 256 + t)));
             i += 1;
         }
-        let third = whole_block(sm, lane_max(third), larger);
+        let third = whole_block::<8, false>(sm, lane_max(third), larger);
         store_if(t == 0, cut.add(row), larger(third, high));
         let (mut own, mut i) = (0.0, 0);
         while i < EACH {
@@ -841,7 +847,7 @@ pub unsafe extern "ptx-kernel" fn spine_embed(out: *const u32, embed: *const u32
             sum = fma(value(i), value(i), sum);
             i += 1;
         }
-        let r = inverse_sqrt(fma(whole_block(shared(), lane_sum(sum, 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
+        let r = inverse_sqrt(fma(whole_block::<8, true>(shared(), lane_sum(sum, 32), |a, b| a + b), 1.0 / N as f32, 1e-6));
         // a scale is for 32 values, 4 lanes
         let mut v = [0f32; 8];
         let (mut most, mut i) = (0.0, 0);
