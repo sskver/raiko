@@ -211,25 +211,32 @@ pub unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u
             v[i] = read_shared_l2(logits.add(i * 32 + lane));
             i += 1;
         }
-        let (mut taken, mut most, mut sum, mut mine, mut k) = (0u32, 0.0, 0.0, 0.0, 0);
+        const { assert!(EXPERTS / 32 == 8) };
+        let (mut most, mut sum, mut mine, mut k) = (0.0, 0.0, 0.0, 0);
         let picks = times(TOPK);
+        let best = |(va, ia): (f32, u32), (vb, ib): (f32, u32)| {
+            let b = vb > va;
+            (if b { vb } else { va }, if b { ib } else { ia })
+        };
         while k < picks {
-            let (mut top, mut id, mut i) = (f32::NEG_INFINITY, EXPERTS as u32, 0);
-            while i < EXPERTS / 32 {
-                let better = taken >> i & 1 == 0 && v[i] > top;
-                top = if better { v[i] } else { top };
-                id = if better { (i * 32 + lane) as u32 } else { id };
-                i += 1;
-            }
+            let leaf = |i: usize| (v[i], (i * 32 + lane) as u32);
+            let (mut top, mut id) = best(
+                best(best(leaf(0), leaf(1)), best(leaf(2), leaf(3))),
+                best(best(leaf(4), leaf(5)), best(leaf(6), leaf(7))),
+            );
             let mut o = 16;
             while o > 0 {
                 let (v, i) = (value_from_lane(top, o), index_from_lane(id, o));
-                let better = v > top || v == top && i < id;
+                let better = (v > top) | ((v == top) & (i < id));
                 top = if better { v } else { top };
                 id = if better { i } else { id };
                 o /= 2;
             }
-            taken |= if id as usize % 32 == lane { 1 << (id / 32) } else { 0 };
+            let mut i = 0;
+            while i < EXPERTS / 32 {
+                v[i] = if id == (i * 32 + lane) as u32 { f32::NEG_INFINITY } else { v[i] };
+                i += 1;
+            }
             most = if k == 0 { top } else { most };
             let e = exp2((top - most) * core::f32::consts::LOG2_E);
             sum += e;
@@ -336,15 +343,16 @@ unsafe fn route<const T: usize>(
         // picks: a warp a token, lane l holds experts l + 32 i. The lower number wins a tie
         let mut round = 0;
         while round < T.div_ceil(8) {
-            let token = round * 8 + hidden(warp);
+            let token = round * 8 + warp;
             if token < T {
                 let logits = logits.add(token * (EXPERTS + 1));
                 let ids = ids + token * TOPK * 4;
+                let shared_logit = read_shared_l2(logits.add(EXPERTS));
                 pick(logits, weight.add(token * TOPK), |k, id| {
                     put(ids + k * 4, id);
                     put_bits_if(lane == 0, wanted + id as usize / 32 * 4, 1 << (id % 32));
                 });
-                store_if(lane == 0, weight.add(T * TOPK + token), sigmoid(read_shared_l2(logits.add(EXPERTS))));
+                store_if(lane == 0, weight.add(T * TOPK + token), sigmoid(shared_logit));
             }
             round += 1;
         }
