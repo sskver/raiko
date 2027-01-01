@@ -879,7 +879,7 @@ pub unsafe extern "ptx-kernel" fn spine_mingle(before: *const u32, a: *const f32
         store_quantized(silu(of(at)) * of(2 * N + at), xq, xs, at);
     }
 }
-/// The scores of the candidates: the head's int8 rows times x + more. Grid CANDIDATES / 8, block 256.
+/// The scores of the candidates: the head's int8 rows times x + more. Grid CANDIDATES / 4, block 128.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_score(
     before: *const u32, head: *const u32, scales: *const u16, tokens: *const u32, x: *const f32, more: *const f32, y: *mut f32,
@@ -888,7 +888,7 @@ pub unsafe extern "ptx-kernel" fn spine_score(
         if load_u32(before) == u32::MAX {
             return;
         }
-        let (i, lane) = (block() * 8 + thread() / 32, thread() % 32);
+        let (i, lane) = (block() * 4 + thread() / 32, thread() % 32);
         let token = load_u32(tokens.add(i));
         let live = token != u32::MAX;
         let row = if live { token as usize } else { 0 } * N;

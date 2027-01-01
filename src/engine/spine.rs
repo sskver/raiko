@@ -668,7 +668,7 @@ impl<'a> Spine<'a> {
             after(&self.tail[1], N, b("t1"))?;
             self.run("spine_mingle", 2 * N / 256, 256, 0, &[out(s), self.at("rows", s * 4 * N), b("t1"), t[0], t[1]])?;
             after(&self.tail[2], 2 * N, b("t2"))?;
-            self.run("spine_score", SPINE_CANDIDATES / 8, 256, 0, &[out(s), head.ptr, scales.ptr, tokens, self.at("x", s * N), b("t2"), b("scores")])?;
+            self.run("spine_score", SPINE_CANDIDATES / 4, 128, 0, &[out(s), head.ptr, scales.ptr, tokens, self.at("x", s * N), b("t2"), b("scores")])?;
             if let Some(tap) = &mut tap {
                 self.gpu.sync()?;
                 let mut best = self.b["scores"].read_f32(SPINE_CANDIDATES)?;
