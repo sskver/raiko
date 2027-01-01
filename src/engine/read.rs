@@ -32,9 +32,9 @@ const fn few_shared(tokens: usize) -> usize {
 }
 
 pub struct Kernels {
-    tile: [Kernel; 7],
+    tile: [Kernel; 8],
     /// experts with few tokens, for 4, 5 and 6 bits: `gate` and `up`, then `down`
-    few: [[Kernel; 3]; 2],
+    few: [[Kernel; 4]; 2],
     /// dense matrices for FEW and FEW / 2 tokens a block: Q8, f16, then 6-bit mixers
     thin: [[Kernel; 2]; 3],
     start: Kernel,
@@ -108,8 +108,8 @@ impl Kernels {
         let tiles = gpu.module(PTX, Some(168))?;
         let k = |name: &str| large.kernel(name);
         let kernels = Self {
-            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?, tiles.kernel("tile_six")?],
-            few: [[tiles.kernel("few_4_long")?, tiles.kernel("few_5_long")?, tiles.kernel("few_6_long")?], [tiles.kernel("few_4")?, tiles.kernel("few_5")?, tiles.kernel("few_6")?]],
+            tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?, tiles.kernel("tile_six")?, tiles.kernel("tile_14")?],
+            few: [[tiles.kernel("few_4_long")?, tiles.kernel("few_5_long")?, tiles.kernel("few_6_long")?, tiles.kernel("few_14_long")?], [tiles.kernel("few_4")?, tiles.kernel("few_5")?, tiles.kernel("few_6")?, tiles.kernel("few_14")?]],
             thin: [[tiles.kernel("few_8_32")?, tiles.kernel("few_8_16")?], [tiles.kernel("few_16_32")?, tiles.kernel("few_16_16")?], [tiles.kernel("few_six_32")?, tiles.kernel("few_six_16")?]],
             start: k("read_start")?,
             streams: k("read_streams")?,
@@ -287,11 +287,11 @@ impl Engine<'_> {
         let (k, s) = &self.long;
         let ([a, b, c, d], bits) = w;
         let [few, all] = tasks;
-        let (short, bits) = ((width < rows) as usize, bits - 4);
+        let (short, kind) = ((width < rows) as usize, format(*bits));
         let small = if short == 0 { 384 } else { 256 };
         for (kernel, first, count, threads, shared) in [
-            (&k.few[short][bits], 0, few, small, few_shared(FEW)),
-            (&k.tile[bits], few, all - few, 384, TILE_SHARED),
+            (&k.few[short][kind], 0, few, small, few_shared(FEW)),
+            (&k.tile[if *bits == IQ4 { 7 } else { kind }], few, all - few, 384, TILE_SHARED),
         ] {
             if count > 0 {
                 let args = [a.ptr, b.ptr, c.ptr, d.ptr, width as u64, rows as u64, s.tasks.ptr + (first * 12) as u64, index.ptr, x.ptr, width as u64, y.ptr];

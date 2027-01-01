@@ -230,6 +230,8 @@ few! {
     few_4: 4, 2, 1, 2;
     few_5: 5, 2, 1, 2;
     few_6: 6, 2, 1, 2;
+    few_14_long: 14, 2, 2, 2;
+    few_14: 14, 2, 1, 2;
     // dense matrices, 16 or 32 tokens at a time
     few_8_16: 8, 1, 1, 2;
     few_8_32: 8, 2, 1, 2;

@@ -6,6 +6,7 @@
 
 use core::arch::asm;
 
+use crate::experts::{IQ4, iq4};
 use crate::tensor::*;
 use crate::shape::{TILE as TOKENS, TILE_GAIN as GAIN, TILE_PITCH as PITCH, TILE_ROWS as ROWS, TILE_STAGE as STAGE, TILE_VALUES as K};
 use crate::volta::*;
@@ -134,13 +135,17 @@ pub(crate) unsafe fn unpack<const BITS: usize, const STORE: usize>(r: Raw, to: u
         }
         // f16 1024 + 128, 1024 + 32 and 1024
         let bias = match BITS {
-            8 => 0x6480_6480,
+            8 | IQ4 => 0x6480_6480,
             6 => 0x6420_6420,
             _ => 0x6400_6400,
         };
         let (s, m) = match BITS {
             8 => {
                 let s = twice(half(r.scale) * GAIN);
+                ([s, s], 0)
+            }
+            IQ4 => {
+                let s = twice(half(r.top) * GAIN * r.scale as i8 as f32);
                 ([s, s], 0)
             }
             6 => {
@@ -156,6 +161,7 @@ pub(crate) unsafe fn unpack<const BITS: usize, const STORE: usize>(r: Raw, to: u
         while i < 8 {
             let v = match BITS {
                 8 => r.low[i] ^ 0x8080_8080,
+                IQ4 => iq4(r.low[i / 2], i) ^ 0x8080_8080,
                 5 => r.low[i % 4] >> (i / 4 * 4) & 0x0f0f_0f0f | (r.high[0] >> i & 0x0101_0101) << 4,
                 6 => r.low[i % 4] >> (i / 4 * 4) & 0x0f0f_0f0f | (r.high[i / 4] >> (i % 4 * 2) & 0x0303_0303) << 4,
                 _ => r.low[i % 4] >> (i / 4 * 4) & 0x0f0f_0f0f,
@@ -478,6 +484,8 @@ tile! {
     tile_4: 4, 6, 2, false, false;
     tile_5: 5, 6, 2, false, false;
     tile_6: 6, 6, 2, false, false;
+    // IQ4_XS
+    tile_14: 14, 6, 2, false, false;
     tile_8: 8, 3, 4, true, false;
     tile_16: 16, 3, 4, true, false;
     // y as f16

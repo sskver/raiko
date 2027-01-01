@@ -21,6 +21,12 @@ use crate::volta::*;
 /// and is taken off again: LEVELS[1] has what is left. A code's top bit says which table has it.
 const LEVELS: [[u32; 2]; 2] = [[0xbfad_9881, 0x2619_0d01], [0x0915_2230, 0x7159_4535]];
 pub const IQ4: usize = 14;
+/// Weights 4i .. 4i + 4 of a group, a signed byte each.
+#[inline(always)]
+pub fn iq4(codes: u32, i: usize) -> u32 {
+    let of = |c: u32, table: [u32; 2]| permute(table[0], table[1], if i % 2 == 0 { c } else { c >> 16 });
+    of(codes, LEVELS[0]) ^ of(codes ^ 0x8888_8888, LEVELS[1])
+}
 
 /// Rows of gate_up a warp holds at once.
 const ROWS: usize = 2;
@@ -106,10 +112,7 @@ fn unpack<const BITS: usize>(p: Packed) -> Group {
         let mut q = [0; 8];
         let mut i = 0;
         while BITS == IQ4 && i < 8 {
-            let codes = low[i / 2];
-            let other = codes ^ 0x8888_8888;
-            let of = |c: u32, table: [u32; 2]| permute(table[0], table[1], if i % 2 == 0 { c } else { c >> 16 });
-            q[i] = of(codes, LEVELS[0]) ^ of(other, LEVELS[1]);
+            q[i] = iq4(low[i / 2], i);
             i += 1;
         }
         while i < 8 {

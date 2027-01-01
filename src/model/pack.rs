@@ -139,39 +139,12 @@ pub struct Planes {
     pub top: Vec<u8>,
 }
 
-/// An experiment: blocks of any type as Q6_K ones, to see how good a model is before there are kernels for it. Each 16 values get the
-/// scale of 64 steps that loses least.
-pub fn as_q6(ty: Type, data: &[u8]) -> Result<Vec<u8>> {
-    let size = ty.bytes(256)?;
-    let mut out = vec![0u8; data.len() / size * 210];
-    data.par_chunks_exact(size).zip(out.par_chunks_exact_mut(210)).for_each(|(s, out)| {
-        let mut v = [0f32; 256];
-        ty.decode(s, &mut v);
-        let most = |v: &[f32]| v.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let k = half::f16::from_f32(most(&v) / 31.0 / 100.0);
-        out[208..].copy_from_slice(&k.to_le_bytes());
-        let k = k.to_f32();
-        for (g, v) in v.chunks_exact(16).enumerate() {
-            let first = if k > 0.0 { (most(v) / 32.0 / k).floor().max(1.0) } else { 1.0 };
-            let to = |v: f32, s: f32| if k > 0.0 { (v / (k * s)).round().clamp(-32.0, 31.0) } else { 0.0 };
-            let lost = |s: f32| v.iter().map(|v| (v - to(*v, s) * s * k).powi(2)).sum::<f32>();
-            let best = (0..16).map(|i| first + i as f32).filter(|s| *s <= 127.0).min_by(|a, b| lost(*a).total_cmp(&lost(*b))).unwrap_or(127.0);
-            out[192 + g] = best as i8 as u8;
-            for (i, v) in v.iter().enumerate() {
-                let i = g * 16 + i;
-                let (half, i7, q) = (i / 128, i % 128, (to(*v, best) + 32.0) as u8);
-                out[half * 64 + i7 % 64] |= (q & 15) << (i7 / 64 * 4);
-                out[128 + half * 32 + i7 % 32] |= (q >> 4) << (i7 / 32 * 2);
-            }
-        }
-    });
-    Ok(out)
-}
-
+/// What `Planes` calls the bits of IQ4_XS.
+pub const IQ4: usize = 14;
 /// IQ4_XS as `IQ4` in kernels/experts.rs takes it.
 fn planes_iq4(data: &[u8]) -> Planes {
     let blocks = data.len() / 136;
-    let mut p = Planes { bits: 14, low: vec![0; blocks * 128], high: vec![0; 4], scale: vec![0; blocks * 16], top: vec![0; blocks * 4] };
+    let mut p = Planes { bits: IQ4, low: vec![0; blocks * 128], high: vec![0; 4], scale: vec![0; blocks * 16], top: vec![0; blocks * 4] };
     data.par_chunks_exact(136).zip(p.low.par_chunks_exact_mut(128)).zip(p.scale.par_chunks_exact_mut(16).zip(p.top.par_chunks_exact_mut(4))).for_each(|((s, low), (scale, top))| {
         top[..2].copy_from_slice(&s[..2]);
         for g in 0..8 {
@@ -268,7 +241,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iq4_as_six_bits() {
+    fn iq4_comes_back_as_the_kernel_takes_it() {
         // blocks as a model has them: codes from a bell curve, all scales
         let mut seed = 7u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as f32 / 256.0 };
@@ -280,13 +253,21 @@ mod tests {
             (8..136).for_each(|i| b[i] = (0..2).fold(0, |all, _| all << 4 | ((0..4).map(|_| next()).sum::<f32>() * 4.0) as u8));
             blocks.extend(b);
         }
-        let (mut want, mut got) = (vec![0f32; 64 * 256], vec![0f32; 64 * 256]);
+        let mut want = vec![0f32; 64 * 256];
         Type::IQ4_XS.decode(&blocks, &mut want);
-        Type::Q6_K.decode(&as_q6(Type::IQ4_XS, &blocks).unwrap(), &mut got);
-        let rms = |v: &mut dyn Iterator<Item = f32>| v.map(|v| v * v).sum::<f32>().sqrt();
-        let off = rms(&mut want.iter().zip(&got).map(|(a, b)| a - b)) / rms(&mut want.iter().copied());
-        println!("off by {off:.4}");
-        assert!(off < 0.03, "off by {off}");
+        let p = planes(Type::IQ4_XS, &blocks).unwrap();
+        // as kernels/experts.rs has it
+        let levels = [[0xbfad_9881u32, 0x2619_0d01], [0x0915_2230, 0x7159_4535]].map(|t| t.map(u32::to_le_bytes).concat());
+        let pick = |table: &[u8], code: u8| {
+            let v = table[code as usize & 7];
+            if code > 7 { (v as i8 >> 7) as u8 } else { v }
+        };
+        for (i, want) in want.iter().enumerate() {
+            let code = p.low[i / 2] >> (i % 2 * 4) & 15;
+            let v = (pick(&levels[0], code) ^ pick(&levels[1], code ^ 8)) as i8;
+            let top = half::f16::from_le_bytes([p.top[i / 256 * 4], p.top[i / 256 * 4 + 1]]).to_f32();
+            assert_eq!(top * p.scale[i / 32 * 2] as i8 as f32 * v as f32, *want, "{i}");
+        }
     }
 
     #[test]
