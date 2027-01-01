@@ -25,6 +25,19 @@ pub unsafe fn load<const INT8: bool>(from: *const u16, cell: usize, kv: usize, d
         }
     }
 }
+/// Same as `load`, without `.nc` so ptxas does not sink it past a barrier.
+#[inline(always)]
+pub unsafe fn load_early<const INT8: bool>(from: *const u16, cell: usize, kv: usize, d: usize) -> Eight {
+    unsafe {
+        let from = (from as *const u8).add(cell * row::<INT8>());
+        if INT8 {
+            let [a, b] = read2_u32(from.add(kv * HD + d) as *const u32);
+            [a, b, read_u16(from.add(NKV * HD + kv * 2) as *const u16), 0]
+        } else {
+            read4_u32(from.add((kv * HD + d) * 2) as *const u32)
+        }
+    }
+}
 /// The same as f16.
 #[inline(always)]
 pub fn open<const INT8: bool>(v: Eight) -> [u32; 4] {

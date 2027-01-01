@@ -171,6 +171,27 @@ pub unsafe fn read(p: *const f32) -> f32 {
     unsafe { asm!("ld.global.f32 {}, [{}];", out(reg32) v, in(reg64) p, options(readonly, nostack)) };
     v
 }
+#[inline(always)]
+pub unsafe fn read4_u32(p: *const u32) -> [u32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        asm!("ld.global.v4.u32 {{{}, {}, {}, {}}}, [{}];",
+            out(reg32) a, out(reg32) b, out(reg32) c, out(reg32) d, in(reg64) p, options(readonly, nostack));
+    }
+    [a, b, c, d]
+}
+#[inline(always)]
+pub unsafe fn read2_u32(p: *const u32) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    unsafe { asm!("ld.global.v2.u32 {{{}, {}}}, [{}];", out(reg32) a, out(reg32) b, in(reg64) p, options(readonly, nostack)) };
+    [a, b]
+}
+#[inline(always)]
+pub unsafe fn read_u16(p: *const u16) -> u32 {
+    let v: u32;
+    unsafe { asm!("ld.global.u16 {}, [{}];", out(reg32) v, in(reg64) p, options(readonly, nostack)) };
+    v
+}
 /// Past the L1 cache: for what other blocks wrote during this launch.
 #[inline(always)]
 pub unsafe fn read_shared_l2(p: *const f32) -> f32 {

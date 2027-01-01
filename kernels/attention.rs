@@ -143,21 +143,35 @@ unsafe fn attend<const INT8: bool>(
         let weights = rows + CELLS * PITCH * 2; // f16 [16][WEIGHTS], half empty
 
         // everything is asked for at once
+        const { assert!(S / 8 == 32) };
+        let newest = home(finished, own, ring, base) as u32 * POOL as u32;
+        let mut block_id = [0u32; LOADS];
+        if chosen && keep > 0 {
+            let mut i = 0;
+            while i < LOADS {
+                let row = if i * 8 + warp < count { i * 8 + warp } else { 0 };
+                let cell = first + row;
+                let idx = if cell < kept { cell / POOL } else { 0 };
+                block_id[i] = load_u32(list.add(idx));
+                i += 1;
+            }
+        } else {
+            let mut i = 0;
+            while i < LOADS {
+                let row = if i * 8 + warp < count { i * 8 + warp } else { 0 };
+                block_id[i] = ((first + row) / POOL) as u32;
+                i += 1;
+            }
+        }
         let (mut keys, mut values) = ([[0u32; 4]; LOADS], [[0u32; 4]; LOADS]);
         let mut i = 0;
         while i < LOADS {
-            let e = i * 256 + t;
-            let row = if e / (S / 8) < count { e / (S / 8) } else { 0 };
+            let row = if i * 8 + warp < count { i * 8 + warp } else { 0 };
             let cell = first + row;
-            let cell = if cell >= kept {
-                home(finished, own, ring, base) * POOL + cell - kept
-            } else if chosen {
-                load_u32(list.add(cell / POOL)) as usize * POOL + cell % POOL
-            } else {
-                cell
-            };
-            keys[i] = cells::load::<INT8>(k, cell, kv, e % (S / 8) * 8);
-            values[i] = cells::load::<INT8>(v, cell, kv, e % (S / 8) * 8);
+            let mapped = block_id[i] * POOL as u32 + (cell % POOL) as u32;
+            let c = if cell >= kept { newest + (cell - kept) as u32 } else { mapped };
+            keys[i] = cells::load::<INT8>(k, c as usize, kv, lane * 8);
+            values[i] = cells::load_early::<INT8>(v, c as usize, kv, lane * 8);
             i += 1;
         }
         let q = q.add((token * Q + kv * HEADS) * S);
