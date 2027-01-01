@@ -3,6 +3,7 @@
 pub mod beside;
 pub mod cache;
 pub mod copy;
+pub mod duet;
 pub mod eye;
 pub mod far;
 #[cfg(feature = "flash")]
@@ -303,6 +304,8 @@ pub struct Engine<'a> {
     /// what each row of `rope` is for now, and how many of them are right for the conversation. Only images change them
     places: Vec<Site>,
     placed: usize,
+    /// so many rows are as text wants them
+    straight: usize,
     /// the images among the tokens
     pub views: Views,
     /// what looks at images, if they are wanted
@@ -693,7 +696,7 @@ impl<'a> Engine<'a> {
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
         let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
-        Ok(Self { c, other: None, half: 0, aside: None, joined: [0; 2], rough: false, kv, laid: [0; 2], words, second: None, rope, places, placed: 0, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { c, other: None, half: 0, aside: None, joined: [0; 2], rough: false, kv, laid: [0; 2], words, second: None, rope, places, placed: 0, straight: 0, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -968,6 +971,7 @@ impl<'a> Engine<'a> {
         for (first, run) in runs {
             self.rope.write(first * NROT * 4, &run.iter().flat_map(|p| turns(*p, self.m.rope_base)).collect::<Vec<f32>>())?;
             self.places[first..first + run.len()].copy_from_slice(&run);
+            self.straight = self.straight.min(first);
         }
         self.placed = known + tokens.len();
         Ok(())

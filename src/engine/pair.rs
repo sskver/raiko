@@ -22,6 +22,13 @@ impl Engine<'_> {
         self.other.as_ref().is_some_and(|o| text(o) && text(&self.c))
     }
 
+    /// `swap` between two conversations that only have text: nobody has to look at their places.
+    pub fn swap_text(&mut self) -> Result<()> {
+        self.swap()?;
+        self.placed = self.c.tokens.len().min(self.straight);
+        Ok(())
+    }
+
     /// Takes 1 or more tokens of each conversation, `WIDE` together at the most, and leaves the logits after all of them on the GPU:
     /// first those of the one that `c` is, then the other's.
     pub fn forward_pair(&mut self, tokens: [&[usize]; 2]) -> Result<()> {
@@ -35,7 +42,11 @@ impl Engine<'_> {
         ensure!(!self.c.broken && !other.broken, "the last pass failed: start over, or go back to a snapshot");
         // text is where it is counted, for both alike
         let most = ends[0].max(ends[1]);
-        ensure!(self.places[..most].iter().enumerate().all(|(i, p)| *p == [i as u32; 3]), "an image has moved the places");
+        if self.straight < most {
+            let straight = |(i, p): (usize, &[u32; 3])| *p == [i as u32; 3];
+            ensure!(self.places.iter().enumerate().skip(self.straight).take(most - self.straight).all(straight), "an image has moved the places");
+            self.straight = most;
+        }
         self.placed = ends[0];
 
         let table = self.m.gguf.tensor("token_embd.weight")?;

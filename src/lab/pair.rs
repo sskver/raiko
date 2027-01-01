@@ -1,13 +1,18 @@
 //! `raiko pair MODEL A:B -d DRAFTER`: passes with tokens of two conversations. Each has to get what it gets alone, to the last bit, and how
 //! long does such a pass take against two?
 
+use std::time::Instant;
+
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::engine::Engine;
 use crate::engine::cache::{Cache, read_prompt};
+use crate::engine::duet::{Line, both};
 use crate::engine::gpu::Place;
 use crate::engine::sample::Sampler;
 use crate::engine::spine::{How, Spine};
+use crate::engine::write::{Options, generate};
+use crate::model::Model;
 use crate::shape::{VOCAB, WIDE};
 
 /// Tokens of the first and the second conversation in a pass, and how many of them stay.
@@ -34,6 +39,58 @@ fn drafts(e: &Engine, spine: Option<&Spine>, token: usize) -> Result<Vec<[u32; 2
     let Some(s) = spine else { return Ok(vec![]) };
     let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
     Ok(s.drafts(e, token, How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] })?.iter().map(|d| [d.token as u32, d.sure.to_bits()]).collect())
+}
+
+/// Two answers, alone and then at once: the same text, and how much faster?
+pub fn write(e: &mut Engine, m: &Model, spine: Option<&Spine>, texts: &[Vec<usize>], n: usize) -> Result<()> {
+    let end = m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
+    let greedy = || Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
+    println!("the answers of each pair, tokens until the first one ends, tok/s by turns and at once");
+    let (mut all, mut bad) = ([0.0f64; 3], 0);
+    for (a, b) in texts.iter().zip(texts.iter().skip(1)) {
+        let texts = [a, b];
+        let mut alone = vec![];
+        for text in texts {
+            e.reset()?;
+            let mut o = Options { n, sampler: greedy(), sure: None, likeliest: false, endless: false, watch: false, slow: false, copy: true, marks: vec![] };
+            let w = generate(e, m, text, &mut o, spine, &mut None, &mut |_| true)?.context("stopped")?;
+            alone.push((w.text, (w.tokens as f64) / w.time));
+        }
+        e.reset()?;
+        let mut cache = Cache::new(&e.gpu.clone(), Place::Ram, 8 << 30);
+        let mut lines = vec![];
+        let mut out = [vec![], vec![]];
+        for (text, out) in texts.iter().zip(&mut out) {
+            read_prompt(e, Some(&mut cache), text, &[], false)?;
+            let first = e.top(1, 1)?[0][0].0;
+            out.push(first);
+            lines.push(Line::new(text, first, greedy(), None));
+        }
+        // the second is the one that the engine is at
+        ensure!(e.other.is_some() && e.plain(), "the two are not both on the card");
+        e.swap_text()?;
+        let mut lines: [Line; 2] = lines.try_into().ok().context("two answers")?;
+        let (start, mut rounds) = (Instant::now(), 0);
+        both(e, spine, &mut lines, 1, end, &mut |new| {
+            rounds += 1;
+            out.iter_mut().zip(new).for_each(|(out, new)| out.extend(new));
+            out.iter().all(|o| o.len() < n)
+        })?;
+        let time = start.elapsed().as_secs_f64();
+        let same = [0, 1].map(|i| out[i].iter().zip(&alone[i].0).take_while(|(a, b)| a == b).count());
+        let wrong = (0..2).filter(|&i| same[i] < out[i].len().min(alone[i].0.len())).count();
+        bad += wrong;
+        let wrote = [0, 1].map(|i| (out[i].len() - 1) as f64);
+        let turns = wrote[0] / alone[0].1 + wrote[1] / alone[1].1;
+        let sum = wrote[0] + wrote[1];
+        println!("  after {:>6} and {:>6}: {:>4} + {:>4} in {rounds} rounds of {:.2} ms, {:>6.1} -> {:>6.1}, {:.2}x{}", a.len(), b.len(), wrote[0], wrote[1],
+            time * 1e3 / rounds as f64, sum / turns, sum / time, turns / time, if wrong > 0 { format!("; ANOTHER TEXT after {same:?}") } else { String::new() });
+        all = [all[0] + sum, all[1] + turns, all[2] + time];
+    }
+    println!("all: {:.1} -> {:.1} tok/s, {:.2}x", all[0] / all[1], all[0] / all[2], all[1] / all[2]);
+    e.reset()?;
+    ensure!(bad == 0, "{bad} answers are not as if alone");
+    Ok(())
 }
 
 pub fn run(e: &mut Engine, spine: Option<&Spine>, texts: &[Vec<usize>]) -> Result<()> {

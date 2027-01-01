@@ -79,15 +79,15 @@ impl Writer for Raiko<'_> {
 const ANSWER: usize = 5;
 
 /// Drafts end where all of them together are kept less often. Between 0.2 and 0.4 it hardly matters.
-const LEAST: f32 = 0.25;
+pub const LEAST: f32 = 0.25;
 
 /// How many drafts to prepare. Those that nobody asks for cost time too: 4 rows are 0.4 ms cheaper than 7, and 5 are 0.25. `lately` is how
 /// many were worth trying, on average over the last rounds or so, as `raiko walk` and the recorded agent steps like it best (LAB.md).
-fn rows(lately: f32) -> usize {
+pub fn rows(lately: f32) -> usize {
     if lately < 2.8 { 4 } else if lately < 3.5 { 5 } else { shape::SPINE_ROWS }
 }
 /// The average after a round that had `rows`, tried `used` of them and kept `right`. If all were right, there might have been more.
-fn learn(lately: f32, rows: usize, used: usize, right: usize) -> f32 {
+pub fn learn(lately: f32, rows: usize, used: usize, right: usize) -> f32 {
     if rows == shape::SPINE_ROWS || used < rows {
         0.8 * lately + 0.2 * used as f32
     } else if right == rows {
