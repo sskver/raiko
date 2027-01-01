@@ -98,8 +98,10 @@ impl Engine<'_> {
             Some(n) => {
                 let rings = n.rings.iter().map(|_| piece()).collect::<Result<Vec<_>>>()?;
                 let layer_bytes = n.lists[0].bytes;
-                let lists = (0..n.lists.len()).map(|i| Buffer::part(&n.lists_all, i * layer_bytes, layer_bytes)).collect();
-                Some(Notes { rings: rings.try_into().ok().context("the notes' rings")?, lists_all: n.lists_all.clone(), lists, cap: n.cap, scored: 0.into(), scored_keep: 0.into() })
+                // small, and in a pass for both each needs its own
+                let lists_all = std::rc::Rc::new(self.gpu.alloc(n.lists_all.bytes)?);
+                let lists = (0..n.lists.len()).map(|i| Buffer::part(&lists_all, i * layer_bytes, layer_bytes)).collect();
+                Some(Notes { rings: rings.try_into().ok().context("the notes' rings")?, lists_all, lists, cap: n.cap, scored: 0.into(), scored_keep: 0.into() })
             }
             None => None,
         };
@@ -138,8 +140,6 @@ impl Engine<'_> {
             std::mem::swap(&mut self.c, other);
         }
         self.placed = 0;
-        self.c.notes.iter().for_each(Notes::forget_scores);
-        self.c.prev_scored.set(0);
         Ok(())
     }
     /// Each conversation has its own ring of the n-gram layer's last inputs.

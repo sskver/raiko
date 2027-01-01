@@ -4,6 +4,8 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::engine::gpu::Buffer;
+use crate::model::KEEP;
+use crate::model::dspine::READS;
 use crate::engine::{ATTENTION_ROWS, Conversation, Dense, Engine, Memory, Mixer, NGRAM, RECURRENT_ROWS, Spot, attention, fit, pointers};
 use crate::shape::*;
 
@@ -102,10 +104,11 @@ impl Engine<'_> {
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
         for (c, new) in [Some(&mut self.c), self.other.as_mut()].into_iter().flatten().zip(tokens) {
+            let chose = (c.tokens.len() + new.len()) / POOL > self.keep && self.keep <= KEEP;
+            c.prev_scored.set(if chose { new.len() } else { 0 });
+            c.prev_keep.set(self.keep);
             c.tokens.extend(new);
             (c.broken, c.kept, c.logged) = (false, new.len(), new.len());
-            // the scores of the blocks are not kept apart
-            c.notes.iter().for_each(|n| n.forget_scores());
         }
         Ok(())
     }
@@ -176,7 +179,7 @@ impl Engine<'_> {
                 unsafe { k.exact.launch(INDEX_ROWS / 8, (256, 1), t * 256, &[index.ptr, s.x.ptr, s.index.ptr, INDEX_ROWS as u64])? };
                 for h in shares {
                     let Memory::Attention { k: keys, v: values, raw, pooled } = &h.of.memory[l] else { bail!("layer {l} has the memory of another kind") };
-                    self.attend_share(h, [qn, kn, iqn, ikn], [keys, values, raw, pooled], self.home(attention(l)))?;
+                    self.attend_share(l, h, [qn, kn, iqn, ikn], [keys, values, raw, pooled], self.home(attention(l)))?;
                 }
                 output(o)
             }
@@ -184,7 +187,7 @@ impl Engine<'_> {
     }
 
     /// Attention of one conversation's tokens, up to the input of the last matrix.
-    fn attend_share(&self, h: &Share, [qn, kn, iqn, ikn]: [&Buffer; 4], [keys, values, raw, pooled]: [&Buffer; 4], home: [u64; 3]) -> Result<()> {
+    fn attend_share(&self, l: usize, h: &Share, [qn, kn, iqn, ikn]: [&Buffer; 4], [keys, values, raw, pooled]: [&Buffer; 4], home: [u64; 3]) -> Result<()> {
         let (s, long, t, pos) = (&self.w, &self.long.1, h.t, h.of.tokens.len());
         let at = |b: &Buffer, bytes: usize| b.ptr + (h.first * bytes) as u64;
         let [rows, q, iq] = [at(&s.rows, ATTENTION_ROWS * 4), at(&s.q, NQH * HD * 4), at(&s.iq, IXH * IXD * 4)];
@@ -194,21 +197,58 @@ impl Engine<'_> {
         ];
         args.extend(home);
         let chooses = (pos + t) / POOL > self.keep;
+        // as `mixer` does it: each conversation has its lists, and the drafter's are among them
+        let notes = h.of.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.lists[i])));
+        let save = notes.filter(|(n, _)| self.keep <= n.cap).map(|n| n.1);
+        let list = save.unwrap_or(if self.keep <= KEEP { &h.of.prev_lists[attention(l)] } else { &long.list });
         let prepare = if chooses { (&self.k.index, IXH + 2) } else { (&self.k.prepare, NQH + NKV + IXH + 2) };
         // SAFETY: the parameters of attention.rs and choose.rs, each from the first row of this conversation on
         unsafe {
             prepare.0.launch(t * prepare.1, (256, 1), 32 + HD * 4, &args)?;
             if chooses {
-                // `scores` and `list` only have to last until `attend` is done, and launches go in order
+                // `scores` only have to last until the list is there, and launches go in order
                 self.score(t, pos, iq, pooled, false, None)?;
-                self.choose_from(t, pos, long.scores.ptr, &long.list, self.keep)?;
+                self.choose_share(h, list, save.is_some())?;
                 self.k.cells.launch(t * (NQH + NKV), (256, 1), 32 + HD * 4, &args)?;
             }
             let [own, ring, base] = home;
-            let args = [q, keys.ptr, values.ptr, shares, sums, long.list.ptr, self.keep as u64, pos as u64, own, ring, base];
+            let args = [q, keys.ptr, values.ptr, shares, sums, list.ptr, self.keep as u64, pos as u64, own, ring, base];
             self.k.attend.launch(t * NKV * SHARES, (256, 1), crate::engine::ATTEND_SHARED, &args)?;
             let args = [shares, sums, rows, at(&s.y, NQH * HD), at(&s.ys, NQH * HD / 8)];
-            self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)
+            self.k.gather.launch(t * NQH, (256, 1), SHARES * 8, &args)?;
+        }
+        if let Some((n, _)) = notes {
+            n.scored.set(if chooses && self.keep <= n.cap { t } else { 0 });
+            n.scored_keep.set(self.keep);
+        }
+        Ok(())
+    }
+
+    /// `choose_beside` without the matrix: lists the blocks that one conversation's tokens look at. `save`: and their scores.
+    fn choose_share(&self, h: &Share, list: &Buffer, save: bool) -> Result<()> {
+        let (long, c, t, position) = (&self.long.1, h.of, h.t, h.of.tokens.len());
+        let (parts, keep) = (self.choosers(t, position, self.keep), self.keep);
+        let cap = (long.some.bytes / (t * 8)).min(8192);
+        let scores = if save { list.ptr + (t * keep * 4) as u64 } else { 0 };
+        let stride = (self.context / POOL) as u64;
+        let [t64, keep64, parts64, cap64, pos] = [t, keep, parts, cap, position].map(|n| n as u64);
+        // SAFETY: choose.rs's parameters
+        unsafe {
+            if parts > 1 && keep <= KEEP && cap >= keep * 4 {
+                let known = c.prev_scored.get();
+                let prev = if c.kept > 0 && c.kept <= known && c.prev_keep.get() == keep { list.ptr + ((c.kept - 1) * keep * 4) as u64 } else { 0 };
+                let args = [long.scores.ptr, stride, prev, keep64, long.bounds.ptr, keep64, pos];
+                self.k.choose_seed.launch(t, (256, 1), 1024 + 64 + 8 + 128 + 1024 * 8, &args)?;
+                let args = [long.scores.ptr, stride, long.some.ptr, long.bounds.ptr, t64, keep64, pos, parts64, cap64];
+                self.k.choose_filter.launch(t * parts, (256, 1), 1024 + 64 + 16, &args)?;
+                let args = [long.scores.ptr, stride, long.some.ptr, long.bounds.ptr, list.ptr, scores, t64, keep64, pos, cap64];
+                return self.k.choose_filter_final.launch(t, (256, 1), 1024 + 64 + 8 + keep.next_power_of_two() * 8, &args);
+            }
+            if !save && parts == 1 {
+                return self.k.choose.launch(t, (256, 1), 1024 + 64 + 16, &[long.scores.ptr, stride, list.ptr, keep64, pos]);
+            }
+            self.k.choose_some.launch(t * parts, (256, 1), 1024 + 64 + 16, &[long.scores.ptr, stride, long.some.ptr, t64, keep64, pos, parts64])?;
+            self.k.choose_final.launch(t, (256, 1), 1024 + 64 + 16, &[long.some.ptr, list.ptr, scores, t64, keep64, parts64])
         }
     }
 }
