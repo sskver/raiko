@@ -646,6 +646,37 @@ KL to the original model (with 6-bit long passes too):
 
 5 bits weighted cuts Q5 MSE by 11.1%, but still has 4.2× the weighted MSE of 6 bits weighted (0.0442 vs 0.0215 RRMSE): dropped.
 
+### IQ4_XS
+
+unsloth's UD-IQ4_XS has the experts' gate and up in IQ4_XS and down in Q4_K: 20.5 GB, not the 25.1 of UD-Q4_K_XL. A code of 4 bits stands for
+one of 16 values from -127 to 113. `prmt` takes four such codes at once and finds a byte for each, but only among 8, and a code of 8 more gives the sign
+of the byte 8 times. If bits 2 and 3 of each code change places when the file is loaded, the two values that share a place have the same sign.
+Then two `prmt` and an exclusive or give all 16 exactly (kernels/experts.rs, `LEVELS`). No table in memory.
+
+`raiko bench MODEL -k experts`, all three launches for the 40 layers, ms:
+
+| tokens | UD-Q4_K_XL | UD-IQ4_XS |
+|---|---|---|
+| 1 | 1.82 | 1.80 |
+| 3 | 3.30 | 3.16 |
+| 4 | 3.71 | 3.48 |
+| 8 | 5.22 | 4.76 |
+
+Long passes take the same way to f16: 59,140 tokens at 5,191 tok/s, 5,183 with Q4_K_XL.
+
+| both with the Q8_0 n-gram table and `--mixers-file` | UD-Q4_K_XL | UD-IQ4_XS |
+|---|---|---|
+| tokens on the GPU with `-c 786432`, int8, drafter and images | 402,432 | **708,608** |
+| the same with `-c 1048576` | 371,712 | **677,888** |
+| KL to the original, agent steps | **0.0087** | 0.0121 |
+| code, documents | **0.0186** | 0.0322 |
+| Hungarian | **0.0666** | 0.1156 |
+| sure tokens that differ, of 1,619 / 3,398 / 698 | 0 / 10 / 10 | 0 / 32 / 33 |
+| 90 questions, thoughts cut at 12,000 tokens | 65 | 65 |
+| of them choice / AIME / code | 30 / 26 / 9 | 29 / 25 / 11 |
+
+6 questions only the one has right, 6 only the other.
+
 ### Five ideas that were right and did not help
 
 Built for the kernels above, all with the same bits, ms of a pass one on top of the other. Before: 11.82.
@@ -1142,6 +1173,28 @@ Some 90 ms of each are the weights on their way.
 
 An image's tokens have numbers made of its file's hash, so the cache tells images apart without knowing what an image is. One is only
 looked at when a pass reads it: in the next request of the conversation it costs nothing.
+
+## Against other engines
+
+[truetok](https://github.com/chenwainuo/truetok) asks some 200 tasks through the API and has results of a dozen engines on an RTX 3090, which reads
+its memory about as fast as the V100. raiko ran with UD-Q4_K_XL, DSpine 2 and effort high, behind a small translator from OpenAI's API (1 run, 31
+December 2026). The others have UD-IQ4_XS, which is smaller. Median tok/s, temperature 0:
+
+| | agent | code | reasoning | everyday | reading | 1 / 4 / 8 at once | right, of 197 |
+|---|---|---|---|---|---|---|---|
+| seppia 0.6.4 | 370 | **585** | **530** | **308** | **7,660** | 258 / 269 / - | 143 |
+| **raiko, V100** | **387** | 473 | 376 | 241 | 4,540 | 181 / 211 / 247 | 164 |
+| Strata 0.2.30 | 362 | 368 | 323 | 239 | 3,178 | 194 / 208 / - | 156 |
+| llama.cpp | 120 | 122 | 121 | 121 | 3,715 | 114 / 246 / - | 157 |
+
+The original model in BF16 has 151 right, so a few more or less say nothing. raiko had 157 at first: the model often writes `True` for a tool's yes, and raiko
+handed that on as a text. With several requests at once raiko only takes turns; the best engines there have twice the tok/s of one.
+
+## Thoughts that go round in circles
+
+626 recorded answers to hard questions (2.9 million tokens) have 10 that end in a loop, until something stops them. What is repeated is long: 95, 614, 825,
+1121, 1195, 1551, 2178, 2541 and twice 3295 tokens. Nothing else in the first 360 answers, where it was looked for, repeats 128 tokens or more twice in a row. So `--loops`
+ends thoughts after three copies of up to 512 tokens (and 128 tokens at least), or two of up to 4096. It finds the 10 and nothing else.
 
 ## How far off is far off?
 

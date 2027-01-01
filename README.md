@@ -7,7 +7,8 @@ one model and one card means that every kernel is written for exactly these size
 
 ## features
 
-- 4 to 8 bit weights from a GGUF, all of them on the card
+- 4 to 8 bit weights from a GGUF, all of them on the card. the experts may be Q4_K, Q5_K, Q6_K or IQ4_XS
+- images, in messages and in what tools answer
 - drafts from DSpine 2, and copies of earlier text, that do not change what the model would write
 - up to a million tokens of context: old keys and values live in RAM, and the GPU fetches what attention wants by itself
 - conversations stay in RAM: coming back to one, or changing an old message, only reads what is new
@@ -44,6 +45,9 @@ raiko serve model.gguf -d DSpine2/model.safetensors
 the second file of a split GGUF is the n-gram table. it stays in RAM, so a better one costs no speed: take the one in Q8_0 (22 GB) and not in Q4.
 name it like the second part of your model, or link to it under that name. it brings the 4 to 6 bit file 38% closer to the original model
 ([measured](LAB.md#the-n-gram-table)).
+
+unsloth's UD-IQ4_XS is 4.6 GB smaller than UD-Q4_K_XL and as fast. 709K tokens stay on the GPU with it, and not 402K (`-c 786432`, with
+images). it is a little further from the original model, most of all in languages other than english ([measured](LAB.md#iq4_xs)).
 
 the drafter is [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8). without `-d` it works too, only slower.
 
