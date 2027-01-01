@@ -460,7 +460,7 @@ impl<'a> Spine<'a> {
     }
     /// The same with what the engine knows after its last token.
     pub fn look(&self, e: &Engine, anchor: usize) -> Result<Inputs> {
-        let (notes, len) = (e.notes.as_ref().context("nobody takes notes")?, e.tokens.len());
+        let (notes, len) = (e.c.notes.as_ref().context("nobody takes notes")?, e.c.tokens.len());
         ensure!(len > 0, "nothing to go on from");
         let size = self.send(anchor, e.next_place()?)?;
         let mut args = vec![];
@@ -488,12 +488,12 @@ impl<'a> Spine<'a> {
         }
         let near = if far > 0 { before } else { 0 };
         let of = |layers: &[usize]| layers.iter().map(|l| e.memory(*l).map(|b| b.ptr)).collect();
-        Ok(Inputs { size, len, kv: of(&READS), small: e.small, far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
+        Ok(Inputs { size, len, kv: of(&READS), small: e.small, far, near, blocks: far + len.div_ceil(POOL) - near, states: of(&STATES), logged: e.c.logged, home: READS.map(|l| e.home(crate::engine::attention(l))).to_vec() })
     }
     /// For checks: makes something of what `look` has found wrong.
     pub fn spoil(&self, e: &Engine, seen: &mut Inputs, what: Spoil) -> Result<()> {
         const BACK: usize = 5;
-        let notes = e.notes.as_ref().context("nobody takes notes")?;
+        let notes = e.c.notes.as_ref().context("nobody takes notes")?;
         let old = seen.len.checked_sub(1 + BACK + 3).context("a longer text")? + 2;
         let six = |i: usize, spot: Spot| {
             let (ring, at, row) = notes.row(spot, old);

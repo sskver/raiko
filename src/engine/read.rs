@@ -348,9 +348,9 @@ impl Engine<'_> {
     /// values, and the results of the last one or two are all there is. Returns how many there are.
     fn read_mixer(&self, mut t: usize, l: usize, end: bool) -> Result<usize> {
         let (k, s) = &self.long;
-        let mut pos = self.tokens.len();
-        match &self.layers[l].mixer {
-            Mixer::Recurrent { input, output, rest, history, state, log } => {
+        let mut pos = self.c.tokens.len();
+        match (&self.layers[l].mixer, &self.c.memory[l]) {
+            (Mixer::Recurrent { input, output, rest }, Memory::Recurrent { history, state, log }) => {
                 self.mixer_dense(input, N, RECURRENT_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("recurrent in")?;
                 let [gq, gs, conv, a, dt, norm] = rest;
@@ -359,7 +359,7 @@ impl Engine<'_> {
                 s.old.copy(0, history, history.bytes)?;
                 let mut prepare = [&s.rows, &s.low, conv, a, dt, history, &s.old, &s.made].map(|b| b.ptr).to_vec();
                 prepare.extend([pos as u64, t as u64]);
-                let args = [s.made.ptr, state.ptr, s.q.ptr, log.ptr, self.logged as u64, t as u64];
+                let args = [s.made.ptr, state.ptr, s.q.ptr, log.ptr, self.c.logged as u64, t as u64];
                 // SAFETY: recurrent.rs's parameters
                 unsafe {
                     k.recurrent_prepare.launch(4 * t.div_ceil(32), (256, 1), 0, &prepare)?;
@@ -375,7 +375,7 @@ impl Engine<'_> {
                         k.chunk_solve.launch(chunks * NKH, (256, 1), shared, &[s.made.ptr, at, solve, decay, t as u64])?;
                         self.lap("recurrent solve")?;
                         let shared = CHUNK * (HS + 8) * 2 + 2 * CHUNK * (CHUNK + 8) * 2 + HS * 40 * 2;
-                        let args = [s.made.ptr, at, solve, decay, state.ptr, s.q.ptr, log.ptr, self.logged as u64, t as u64];
+                        let args = [s.made.ptr, at, solve, decay, state.ptr, s.q.ptr, log.ptr, self.c.logged as u64, t as u64];
                         k.chunk_run.launch(NVH * 4, (256, 1), shared, &args)?;
                     } else {
                         k.recurrent.launch(NVH * 2, (512, 1), 0, &args)?;
@@ -390,7 +390,7 @@ impl Engine<'_> {
                 self.lap("recurrent out")?;
                 self.mixer_dense(output, NVH * HS, N, t, &s.h, &s.last)?;
             }
-            Mixer::Attention { input, output, index: _, index_long, norms, k: keys, v: values, raw, pooled } => {
+            (Mixer::Attention { input, output, index: _, index_long, norms }, Memory::Attention { k: keys, v: values, raw, pooled }) => {
                 self.mixer_dense(input, N, ATTENTION_ROWS, t, &s.half_x, &s.rows)?;
                 self.lap("attention in")?;
                 let [qn, kn, iqn, ikn] = norms;
@@ -402,7 +402,7 @@ impl Engine<'_> {
                         let count = RINGED.min(t - first);
                         let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
                         let args = [
-                            at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.rope.ptr,
+                            at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.c.rope.ptr,
                             at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64, own, ring, base,
                         ];
                         self.k.prepare.launch(count * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
@@ -417,9 +417,9 @@ impl Engine<'_> {
                         s.all.write(0, &cuts(t))?;
                     }
                     self.lap("attention prepare")?;
-                    let most = self.far.as_ref().filter(|f| f.full()).map_or(ATTEND, Far::group);
+                    let most = self.c.far.as_ref().filter(|f| f.full()).map_or(ATTEND, Far::group);
                     let group = if self.pairs { ATTEND.min(most) } else { ALONE };
-                    let far = self.far.as_ref().filter(|f| f.full());
+                    let far = self.c.far.as_ref().filter(|f| f.full());
                     let stage = far.map_or(Ok(None), |f| f.stage(attention(l)))?;
                     let slots = self.attentions()[0];
                     for first in (0..t).step_by(group) {
@@ -473,6 +473,7 @@ impl Engine<'_> {
                 self.lap("attention")?;
                 self.mixer_dense(output, NQH * HD, N, t, &s.h, &s.last)?;
             }
+            _ => bail!("layer {l} has the memory of another kind"),
         }
         Ok(t)
     }
@@ -519,13 +520,13 @@ impl Engine<'_> {
         self.lap("")?;
         let mut t = tokens.len();
         ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
-        ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
+        ensure!(self.c.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
         self.make_room(t)?;
-        ensure!(self.pairs || self.far.as_ref().is_none_or(|f| !f.full()), "tokens alone cannot get old blocks out of RAM");
-        let mut all = self.tokens.clone();
+        ensure!(self.pairs || self.c.far.as_ref().is_none_or(|f| !f.full()), "tokens alone cannot get old blocks out of RAM");
+        let mut all = self.c.tokens.clone();
         let before = all.len();
         all.extend(tokens);
-        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        ensure!(!self.c.broken, "the last pass failed: start over, or go back to a snapshot");
         self.settle(tokens)?;
         let table = self.m.gguf.tensor("token_embd.weight")?;
         let m = self.m;
@@ -533,7 +534,7 @@ impl Engine<'_> {
         let (embeds, words) = (embeds.fill::<f32>(t * N)?, words.fill::<u16>(t * N)?);
         embeds.values.par_chunks_exact_mut(N).zip(tokens).for_each(|(e, &t)| self.views.embed(m, table, t, e));
         let mut words = Some(words);
-        self.broken = true;
+        self.c.broken = true;
         let (k, s) = &self.long;
         // who looks at the layers wants to see every token
         let last_only = tap.is_none();
@@ -568,17 +569,17 @@ impl Engine<'_> {
                     self.tile([&n.input_long, &n.input_long], 16, N, NGRAM_ROWS, t, s.embed.ptr, s.rows.ptr)?;
                     self.lap("n-gram")?;
                     for first in (0..t).step_by(RINGED) {
-                        let (count, pos) = (RINGED.min(t - first), (self.tokens.len() + first) as u64);
+                        let (count, pos) = (RINGED.min(t - first), (self.c.tokens.len() + first) as u64);
                         let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
                         let r = at(&s.r, D);
-                        let args = [r, at(&s.last, N), at(&s.inject, HC), at(&s.rows, NGRAM_ROWS), kn.ptr, qn.ptr, cn.ptr, n.history.ptr, pos];
+                        let args = [r, at(&s.last, N), at(&s.inject, HC), at(&s.rows, NGRAM_ROWS), kn.ptr, qn.ptr, cn.ptr, self.c.words.ptr, pos];
                         self.k.ngram_gate.launch(count * HC, (1024, 1), 512, &args)?;
-                        self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, n.history.ptr, n.conv.ptr, pos])?;
+                        self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, self.c.words.ptr, n.conv.ptr, pos])?;
                     }
                 }
                 self.read_mix(t, split, &layer.mix[0], write && l != self.m.ngram_layer)?;
                 see("mixer_in", l, &s.x, t)?;
-                self.note(l, false, &s.x, self.tokens.len(), t)?;
+                self.note(l, false, &s.x, self.c.tokens.len(), t)?;
                 t = self.read_mixer(t, l, last_only && l + 1 == self.layers.len())?;
                 self.note(l, true, &s.iq, before + tokens.len() - t, t)?;
                 self.lap("mixer out")?;
@@ -601,14 +602,14 @@ impl Engine<'_> {
         }
         self.gpu.sync()?;
         self.lap("head")?;
-        if let Some(far) = self.far.as_mut().filter(|f| f.full()) {
+        if let Some(far) = self.c.far.as_mut().filter(|f| f.full()) {
             far.after()?;
         }
-        self.kept = tokens.len();
-        self.tokens = all;
-        self.broken = false;
-        self.logged = 0;
-        self.notes.iter().for_each(|n| n.forget_scores());
+        self.c.kept = tokens.len();
+        self.c.tokens = all;
+        self.c.broken = false;
+        self.c.logged = 0;
+        self.c.notes.iter().for_each(|n| n.forget_scores());
         Ok(())
     }
 }

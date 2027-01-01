@@ -305,14 +305,14 @@ impl Cache {
 
     /// Takes a snapshot of the conversation on the GPU. Does nothing if there is no room for it.
     pub fn save(&mut self, e: &Engine, minor: bool) -> Result<()> {
-        ensure!(!e.broken, "there is nothing to save after a failed pass");
+        ensure!(!e.c.broken, "there is nothing to save after a failed pass");
         let shelf = self.shelf(e);
         let mut shelf = shelf.borrow_mut();
-        let len = e.tokens.len();
-        if shelf.has(&e.tokens, minor) {
+        let len = e.c.tokens.len();
+        if shelf.has(&e.c.tokens, minor) {
             return Ok(());
         }
-        let parts = e.state(len, e.logged);
+        let parts = e.state(len, e.c.logged);
         let state_size = parts.iter().map(|p| p.bytes).sum();
         if len.div_ceil(CHUNK) * shelf.size() + state_size > shelf.limit {
             // it would push out all others and still not fit
@@ -329,7 +329,7 @@ impl Cache {
             state.save(at, p.buffer, p.at, p.bytes)?;
             at += p.bytes;
         }
-        shelf.keep(len, state, e.logged, minor);
+        shelf.keep(len, state, e.c.logged, minor);
         Ok(())
     }
 
@@ -361,12 +361,12 @@ impl Cache {
     pub fn resume(&mut self, e: &mut Engine, prompt: &[usize]) -> Result<usize> {
         let before = &prompt[..prompt.len() - 1];
         // what was there before a failed pass is still good
-        let same = common(&e.tokens, before);
+        let same = common(&e.c.tokens, before);
         let mut shelf = self.shelf.borrow_mut();
         let best = shelf.best(before);
         let found = best.map_or(0, |i| shelf.snapshots[i].len);
         // the GPU may be there already
-        if !e.broken && same == e.tokens.len() && same >= found {
+        if !e.c.broken && same == e.c.tokens.len() && same >= found {
             return Ok(same);
         }
         let Some(best) = best else {
@@ -381,12 +381,12 @@ impl Cache {
         let s = &shelf.snapshots[best];
         let end = s.len.div_ceil(POOL);
         // the index always stays where it was, keys and values only as long as nothing had to leave
-        let blocks = match &e.far {
+        let blocks = match &e.c.far {
             Some(far) if far.full() || !far.fits(s.len) => far.wanted(s.len),
             _ => same..end,
         };
         // if this fails halfway, what the GPU has is neither the old conversation nor the new one
-        e.broken = true;
+        e.c.broken = true;
         let mut at = 0;
         for (n, (buffer, row, shared)) in e.token_rows().into_iter().enumerate() {
             for (chunk, from, to, count) in runs(e, n, shared, if shared == 1 { blocks.clone() } else { same..end }) {
@@ -410,7 +410,7 @@ impl Cache {
 /// the first token in it, the row on the GPU, and how many tokens.
 fn runs(e: &Engine, n: usize, shared: usize, blocks: Range<usize>) -> Vec<(usize, usize, usize, usize)> {
     // the index has no slots, a block is always at its number
-    let far = e.far.as_ref().filter(|_| shared == 1);
+    let far = e.c.far.as_ref().filter(|_| shared == 1);
     pieces(blocks, |b| far.map_or(b, |f| f.place(n / 3, b)))
 }
 fn pieces(blocks: Range<usize>, place: impl Fn(usize) -> usize) -> Vec<(usize, usize, usize, usize)> {
@@ -431,7 +431,7 @@ fn pieces(blocks: Range<usize>, place: impl Fn(usize) -> usize) -> Vec<(usize, u
 ///
 /// In a chunk the rows of a buffer are all together, CHUNK of them, and the buffers come in the order of `token_rows`.
 fn save_rows(shelf: &mut Shelf, e: &Engine) -> Result<bool> {
-    for (i, want) in e.tokens.chunks(CHUNK).enumerate() {
+    for (i, want) in e.c.tokens.chunks(CHUNK).enumerate() {
         let Some((chunk, known)) = shelf.find(i, want)? else {
             return Ok(false);
         };
@@ -440,7 +440,7 @@ fn save_rows(shelf: &mut Shelf, e: &Engine) -> Result<bool> {
         }
         // the block that `known` is in may not have been finished the last time
         let blocks = (i * CHUNK + known) / POOL..(i * CHUNK + want.len()).div_ceil(POOL);
-        if let Some(far) = e.far.as_ref().filter(|f| f.full()) {
+        if let Some(far) = e.c.far.as_ref().filter(|f| f.full()) {
             // from there on all are still where they were written
             ensure!(blocks.start >= far.saved, "block {} is neither in RAM nor on the card any more", blocks.start);
         }

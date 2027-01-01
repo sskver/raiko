@@ -104,7 +104,7 @@ pub fn run(e: &mut Engine, spine: Option<&Spine>, prompts: &[Vec<usize>], [slots
         let c = &all[i];
         let (known, ms, seen) = go(e, spine, &mut cache, &c.tokens, &marks(i), more)?;
         let wrong = seen.iter().zip(&want[i]).filter(|(a, b)| a != b).count();
-        let far = e.far.as_ref().map_or((false, 0), |f| (f.full(), f.wholes));
+        let far = e.c.far.as_ref().map_or((false, 0), |f| (f.full(), f.wholes));
         println!("step {step}, {}: knew {known} of {}, {ms:.0} ms, {} snapshots, {} MB, out of the slots: {}, {} passes of whole layers; {wrong} values differ",
             c.name, c.tokens.len(), cache.snapshots(), cache.taken() >> 20, far.0, far.1);
         ensure!(seen.len() == want[i].len() && cache.taken() <= room, "{} values and not {}", seen.len(), want[i].len());

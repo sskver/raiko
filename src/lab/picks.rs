@@ -50,26 +50,26 @@ impl Record {
 pub fn record(e: &mut Engine, text: &[usize], starts: &[usize], n: usize) -> Result<Vec<Record>> {
     ensure!(starts.is_sorted() && starts.last().is_some_and(|s| s + n <= text.len()), "{} tokens are too few for {n} after {starts:?}", text.len());
     ensure!(starts[0] / POOL > e.keep, "attention only picks after {} tokens", (e.keep + 1) * POOL);
-    if e.notes.is_none() {
+    if e.c.notes.is_none() {
         e.take_notes()?;
     }
     e.reset()?;
     let [list, places] = [e.gpu.alloc(e.keep * 4)?, e.gpu.alloc(e.keep * 4)?];
     starts.iter().map(|&start| {
-        while e.tokens.len() < start {
-            let (at, left) = (e.tokens.len(), start - e.tokens.len());
+        while e.c.tokens.len() < start {
+            let (at, left) = (e.c.tokens.len(), start - e.c.tokens.len());
             match read::pass(left, e.long.1.most) {
                 0 => e.forward(&text[at..at + fit(left)], 1, None, None)?,
                 n => e.read(&text[at..at + n], None)?,
             }
         }
         // the one before may have ended after this one's start
-        let start = e.tokens.len();
+        let start = e.c.tokens.len();
         let mut picks = vec![vec![]; READS.len()];
         for token in &text[start..start + n] {
             e.forward(&[*token], 1, None, None)?;
             for (i, picks) in picks.iter_mut().enumerate() {
-                e.best_blocks(i, e.tokens.len() / POOL, e.keep, &list, &places)?;
+                e.best_blocks(i, e.c.tokens.len() / POOL, e.keep, &list, &places)?;
                 picks.extend(list.read_f32(e.keep)?.iter().map(|v| v.to_bits()));
             }
         }

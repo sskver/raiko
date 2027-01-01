@@ -501,8 +501,8 @@ pub fn cache(e: &mut Engine, spine: Option<&Spine>, prompts: &[Vec<usize>], plac
     e.reset()?;
     let mut cache = Cache::new(&gpu, place, 4 << 30);
     run(e, &mut cache, all[0])?;
-    let answered = e.tokens.len();
-    let longer: Vec<usize> = e.tokens.iter().chain(&prompts[1][..100]).copied().collect();
+    let answered = e.c.tokens.len();
+    let longer: Vec<usize> = e.c.tokens.iter().chain(&prompts[1][..100]).copied().collect();
     // the GPU still has all of it, so this does without a snapshot
     let (known, _, after) = run(e, &mut cache, &longer)?;
     ensure!(known == answered, "knew {known} of {answered} tokens it had just seen");
@@ -554,7 +554,7 @@ fn inputs(e: &Engine, spine: &Spine, anchor: usize) -> Result<Vec<(String, Vec<u
         for (what, b) in ["keys", "values"].iter().zip(e.memory(l)) {
             // 4 bytes in each
             let row = e.kv_row() / 4;
-            let rows = b.read_f32(e.tokens.len() * row)?;
+            let rows = b.read_f32(e.c.tokens.len() * row)?;
             all.push((format!("{what} {l}"), cells.iter().flat_map(|p| bits(rows[*p as usize * row..][..row].to_vec())).collect()));
         }
     }
@@ -562,7 +562,7 @@ fn inputs(e: &Engine, spine: &Spine, anchor: usize) -> Result<Vec<(String, Vec<u
         let [state, log] = e.memory(l);
         let (mut state, log) = (state.read_f32(NVH * HS * HS)?, log.read_f32(WIDE * NVH * LOG)?);
         for (h, state) in state.chunks_exact_mut(HS * HS).enumerate() {
-            for log in log.chunks_exact(LOG).skip(h).step_by(NVH).take(e.logged) {
+            for log in log.chunks_exact(LOG).skip(h).step_by(NVH).take(e.c.logged) {
                 for (state, delta) in state.chunks_exact_mut(HS).zip(&log[HS..]) {
                     state.iter_mut().zip(log).for_each(|(s, key)| *s = key.mul_add(*delta, *s * log[2 * HS]));
                 }
@@ -586,21 +586,21 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
         for wrong in [true, false] {
             let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
             e.reset()?;
-            while e.tokens.len() < start {
-                let left = start - e.tokens.len();
+            while e.c.tokens.len() < start {
+                let left = start - e.c.tokens.len();
                 let n = crate::engine::read::pass(left, e.long.1.most);
-                if n > 0 { e.read(&text[e.tokens.len()..][..n], None)? } else { e.forward(&text[e.tokens.len()..][..fit(left)], 1, None, None)? }
+                if n > 0 { e.read(&text[e.c.tokens.len()..][..n], None)? } else { e.forward(&text[e.c.tokens.len()..][..fit(left)], 1, None, None)? }
             }
             let mut seen = vec![];
             let mut look = |e: &Engine| -> Result<()> {
-                let n = e.tokens.len();
+                let n = e.c.tokens.len();
                 let inputs = inputs(e, spine, text[n])?;
                 seen.push((n, inputs, spine.drafts(e, text[n], How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] })?.iter().map(|d| (d.token, d.sure.to_bits())).collect()));
                 Ok(())
             };
             if wrong {
                 for (i, (size, right)) in PASSES.iter().cycle().enumerate() {
-                    let n = e.tokens.len();
+                    let n = e.c.tokens.len();
                     if n >= start + most {
                         break;
                     }
@@ -621,8 +621,8 @@ pub fn live(e: &mut Engine, spine: &Spine, text: &[usize]) -> Result<()> {
                 }
             } else {
                 for (n, ..) in &all[0] {
-                    while e.tokens.len() < *n {
-                        let at = e.tokens.len();
+                    while e.c.tokens.len() < *n {
+                        let at = e.c.tokens.len();
                         e.forward(&text[at..at + fit(n - at)], 1, None, None)?;
                     }
                     look(e)?;
@@ -842,7 +842,7 @@ pub fn replay(e: &mut Engine, prompt: &[usize], t: usize) -> Result<()> {
         sums.iter_mut().zip(v).for_each(|(s, v)| *s += v * row.len() as f32 / 1e3);
     }
     println!("  ms, all: in the pass {:.2}, in rows {:.2}, the same {:.2}; bare: pass {:.2}, rows {:.2}, the same {:.2}", sums[0], sums[1], sums[2], bare_pass / 1e3, sums[3], sums[4]);
-    e.broken = true;
+    e.c.broken = true;
     Ok(())
 }
 
@@ -922,7 +922,7 @@ pub fn stamps(e: &mut Engine, prompt: &[usize], t: usize, spine: Option<&Spine>)
             println!("  {name:<14} {:>6.1} {:>6.1} {:>6.1} {:>6.1}", mean(0), mean(1), mean(2), mean(3));
         }
     }
-    e.broken = true;
+    e.c.broken = true;
     Ok(())
 }
 
@@ -1003,7 +1003,7 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
         crate::engine::cache::read_prompt(e, None, &text[..START], &[], false)?;
         let (mut passes, mut asked, mut by_drafter) = (0, 0, 0);
         for (size, right) in PASSES.into_iter().cycle() {
-            let n = e.tokens.len();
+            let n = e.c.tokens.len();
             if n + size >= text.len() {
                 break;
             }
@@ -1014,11 +1014,11 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
             e.keep(right);
             let mut drafts = vec![];
             if let Some(spine) = spine.filter(|_| passes % 7 == 0) {
-                let before = e.far.as_ref().map_or(Ok(0), Far::fetched)?;
+                let before = e.c.far.as_ref().map_or(Ok(0), Far::fetched)?;
                 let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
                 let how = How { sampler: &mut sampler, likeliest: true, least: 0.0, told: &[] };
                 drafts = spine.drafts(e, text[n + right], how)?.iter().map(|d| (d.token, d.sure.to_bits())).collect();
-                by_drafter += e.far.as_ref().map_or(Ok(0), Far::fetched)? - before;
+                by_drafter += e.c.far.as_ref().map_or(Ok(0), Far::fetched)? - before;
                 asked += 1;
             }
             let now = (best, drafts);
@@ -1030,7 +1030,7 @@ pub fn far(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<()> 
             }
             passes += 1;
         }
-        if let (Some((slots, ring)), Some(far)) = (room, &e.far) {
+        if let (Some((slots, ring)), Some(far)) = (room, &e.c.far) {
             ensure!(far.full(), "everything fitted, so this checked nothing");
             println!("{slots} slots, a ring of {ring}: {passes} passes, all the same; {:.1} blocks fetched a pass and layer, {by_drafter} for {asked} rounds of drafts", far.fetched()? as f64 / passes as f64 / 10.0);
             ensure!(by_drafter == 0, "the drafter wants blocks that the model has not just used");
@@ -1049,7 +1049,7 @@ pub fn steady(e: &mut Engine, spine: Option<&Spine>, text: &[usize]) -> Result<(
         crate::engine::cache::read_prompt(e, None, &text[..START], &[], false)?;
         let mut seen = vec![];
         for (i, size) in [1, 8, 3, 16, 5, 2, 7, 4, 6, 8].into_iter().cycle().take(20).enumerate() {
-            let n = e.tokens.len();
+            let n = e.c.tokens.len();
             if let Some(spine) = spine {
                 // the likeliest, and drawn ones
                 let mut sampler = Sampler { temperature: (i % 2) as f32, top_p: 0.95, top_k: 20, seed: 1 };
@@ -1090,19 +1090,19 @@ pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usi
         if with {
             let shelf = Cache::new(&e.gpu, Place::Ram, usize::MAX).shelf(e);
             e.use_ram(slots, ring, shelf)?;
-            e.far.iter_mut().for_each(|f| f.whole_from = whole_from);
+            e.c.far.iter_mut().for_each(|f| f.whole_from = whole_from);
         }
         let mut seen: Vec<Vec<u32>> = vec![];
         let prompt = &text[..text.len() - WRITTEN - 1];
         let start = Instant::now();
-        while e.tokens.len() < prompt.len() {
-            let rest = &prompt[e.tokens.len()..];
+        while e.c.tokens.len() < prompt.len() {
+            let rest = &prompt[e.c.tokens.len()..];
             let n = crate::engine::read::pass(rest.len(), step.min(e.long.1.most));
             if n > 0 { e.read(&rest[..n], None)? } else { e.forward(&rest[..fit(rest.len())], 1, None, None)? }
             seen.push(e.logits(1)?.iter().map(|v| v.to_bits()).collect());
         }
         let time = start.elapsed().as_secs_f64();
-        let read = e.far.as_ref().map_or(Ok(0), Far::fetched)?;
+        let read = e.c.far.as_ref().map_or(Ok(0), Far::fetched)?;
         for i in prompt.len()..prompt.len() + WRITTEN {
             if let Some(spine) = spine {
                 let mut sampler = Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 };
@@ -1112,7 +1112,7 @@ pub fn far_read(e: &mut Engine, spine: Option<&Spine>, text: &[usize], step: usi
             e.forward(&text[i..][..1], 1, None, None)?;
             seen.push(e.logits(1)?.iter().map(|v| v.to_bits()).collect());
         }
-        if let Some(far) = &e.far {
+        if let Some(far) = &e.c.far {
             ensure!(far.full(), "everything fitted, so this checked nothing");
             println!("{slots} slots, a ring of {ring}: {} tokens read in {time:.2} s, {:.0} blocks fetched a layer, {} passes with whole layers", prompt.len(), read as f64 / 10.0, far.wholes);
         } else {

@@ -83,7 +83,7 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
     let mut cache = Cache::new(&e.gpu.clone(), Place::Ram, 8 << 30);
     cache.save(e, false)?;
     let mut back = |e: &mut Engine| -> Result<()> {
-        e.broken = true;
+        e.c.broken = true;
         let known = cache.resume(e, &prompt[..n + 1])?;
         ensure!(known == n, "back at {known} tokens and not {n}");
         e.gpu.sync()
@@ -227,7 +227,7 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
         println!("  {:<30}{:>8}{:>8.3}{:>9.3}{:>8.3}", "all", rows.iter().map(|r| r.1.launches).sum::<usize>(), whole / 1e3, sum(&|r| r.2), sum(&|r| r.1.time - r.2));
     }
     println!("\nreading: the bytes a kernel needs at {MEMORY} GB/s, 0 where nobody has counted them. busy: how much of the time from the first start to\nthe last end the {CORES} cores had a block. late: from when half of the cores were done to the end. gaps: outside of the blocks");
-    e.broken = true;
+    e.c.broken = true;
     Ok(())
 }
 

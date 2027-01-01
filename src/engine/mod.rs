@@ -89,9 +89,6 @@ pub enum Mixer {
         output: Dense,
         /// beta and alpha rows (2), convolution, a, dt, norm
         rest: [Buffer; 6],
-        history: Buffer,
-        state: Buffer,
-        log: Buffer,
     },
     Attention {
         input: Dense,
@@ -101,11 +98,76 @@ pub enum Mixer {
         index_long: Buffer,
         /// query, key, index query, index key
         norms: [Buffer; 4],
-        k: Buffer,
-        v: Buffer,
-        raw: Buffer,
-        pooled: Buffer,
     },
+}
+
+/// What a layer's mixer remembers of a conversation.
+pub enum Memory {
+    Recurrent { history: Buffer, state: Buffer, log: Buffer },
+    Attention { k: Buffer, v: Buffer, raw: Buffer, pooled: Buffer },
+}
+
+/// All that belongs to one conversation. The weights, the kernels and the work buffers know of none.
+pub struct Conversation {
+    /// of each layer
+    pub memory: Vec<Memory>,
+    /// the last inputs of the n-gram layer's convolution
+    words: Buffer,
+    rope: Buffer,
+    /// what each row of `rope` is for now, and how many of them are right for `tokens`. Only images change them
+    places: Vec<Site>,
+    placed: usize,
+    pub tokens: Vec<usize>,
+    /// a pass has begun and not ended: if it failed, nobody knows what the states hold
+    pub broken: bool,
+    /// what DSpine 2 wants to know of the last tokens, if it is there
+    pub notes: Option<Notes>,
+    /// the keys of all attention layers, then their values. None before `use_card` or `use_ram`
+    kv: Rc<Buffer>,
+    /// old keys and values in RAM, if the context may get longer than the card has room for
+    pub far: Option<Far>,
+    /// tokens of the last pass that stay
+    pub kept: usize,
+    /// of those, the ones whose updates recurrent states still wait for
+    pub logged: usize,
+}
+impl Conversation {
+    fn new(gpu: &Gpu, m: &Model, context: usize) -> Result<Self> {
+        let memory = |kind: &Kind| {
+            Ok(if *kind == Kind::Attention {
+                Memory::Attention {
+                    // `lay_out` gives them memory
+                    k: gpu.alloc(4)?,
+                    v: gpu.alloc(4)?,
+                    raw: gpu.zeros(RING * IXD * 4)?,
+                    pooled: gpu.zeros(context / POOL * IXD * 2)?,
+                }
+            } else {
+                Memory::Recurrent {
+                    history: gpu.zeros(HISTORY * NCH * 4)?,
+                    state: gpu.zeros(NVH * HS * HS * 4)?,
+                    // the last rows are for the drafter's recurrent layers, which log too, for nobody
+                    log: gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?,
+                }
+            })
+        };
+        let places: Vec<Site> = (0..context as u32).map(|p| [p; 3]).collect();
+        Ok(Self {
+            memory: m.layers.iter().map(memory).collect::<Result<_>>()?,
+            words: gpu.zeros(RING * D * 4)?,
+            rope: gpu.upload(&places.iter().flat_map(|p| turns(*p, m.rope_base)).collect::<Vec<f32>>())?,
+            places,
+            placed: 0,
+            tokens: vec![],
+            broken: false,
+            notes: None,
+            // `lay_out` gives it memory
+            kv: gpu.alloc(4)?.into(),
+            far: None,
+            kept: 0,
+            logged: 0,
+        })
+    }
 }
 
 pub struct Layer {
@@ -127,7 +189,6 @@ pub struct Ngram {
     /// key, query, convolution
     pub norms: [Buffer; 3],
     pub conv: Buffer,
-    pub history: Buffer,
 }
 
 /// Kernels made for a number of tokens.
@@ -225,17 +286,12 @@ pub struct Engine<'a> {
     pub layers: Vec<Layer>,
     pub ngram: Ngram,
     pub head: (Mix, [Buffer; 2]),
-    pub rope: Buffer,
+    /// the conversation that passes go on with
+    pub c: Conversation,
     /// the images among the tokens
     pub views: Views,
     /// what looks at images, if they are wanted
     pub eye: Option<eye::Eye>,
-    /// what each row of `rope` is for now, and how many of them are right for `tokens`. Only images change them
-    places: Vec<Site>,
-    placed: usize,
-    pub tokens: Vec<usize>,
-    /// a pass has begun and not ended: if it failed, nobody knows what the states hold
-    pub broken: bool,
     /// tokens there is room for
     pub context: usize,
     /// index blocks attention looks at; the model wants KEEP, tests want few
@@ -243,18 +299,12 @@ pub struct Engine<'a> {
     pub pairs: bool,
     /// long passes take the recurrent states through 64 tokens at a time, and not each; only checks want that
     pub chunks: bool,
-    /// what DSpine 2 wants to know of the last tokens, if it is there
-    pub notes: Option<Notes>,
-    /// the keys of all attention layers, then their values. None before `use_card` or `use_ram`
-    kv: Rc<Buffer>,
     /// are they int8? See kernels/cells.rs
     pub small: bool,
     /// are the mixers' first and last matrices in 6 bits?
     pub six: bool,
     /// pre-packed 6-bit mixer planes if loaded from `--mixers-file`, kept for CPU reference checks
     pub mixers_file: Option<Rc<Tensors>>,
-    /// old keys and values in RAM, if the context may get longer than the card has room for
-    pub far: Option<Far>,
     /// the head in 4 bits, if the drafter has it: finds the candidates that the int8 rows then judge
     pub quick: Option<Rc<[Buffer; 2]>>,
     /// does `out` have the logits of all tokens? And the head's inputs for the pass, to make them
@@ -266,10 +316,6 @@ pub struct Engine<'a> {
     pub spy: Option<(usize, RefCell<Vec<Vec<f32>>>)>,
     /// what long passes spend their time on, if anyone asks: that takes waiting for the GPU after each part
     pub laps: Option<RefCell<Laps>>,
-    /// tokens of the last pass that stay
-    pub kept: usize,
-    /// of those, the ones whose updates recurrent states still wait for
-    pub logged: usize,
     pub long: (read::Kernels, read::Work),
 }
 
@@ -395,7 +441,6 @@ impl Notes {
 struct Loader<'a> {
     gpu: &'a Gpu,
     m: &'a Model,
-    context: usize,
     mixers: &'a Mixers,
 }
 
@@ -521,11 +566,6 @@ impl Loader<'_> {
                     self.upload(t("indexer.q_norm.weight")?)?,
                     self.upload(t("indexer.k_norm.weight")?)?,
                 ],
-                // `lay_out` gives them memory
-                k: self.gpu.alloc(4)?,
-                v: self.gpu.alloc(4)?,
-                raw: self.gpu.zeros(RING * IXD * 4)?,
-                pooled: self.gpu.zeros(self.context / POOL * IXD * 2)?,
             }
         } else {
             let [gq, gs] = self.q8(&[t("ssm_beta_alpha.weight")?], GATE_ROWS - 2 * NVH)?;
@@ -540,10 +580,6 @@ impl Loader<'_> {
                     self.upload(t("ssm_dt.bias")?)?,
                     self.upload(t("ssm_norm.weight")?)?,
                 ],
-                history: self.gpu.zeros(HISTORY * NCH * 4)?,
-                state: self.gpu.zeros(NVH * HS * HS * 4)?,
-                // the last rows are for the drafter's recurrent layers, which log too, for nobody
-                log: self.gpu.zeros((WIDE + MAXT) * NVH * LOG * 4)?,
             }
         };
         // each expert's gate rows, then its up rows
@@ -580,7 +616,7 @@ impl<'a> Engine<'a> {
         let (k, long) = kernels(&gpu, small)?;
         let long = (long, read::Work::new(&gpu, context, keep, most)?);
         let six = !matches!(mixers, Mixers::Eight);
-        let load = Loader { gpu: &gpu, m, context, mixers: &mixers };
+        let load = Loader { gpu: &gpu, m, mixers: &mixers };
         let t = |name: &str| m.gguf.tensor(name);
         let ple = |name: &str| m.layer(m.ngram_layer, &format!("ple_{name}.weight"));
         let mut layers = vec![];
@@ -594,14 +630,12 @@ impl<'a> Engine<'a> {
             input_long: load.halves(&[ple("key")?, ple("value")?])?,
             norms: [load.upload(ple("norm_key")?)?, load.upload(ple("norm_query")?)?, load.upload(ple("norm_conv")?)?],
             conv: load.floats(ple("conv1d")?)?,
-            history: gpu.zeros(RING * D * 4)?,
         };
         let head = (
             load.mix(t("output_hc_norm.weight")?, t("output_hc_down.weight")?, t("output_hc_up.weight")?)?,
             load.q8(&[t("output.weight")?], 0)?,
         );
-        let places: Vec<Site> = (0..context as u32).map(|p| [p; 3]).collect();
-        let rope = gpu.upload(&places.iter().flat_map(|p| turns(*p, m.rope_base)).collect::<Vec<f32>>())?;
+        let c = Conversation::new(&gpu, m, context)?;
 
         let floats = |n: usize| gpu.zeros(n * WIDE * 4);
         let picks = TOPK + 1;
@@ -637,10 +671,8 @@ impl<'a> Engine<'a> {
             likely: [floats(CANDIDATES)?, floats(CANDIDATES)?, floats(1)?],
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
-        // `lay_out` gives it memory
-        let kv = gpu.alloc(4)?.into();
         let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
-        Ok(Self { kv, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, rope, views: Views::default(), eye: None, places, placed: 0, tokens: vec![], broken: false, kept: 0, logged: 0, long, context, keep, pairs: true, chunks: true, notes: None, far: None, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { c, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -661,25 +693,25 @@ impl<'a> Engine<'a> {
     /// Forgets all tokens.
     pub fn reset(&mut self) -> Result<()> {
         self.gpu.sync()?;
-        for l in &self.layers {
-            if let Mixer::Recurrent { history, state, .. } = &l.mixer {
+        for m in &self.c.memory {
+            if let Memory::Recurrent { history, state, .. } = m {
                 history.clear()?;
                 state.clear()?;
             }
         }
-        self.ngram.history.clear()?;
-        if let Some(notes) = &self.notes {
+        self.c.words.clear()?;
+        if let Some(notes) = &self.c.notes {
             notes.rings.iter().try_for_each(Buffer::clear)?;
             notes.scored.set(false);
         }
-        if let Some(far) = &mut self.far {
+        if let Some(far) = &mut self.c.far {
             far.reset()?;
         }
-        self.tokens.clear();
-        self.placed = 0;
-        self.broken = false;
-        self.kept = 0;
-        self.logged = 0;
+        self.c.tokens.clear();
+        self.c.placed = 0;
+        self.c.broken = false;
+        self.c.kept = 0;
+        self.c.logged = 0;
         Ok(())
     }
 
@@ -690,8 +722,8 @@ impl<'a> Engine<'a> {
     /// What grows with every token: the buffer, bytes for a token, and how many tokens share a row.
     pub fn token_rows(&self) -> Vec<(&Buffer, usize, usize)> {
         let mut rows = vec![];
-        for l in &self.layers {
-            if let Mixer::Attention { k, v, pooled, .. } = &l.mixer {
+        for m in &self.c.memory {
+            if let Memory::Attention { k, v, pooled, .. } = m {
                 rows.extend([(k, self.kv_row(), 1), (v, self.kv_row(), 1), (pooled, IXD * 2 / POOL, POOL)]);
             }
         }
@@ -704,20 +736,20 @@ impl<'a> Engine<'a> {
             (1..=n).map(move |i| Part { buffer: ring, at: (len + slots - i) % slots * row, bytes: row })
         }
         let mut parts = vec![];
-        for l in &self.layers {
-            match &l.mixer {
-                Mixer::Recurrent { history, state, log, .. } => {
+        for m in &self.c.memory {
+            match m {
+                Memory::Recurrent { history, state, log } => {
                     // its convolution looks 3 tokens back
                     parts.extend(last(history, HISTORY, NCH * 4, len, 3));
                     parts.push(Part { buffer: state, at: 0, bytes: state.bytes });
                     parts.push(Part { buffer: log, at: 0, bytes: logged * NVH * LOG * 4 });
                 }
-                Mixer::Attention { raw, .. } => parts.extend(last(raw, RING, IXD * 4, len, POOL - 1)),
+                Memory::Attention { raw, .. } => parts.extend(last(raw, RING, IXD * 4, len, POOL - 1)),
             }
         }
         // and this one 9
-        parts.extend(last(&self.ngram.history, RING, D * 4, len, 9));
-        for ring in self.notes.iter().flat_map(|n| &n.rings) {
+        parts.extend(last(&self.c.words, RING, D * 4, len, 9));
+        for ring in self.c.notes.iter().flat_map(|n| &n.rings) {
             parts.extend(last(ring, HISTORY, ring.bytes / HISTORY, len, 3));
         }
         parts.retain(|p| p.bytes > 0);
@@ -726,34 +758,34 @@ impl<'a> Engine<'a> {
     /// From now on only `slots` old blocks of a layer and the newest `ring` stay on the card. To be called with no tokens in it.
     /// The others are in the shelf, see `Cache::shelf`.
     pub fn use_ram(&mut self, slots: usize, ring: usize, shelf: Rc<RefCell<Shelf>>) -> Result<()> {
-        ensure!(self.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
+        ensure!(self.c.tokens.is_empty() && (slots + ring) * POOL <= self.context, "{slots} slots and a ring of {ring} blocks");
         let module = self.gpu.module(PTX, Some(64))?;
-        self.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), [self.context, self.keep, slots, ring], self.small, shelf)?);
+        self.c.far = Some(Far::new(&self.gpu, &module, self.attentions().len(), [self.context, self.keep, slots, ring], self.small, shelf)?);
         self.lay_out(slots, ring)
     }
     /// slots.rs's `own`, `ring` and `base` for an attention layer: without RAM each block has the place of its own number.
     pub fn home(&self, l: usize) -> [u64; 3] {
-        self.far.as_ref().map_or([(self.context / POOL) as u64, 1, 0], |f| f.home(l))
+        self.c.far.as_ref().map_or([(self.context / POOL) as u64, 1, 0], |f| f.home(l))
     }
     /// Gives each attention layer its part of the memory for keys and values: first the slots of all, then their rings.
     fn lay_out(&mut self, slots: usize, ring: usize) -> Result<()> {
         let block = POOL * self.kv_row();
         let half = self.attentions().len() * (slots + ring) * block;
-        if self.kv.bytes != 2 * half {
+        if self.c.kv.bytes != 2 * half {
             // the old one has to go first, and that is when nobody has a part of it
-            self.kv = self.gpu.alloc(4)?.into();
-            for l in &mut self.layers {
-                if let Mixer::Attention { k, v, .. } = &mut l.mixer {
-                    [*k, *v] = [0; 2].map(|at| Buffer::part(&self.kv, at, 4));
+            self.c.kv = self.gpu.alloc(4)?.into();
+            for m in &mut self.c.memory {
+                if let Memory::Attention { k, v, .. } = m {
+                    [*k, *v] = [0; 2].map(|at| Buffer::part(&self.c.kv, at, 4));
                 }
             }
-            self.kv = self.gpu.zeros(2 * half)?.into();
+            self.c.kv = self.gpu.zeros(2 * half)?.into();
         }
         let mut a = 0;
-        for l in &mut self.layers {
-            if let Mixer::Attention { k, v, .. } = &mut l.mixer {
+        for m in &mut self.c.memory {
+            if let Memory::Attention { k, v, .. } = m {
                 let at = a * slots * block;
-                [*k, *v] = [at, half + at].map(|from| Buffer::part(&self.kv, from, half - at));
+                [*k, *v] = [at, half + at].map(|from| Buffer::part(&self.c.kv, from, half - at));
                 a += 1;
             }
         }
@@ -761,26 +793,26 @@ impl<'a> Engine<'a> {
     }
     /// Keys and values of each attention layer.
     pub fn attentions(&self) -> Vec<[&Buffer; 2]> {
-        self.layers.iter().filter_map(|l| if let Mixer::Attention { k, v, .. } = &l.mixer { Some([k, v]) } else { None }).collect()
+        self.c.memory.iter().filter_map(|m| if let Memory::Attention { k, v, .. } = m { Some([k, v]) } else { None }).collect()
     }
 
     /// Keys and values in int8 from now on. To be called with no tokens in it, and before `use_ram` or `use_card`.
     pub fn use_int8(&mut self) -> Result<()> {
-        ensure!(self.tokens.is_empty() && self.far.is_none(), "keys and values cannot change once there are some");
+        ensure!(self.c.tokens.is_empty() && self.c.far.is_none(), "keys and values cannot change once there are some");
         (self.k, self.long.0) = kernels(&self.gpu, true)?;
         self.small = true;
         Ok(())
     }
     /// All of it stays on the card. To be called with no tokens in it.
     pub fn use_card(&mut self) -> Result<()> {
-        self.far = None;
+        self.c.far = None;
         self.lay_out(self.context / POOL, 0)
     }
     /// How many slots a layer can have beside a ring of `ring` blocks if `spare` bytes of the card stay free, for `use_ram`. None if all
     /// blocks have room, for `use_card`. To be called once all else is on the card.
     pub fn slots_left(&self, ring: usize, spare: usize) -> Result<Option<usize>> {
         // what keys and values have now is given back first
-        let blocks = (self.gpu.free()? + self.kv.bytes).saturating_sub(spare) / (self.attentions().len() * POOL * self.kv_row() * 2);
+        let blocks = (self.gpu.free()? + self.c.kv.bytes).saturating_sub(spare) / (self.attentions().len() * POOL * self.kv_row() * 2);
         // whole chunks: then none has blocks that may be fetched beside some that are still to be saved
         let slots = blocks.saturating_sub(ring) / EACH * EACH;
         ensure!(slots >= 2 * self.keep, "room for {blocks} blocks a layer, and the ring alone takes {ring}");
@@ -788,15 +820,15 @@ impl<'a> Engine<'a> {
     }
     /// Would the whole context fit on the card (at the current `small` setting) if `extra` more bytes were free?
     pub fn fits_with(&self, spare: usize, extra: usize) -> Result<bool> {
-        let blocks = (self.gpu.free()? + self.kv.bytes + extra).saturating_sub(spare) / (self.attentions().len() * POOL * self.kv_row() * 2);
+        let blocks = (self.gpu.free()? + self.c.kv.bytes + extra).saturating_sub(spare) / (self.attentions().len() * POOL * self.kv_row() * 2);
         Ok(blocks >= self.context / POOL)
     }
     /// What has to be done before a pass writes `t` tokens.
     pub fn make_room(&mut self, t: usize) -> Result<()> {
-        let Some(mut far) = self.far.take() else { return Ok(()) };
+        let Some(mut far) = self.c.far.take() else { return Ok(()) };
         let rows: Vec<_> = self.token_rows().chunks(3).map(|r| [r[0].0, r[1].0, r[2].0]).collect();
-        let done = far.before(&self.tokens, t, &rows);
-        self.far = Some(far);
+        let done = far.before(&self.c.tokens, t, &rows);
+        self.c.far = Some(far);
         done
     }
     /// From now on it keeps notes.
@@ -804,77 +836,77 @@ impl<'a> Engine<'a> {
         let row = |i: usize| if i < NOTES - READS.len() { N } else { IXH * IXD };
         let rings = (0..NOTES).map(|i| self.gpu.zeros(HISTORY * row(i) * 4)).collect::<Result<Vec<_>>>()?;
         let scores = READS.iter().map(|_| self.gpu.alloc(WIDE * (self.context / POOL) * 4)).collect::<Result<_>>()?;
-        self.notes = rings.try_into().ok().map(|rings| Notes { rings, scores, scored: Cell::new(false) });
+        self.c.notes = rings.try_into().ok().map(|rings| Notes { rings, scores, scored: Cell::new(false) });
         Ok(())
     }
     /// Notes what a layer reads (`query`: its index queries, once it has made them).
     pub fn note(&self, l: usize, query: bool, from: &Buffer, position: usize, t: usize) -> Result<()> {
-        let Some(notes) = &self.notes else { return Ok(()) };
+        let Some(notes) = &self.c.notes else { return Ok(()) };
         let find = |list: &[usize]| list.iter().position(|i| *i == l);
         let places = if query { [find(&READS).map(Spot::Query), None] } else { [find(&TAPS).map(Spot::Tap), find(&STATES).map(Spot::State)] };
         places.into_iter().flatten().try_for_each(|p| notes.write(p, position, from, t))
     }
     pub fn note_hidden(&self, from: &Buffer, position: usize, t: usize) -> Result<()> {
-        self.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, t))
+        self.c.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, t))
     }
     /// Lists the `keep` best of the first `blocks` index blocks for the last token, in DSpine 2's READS[i].
     /// Then `places` gets where they are on the card, if that is not the same.
     pub fn best_blocks(&self, i: usize, blocks: usize, keep: usize, list: &Buffer, places: &Buffer) -> Result<bool> {
-        let notes = self.notes.as_ref().context("nobody takes notes")?;
+        let notes = self.c.notes.as_ref().context("nobody takes notes")?;
         let stride = self.context / POOL;
         let scores = if notes.scored.get() {
-            notes.scores[i].ptr + ((self.kept - 1) * stride * 4) as u64
+            notes.scores[i].ptr + ((self.c.kept - 1) * stride * 4) as u64
         } else {
-            let Mixer::Attention { pooled, .. } = &self.layers[READS[i]].mixer else { bail!("layer {} is no attention", READS[i]) };
-            let (ring, at, _) = notes.row(Spot::Query(i), self.tokens.len() - 1);
+            let Memory::Attention { pooled, .. } = &self.c.memory[READS[i]] else { bail!("layer {} is no attention", READS[i]) };
+            let (ring, at, _) = notes.row(Spot::Query(i), self.c.tokens.len() - 1);
             self.score_blocks(1, blocks, ring.ptr + at as u64, pooled, false, &self.long.1.scores)?;
             self.long.1.scores.ptr
         };
         ensure!(keep < blocks && list.bytes >= keep * 4, "{keep} of {blocks} blocks");
         self.choose_from(1, blocks * POOL - 1, scores, list, keep)?;
-        let Some(far) = self.far.as_ref().filter(|f| f.full()) else { return Ok(false) };
+        let Some(far) = self.c.far.as_ref().filter(|f| f.full()) else { return Ok(false) };
         far.bring(attention(READS[i]), list, None, keep, places, self.memory(READS[i]))?;
         Ok(true)
     }
     /// Keys and values of an attention layer, or the state and log of a recurrent one.
     pub fn memory(&self, l: usize) -> [&Buffer; 2] {
-        match &self.layers[l].mixer {
-            Mixer::Attention { k, v, .. } => [k, v],
-            Mixer::Recurrent { state, log, .. } => [state, log],
+        match &self.c.memory[l] {
+            Memory::Attention { k, v, .. } => [k, v],
+            Memory::Recurrent { state, log, .. } => [state, log],
         }
     }
 
     /// Says that the buffers now hold what `tokens` left behind.
     pub fn go_to(&mut self, tokens: &[usize], logged: usize) {
-        assert!(self.far.is_none(), "snapshots do not know of the slots yet");
-        self.tokens = tokens.to_vec();
-        self.placed = 0;
-        self.broken = false;
-        self.kept = logged;
-        self.logged = logged;
-        if let Some(notes) = &self.notes {
+        assert!(self.c.far.is_none(), "snapshots do not know of the slots yet");
+        self.c.tokens = tokens.to_vec();
+        self.c.placed = 0;
+        self.c.broken = false;
+        self.c.kept = logged;
+        self.c.logged = logged;
+        if let Some(notes) = &self.c.notes {
             notes.scored.set(false);
         }
     }
 
     /// The same with old keys and values in RAM. See `Far::take_over` for what has to be on the card.
     pub fn take_over(&mut self, tokens: &[usize], logged: usize) -> Result<()> {
-        let mut far = self.far.take();
+        let mut far = self.c.far.take();
         let done = far.as_mut().map_or(Ok(()), |f| f.take_over(tokens));
         if done.is_ok() {
             self.go_to(tokens, logged);
         }
-        self.far = far;
+        self.c.far = far;
         done
     }
 
     /// Of the last pass, only the first `n` tokens stay.
     pub fn keep(&mut self, n: usize) {
-        assert!(n <= self.logged, "only the last short pass can be taken back");
-        self.logged = n;
-        self.tokens.truncate(self.tokens.len() - self.kept + n);
-        self.placed = self.placed.min(self.tokens.len());
-        self.kept = n;
+        assert!(n <= self.c.logged, "only the last short pass can be taken back");
+        self.c.logged = n;
+        self.c.tokens.truncate(self.c.tokens.len() - self.c.kept + n);
+        self.c.placed = self.c.placed.min(self.c.tokens.len());
+        self.c.kept = n;
     }
 
     /// Checks `tokens` that a pass is about to take, and makes `rope` right for them and those before.
@@ -887,15 +919,15 @@ impl<'a> Engine<'a> {
             Ok(out)
         })?;
         tokens.iter().try_for_each(|&t| self.views.check(t))?;
-        let known = self.tokens.len();
-        let at = |i: usize| if i < known { self.tokens[i] } else { tokens[i - known] };
-        let mut before = self.placed.checked_sub(1).map(|i| (at(i), self.places[i]));
+        let known = self.c.tokens.len();
+        let at = |i: usize| if i < known { self.c.tokens[i] } else { tokens[i - known] };
+        let mut before = self.c.placed.checked_sub(1).map(|i| (at(i), self.c.places[i]));
         // rows that change, those next to each other together
         let mut runs: Vec<(usize, Vec<Site>)> = vec![];
-        for i in self.placed..known + tokens.len() {
+        for i in self.c.placed..known + tokens.len() {
             let place = self.views.place(before, at(i))?;
             before = Some((at(i), place));
-            if place != self.places[i] {
+            if place != self.c.places[i] {
                 match runs.last_mut() {
                     Some((first, run)) if *first + run.len() == i => run.push(place),
                     _ => runs.push((i, vec![place])),
@@ -903,19 +935,19 @@ impl<'a> Engine<'a> {
             }
         }
         for (first, run) in runs {
-            self.rope.write(first * NROT * 4, &run.iter().flat_map(|p| turns(*p, self.m.rope_base)).collect::<Vec<f32>>())?;
-            self.places[first..first + run.len()].copy_from_slice(&run);
+            self.c.rope.write(first * NROT * 4, &run.iter().flat_map(|p| turns(*p, self.m.rope_base)).collect::<Vec<f32>>())?;
+            self.c.places[first..first + run.len()].copy_from_slice(&run);
         }
-        self.placed = known + tokens.len();
+        self.c.placed = known + tokens.len();
         Ok(())
     }
     /// Where each of the tokens is.
     pub fn places(&self) -> &[Site] {
-        &self.places[..self.tokens.len()]
+        &self.c.places[..self.c.tokens.len()]
     }
     /// The position of the text that comes next.
     pub fn next_place(&self) -> Result<usize> {
-        let last = self.tokens.len().checked_sub(1).map(|i| (self.tokens[i], self.places[i]));
+        let last = self.c.tokens.len().checked_sub(1).map(|i| (self.c.tokens[i], self.c.places[i]));
         Ok(self.views.place(last, 0)?[0] as usize)
     }
 
@@ -938,7 +970,7 @@ impl<'a> Engine<'a> {
 
     fn mixer(&self, t: usize, l: usize) -> Result<()> {
         let (s, k) = (&self.w, &self.k.of(t));
-        let pos = self.tokens.len() as u64;
+        let pos = self.c.tokens.len() as u64;
         let input = |w: &Dense, rows: usize| {
             let kernel = match w { Dense::Eight(_) => &k.dense_2048, Dense::Six(_) => &k.six_2048 };
             let args = [&pointers(w.slice())[..], &[s.xq.ptr, s.xs.ptr, s.rows.ptr, rows as u64]].concat();
@@ -951,20 +983,20 @@ impl<'a> Engine<'a> {
             // SAFETY: dense.rs's parameters
             unsafe { kernel.launch(if t > MAXT { 80 } else { 160 }, (256, 1), t * NVH * HS * 9 / 8, &args) }
         };
-        match &self.layers[l].mixer {
-            Mixer::Recurrent { input: i, output: o, rest, history, state, log } => {
+        match (&self.layers[l].mixer, &self.c.memory[l]) {
+            (Mixer::Recurrent { input: i, output: o, rest }, Memory::Recurrent { history, state, log }) => {
                 input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
                 let args = [
                     s.rows.ptr, s.x.ptr, gq.ptr, gs.ptr, conv.ptr, a.ptr, dt.ptr, norm.ptr, history.ptr, state.ptr,
-                    s.y.ptr, s.ys.ptr, log.ptr, s.parts.ptr, s.counter.ptr, self.logged as u64, 0, pos,
+                    s.y.ptr, s.ys.ptr, log.ptr, s.parts.ptr, s.counter.ptr, self.c.logged as u64, 0, pos,
                 ];
                 // SAFETY: recurrent.rs's parameters
                 unsafe { k.recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
                 output(o)
             }
-            Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {
-                let chooses = (self.tokens.len() + t) / POOL > self.keep;
+            (Mixer::Attention { input: i, output: o, index, index_long: _, norms }, Memory::Attention { k: keys, v: values, raw, pooled }) => {
+                let chooses = (self.c.tokens.len() + t) / POOL > self.keep;
                 if !chooses {
                     input(i, ATTENTION_ROWS)?;
                 }
@@ -973,17 +1005,17 @@ impl<'a> Engine<'a> {
                 unsafe {
                     k.exact.launch(INDEX_ROWS / 8, (256, 1), t * 256, &[index.ptr, s.x.ptr, s.index.ptr, INDEX_ROWS as u64])?;
                     let mut args =
-                        [&s.rows, &s.index, qn, kn, iqn, ikn, &self.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
+                        [&s.rows, &s.index, qn, kn, iqn, ikn, &self.c.rope, &s.q, keys, values, &s.iq, raw, pooled].map(|b| b.ptr).to_vec();
                     args.push(pos);
                     let home = self.home(attention(l));
                     args.extend(home);
                     let prepare = if chooses { (&self.k.index, IXH + 2) } else { (&self.k.prepare, NQH + NKV + IXH + 2) };
                     prepare.0.launch(t * prepare.1, (256, 1), 32 + HD * 4, &args)?;
-                    let notes = self.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
+                    let notes = self.c.notes.as_ref().and_then(|n| READS.iter().position(|r| *r == l).map(|i| (n, &n.scores[i])));
                     if chooses {
                         // few cores can choose, so the others do the matrix meanwhile
                         let scores = notes.map_or(&self.long.1.scores, |n| n.1);
-                        self.score(t, self.tokens.len(), s.iq.ptr, pooled, false, Some(scores))?;
+                        self.score(t, self.c.tokens.len(), s.iq.ptr, pooled, false, Some(scores))?;
                         self.choose_beside(t, scores.ptr, i)?;
                         self.k.cells.launch(t * (NQH + NKV), (256, 1), 32 + HD * 4, &args)?;
                     }
@@ -992,7 +1024,7 @@ impl<'a> Engine<'a> {
                         notes.scored.set(asked);
                     }
                     let mut list = &self.long.1.list;
-                    if let (true, Some(far)) = (asked, self.far.as_ref().filter(|f| f.full())) {
+                    if let (true, Some(far)) = (asked, self.c.far.as_ref().filter(|f| f.full())) {
                         far.bring(attention(l), list, None, t * self.keep, &far.places, [keys, values])?;
                         list = &far.places;
                     }
@@ -1004,6 +1036,7 @@ impl<'a> Engine<'a> {
                 }
                 output(o)
             }
+            _ => bail!("layer {l} has the memory of another kind"),
         }
     }
 
@@ -1050,7 +1083,7 @@ impl<'a> Engine<'a> {
     }
     /// `choose_from` for a short pass at the end of the tokens, and an attention layer's first matrix.
     fn choose_beside(&self, t: usize, scores: u64, w: &Dense) -> Result<()> {
-        let (s, long, position) = (&self.w, &self.long.1, self.tokens.len());
+        let (s, long, position) = (&self.w, &self.long.1, self.c.tokens.len());
         let parts = self.choosers(t, position, self.keep);
         let to = if parts > 1 { &long.some } else { &long.list };
         let [t64, keep, parts64] = [t, self.keep, parts].map(|n| n as u64);
@@ -1107,7 +1140,7 @@ impl<'a> Engine<'a> {
         // a part of the experts, for each layer
         let experts = |of: &dyn Fn(&Layer) -> usize| self.layers.iter().zip(used).map(|(l, n)| of(l) / NEXP * n).sum();
         let mixers = |recurrent: &dyn Fn(&Mixer) -> usize| self.layers.iter().map(|l| recurrent(&l.mixer)).sum::<usize>();
-        let len = self.tokens.len();
+        let len = self.c.tokens.len();
         match kernel {
             "head" => whole(&self.head.1),
             "dense_2048" => mixers(&|m| match m { Mixer::Recurrent { input: Dense::Eight(b), .. } | Mixer::Attention { input: Dense::Eight(b), .. } => whole(b), _ => 0 }),
@@ -1117,7 +1150,7 @@ impl<'a> Engine<'a> {
             "exact" => self.ngram.input.bytes + mixers(&|m| if let Mixer::Attention { index, .. } = m { index.bytes } else { 0 }),
             // and the streams, which it also writes
             "mix" => (2 * self.layers.len() + 1) * (D * 4 * t * 2) + self.layers.iter().flat_map(|l| &l.mix).chain([&self.head.0]).map(|m| whole(&m.0[..5])).sum::<usize>(),
-            "recurrent" => mixers(&|m| if let Mixer::Recurrent { state, rest, .. } = m { state.bytes + whole(rest) } else { 0 }),
+            "recurrent" => mixers(&|m| if let Mixer::Recurrent { rest, .. } = m { NVH * HS * HS * 4 + whole(rest) } else { 0 }),
             "attention_attend" => mixers(&|m| if let Mixer::Attention { .. } = m { t * len.min(self.keep * POOL) * self.kv_row() * 2 } else { 0 }),
             "choose_score" => mixers(&|m| if let Mixer::Attention { .. } = m { len / POOL * IXD * 2 } else { 0 }),
             "route" => self.layers.iter().map(|l| l.router.bytes + whole(&l.shared_gate_up)).sum(),
@@ -1147,15 +1180,15 @@ impl<'a> Engine<'a> {
     }
 
     fn add_ngram(&self, t: usize) -> Result<()> {
-        let (s, n, pos) = (&self.w, &self.ngram, self.tokens.len() as u64);
+        let (s, n, pos) = (&self.w, &self.ngram, self.c.tokens.len() as u64);
         // SAFETY: the parameters of dense.rs's `exact` and of ngram.rs
         unsafe {
             self.k.of(t).exact.launch(NGRAM_ROWS / 8, (256, 1), t * 256, &[n.input.ptr, s.words.ptr, s.rows.ptr, NGRAM_ROWS as u64])?;
             let [kn, qn, cn] = &n.norms;
-            let mut args = [&s.streams, &s.last, &s.inject, &s.rows, kn, qn, cn, &n.history].map(|b| b.ptr).to_vec();
+            let mut args = [&s.streams, &s.last, &s.inject, &s.rows, kn, qn, cn, &self.c.words].map(|b| b.ptr).to_vec();
             args.push(pos);
             self.k.ngram_gate.launch(t * HC, (1024, 1), 512, &args)?;
-            self.k.ngram_conv.launch(t * 32, (256, 1), 0, &[s.streams.ptr, n.history.ptr, n.conv.ptr, pos])
+            self.k.ngram_conv.launch(t * 32, (256, 1), 0, &[s.streams.ptr, self.c.words.ptr, n.conv.ptr, pos])
         }
     }
 
@@ -1164,18 +1197,18 @@ impl<'a> Engine<'a> {
     pub fn forward(&mut self, tokens: &[usize], rows: usize, inputs: Option<&[Vec<f32>]>, mut tap: Option<Tap>) -> Result<()> {
         let t = tokens.len();
         ensure!(fit(t) == t && (1..=t).contains(&rows), "{t} tokens in one pass");
-        ensure!(self.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
-        ensure!(!self.broken, "the last pass failed: start over, or go back to a snapshot");
+        ensure!(self.c.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
+        ensure!(!self.c.broken, "the last pass failed: start over, or go back to a snapshot");
         self.settle(tokens)?;
         let (mut streams, mut words) = (vec![], vec![]);
         // all that an n-gram needs
-        let mut all = self.tokens[self.tokens.len().saturating_sub(NGRAM)..].to_vec();
+        let mut all = self.c.tokens[self.c.tokens.len().saturating_sub(NGRAM)..].to_vec();
         let mut row = vec![0.0; N];
         for &token in tokens {
             self.views.embed(self.m, self.m.gguf.tensor("token_embd.weight")?, token, &mut row);
             (0..HC).for_each(|_| streams.extend_from_slice(&row));
         }
-        self.broken = true;
+        self.c.broken = true;
         self.w.streams.write(0, &streams)?;
         self.make_room(t)?;
 
@@ -1211,9 +1244,9 @@ impl<'a> Engine<'a> {
             let (Mixer::Recurrent { input, .. } | Mixer::Attention { input, .. }) = &layer.mixer;
             self.mix(t, &layer.mix[0], fresh, input.first_two())?;
             see(&mut tap, "mixer_in", l, &self.w.x, N)?;
-            self.note(l, false, &self.w.x, self.tokens.len(), t)?;
+            self.note(l, false, &self.w.x, self.c.tokens.len(), t)?;
             self.mixer(t, l)?;
-            self.note(l, true, &self.w.iq, self.tokens.len(), t)?;
+            self.note(l, true, &self.w.iq, self.c.tokens.len(), t)?;
             see(&mut tap, "mixer_out", l, &self.w.last, N)?;
             self.mix(t, &layer.mix[1], false, [&layer.router, &layer.shared_gate_up[0]])?;
             see(&mut tap, "ffn_in", l, &self.w.x, N)?;
@@ -1231,17 +1264,17 @@ impl<'a> Engine<'a> {
             fresh = true;
         }
         self.mix(t, &self.head.0, fresh, self.head.1.each_ref())?;
-        self.note_hidden(&self.w.x, self.tokens.len(), t)?;
+        self.note_hidden(&self.w.x, self.c.tokens.len(), t)?;
         see(&mut tap, "final", self.layers.len(), &self.w.x, N)?;
         let at = |b: &Buffer, n: usize| b.ptr + ((t - rows) * n) as u64;
         // SAFETY: both hold `rows` rows from there on
         unsafe { self.head([at(&self.w.xq, N), at(&self.w.xs, N / 8)], rows)? };
         self.gpu.sync()?;
         ensure!(self.w.counter.read_f32(2)?[1].to_bits() == 0, "the blocks of a kernel gave up waiting for each other");
-        self.tokens.extend(tokens);
-        self.broken = false;
-        self.kept = t;
-        self.logged = t;
+        self.c.tokens.extend(tokens);
+        self.c.broken = false;
+        self.c.kept = t;
+        self.c.logged = t;
         Ok(())
     }
 
