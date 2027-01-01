@@ -211,7 +211,6 @@ pub unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u
             v[i] = read_shared_l2(logits.add(i * 32 + lane));
             i += 1;
         }
-        const { assert!(EXPERTS / 32 == 8) };
         let (mut most, mut sum, mut mine, mut k) = (0.0, 0.0, 0.0, 0);
         let picks = times(TOPK);
         let best = |(va, ia): (f32, u32), (vb, ib): (f32, u32)| {
@@ -219,11 +218,22 @@ pub unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u
             (if b { vb } else { va }, if b { ib } else { ia })
         };
         while k < picks {
-            let leaf = |i: usize| (v[i], (i * 32 + lane) as u32);
-            let (mut top, mut id) = best(
-                best(best(leaf(0), leaf(1)), best(leaf(2), leaf(3))),
-                best(best(leaf(4), leaf(5)), best(leaf(6), leaf(7))),
-            );
+            // two and two, then the winners: of equal ones the first stays
+            let (mut tree, mut i) = ([(0.0, 0); EXPERTS / 32], 0);
+            while i < EXPERTS / 32 {
+                tree[i] = (v[i], (i * 32 + lane) as u32);
+                i += 1;
+            }
+            let mut apart = 1;
+            while apart < EXPERTS / 32 {
+                let mut i = 0;
+                while i + apart < EXPERTS / 32 {
+                    tree[i] = best(tree[i], tree[i + apart]);
+                    i += 2 * apart;
+                }
+                apart *= 2;
+            }
+            let (mut top, mut id) = tree[0];
             let mut o = 16;
             while o > 0 {
                 let (v, i) = (value_from_lane(top, o), index_from_lane(id, o));
@@ -232,6 +242,8 @@ pub unsafe fn pick(logits: *const f32, weight: *mut f32, found: impl Fn(usize, u
                 id = if better { i } else { id };
                 o /= 2;
             }
+            // no expert where the numbers are none: long passes stop there, and do not go on with nonsense
+            id = if top > f32::NEG_INFINITY { id } else { EXPERTS as u32 };
             let mut i = 0;
             while i < EXPERTS / 32 {
                 v[i] = if id == (i * 32 + lane) as u32 { f32::NEG_INFINITY } else { v[i] };
