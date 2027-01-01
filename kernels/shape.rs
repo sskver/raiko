@@ -72,6 +72,10 @@ pub const PLAN: usize = 4;
 pub const ROUTE_BLOCKS: usize = NEXP / 8 + 1 + FF / 8;
 /// DSpine 2: the tokens it drafts, those its bridges choose from, and how many of them count.
 pub const SPINE_ROWS: usize = 7;
+/// The tokens the drafter may choose: the first ones, and the last, which are the special ones. Common ones have low numbers: in 15 steps
+/// of an agent 0.05% were neither among these nor earlier in the text.
+pub const SPINE_WORDS: usize = 96 * 1024;
+pub const SPINE_SPECIAL: usize = 320;
 /// Values that share a weight of its small convolutions, and how many such groups there are.
 pub const SPINE_GROUP: usize = 16;
 pub const SPINE_GROUPS: usize = N / SPINE_GROUP;

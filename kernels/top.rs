@@ -1,7 +1,7 @@
 //! The largest logits. A lane looks at 64 values of a row and gives its two largest and the third's size. The host picks
 //! among those pairs, and knows that nothing is missing when its smallest pick is no smaller than every third.
 
-use crate::shape::{CANDIDATES, LANES, N, VOCAB};
+use crate::shape::{CANDIDATES, LANES, N, SPINE_SPECIAL as SPECIAL, SPINE_WORDS as WORDS, VOCAB};
 use crate::volta::*;
 
 /// out: [T][5][LANES], the values and indices of the first and the second, then the third value.
@@ -34,6 +34,44 @@ pub unsafe extern "ptx-kernel" fn top(logits: *const f32, out: *mut f32) {
             }
             e += 4 * LANES;
         }
+        let out = out.add(k * 5 * LANES + at);
+        store_if(true, out, a);
+        store_if(true, out.add(LANES), f32::from_bits(ia));
+        store_if(true, out.add(2 * LANES), b);
+        store_if(true, out.add(3 * LANES), f32::from_bits(ib));
+        store_if(true, out.add(4 * LANES), c);
+    }
+}
+
+/// The same of only the first SPINE_WORDS tokens and the last SPINE_SPECIAL, whose logits are apart.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn top_words(words: *const f32, special: *const f32, out: *mut f32) {
+    unsafe {
+        let (k, at) = (block() / (LANES / 256), block() % (LANES / 256) * 256 + thread());
+        let (row, last) = (words.add(k * WORDS), special.add(k * SPECIAL));
+        let (mut a, mut b, mut c) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let (mut ia, mut ib) = (0u32, 0u32);
+        let mut see = |x: f32, ix: u32| {
+            let (first, second) = (x > a, x > b);
+            c = if second { b } else { larger(c, x) };
+            (b, ib) = if first { (a, ia) } else if second { (x, ix) } else { (b, ib) };
+            (a, ia) = if first { (x, ix) } else { (a, ia) };
+        };
+        const { assert!(WORDS.is_multiple_of(4 * LANES) && (VOCAB - SPECIAL) / LANES == (VOCAB - 1) / LANES) };
+        let mut e = at;
+        while e < WORDS {
+            let v = [load_f32(row.add(e)), load_f32(row.add(e + LANES)), load_f32(row.add(e + 2 * LANES)), load_f32(row.add(e + 3 * LANES))];
+            let mut i = 0;
+            while i < 4 {
+                see(v[i], (e + i * LANES) as u32);
+                i += 1;
+            }
+            e += 4 * LANES;
+        }
+        let i = at.wrapping_sub((VOCAB - SPECIAL) % LANES);
+        let live = i < SPECIAL;
+        let v = load_f32(last.add(if live { i } else { 0 }));
+        see(if live { v } else { f32::NEG_INFINITY }, (VOCAB - SPECIAL + if live { i } else { 0 }) as u32);
         let out = out.add(k * 5 * LANES + at);
         store_if(true, out, a);
         store_if(true, out.add(LANES), f32::from_bits(ia));

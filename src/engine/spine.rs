@@ -231,7 +231,7 @@ impl<'a> Spine<'a> {
             "spine_next", "spine_gate_q", "spine_round", "spine_seen", "spine_look", "spine_look_8", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q", "spine_norm_q_2",
             "dense_512_3", "dense_512_4", "dense_512_5", "dense1_2048_3", "dense1_2048_4", "dense1_2048_5", "dense_2048_3", "dense_2048_4", "dense_2048_5", "dense_2048_8", "dense_4096_4", "dense_4096_5", "dense_6144_4", "dense_6144_5", "recurrent_4", "recurrent_5",
             "coarse_2048_3", "coarse_2048_4", "coarse_2048_5", "coarse_2048_8", "coarse_4096_4", "coarse_4096_5", "coarse_6144_4", "coarse_6144_5",
-            "dense_512_6", "dense_512_7", "dense1_2048_6", "dense1_2048_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
+            "dense_512_6", "dense_512_7", "dense1_2048_6", "dense1_2048_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top_words", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
         }
@@ -370,7 +370,7 @@ impl<'a> Spine<'a> {
             tail_norms: [vector("tail_corrector.h_norm.weight")?, vector("tail_corrector.embed_norm.weight")?],
             embed,
             head: head.into(),
-            logits: gpu.alloc(2 * ROWS * VOCAB * 4)?,
+            logits: gpu.alloc(2 * ROWS * SPINE_WORDS * 4)?,
             kept: gpu.upload(KEPT.as_flattened())?,
             b: BUFFERS.iter().map(|n| Ok((*n, gpu.zeros(ROOM * 4)?))).collect::<Result<_>>()?,
             own: [Own::new(gpu)?, Own::new(gpu)?],
@@ -719,8 +719,13 @@ impl<'a> Spine<'a> {
         look(&mut tap, "h_raw", "x", all)?;
 
         // the head, and the tokens that can come at each place
-        self.run(&format!("coarse_2048_{rows}"), 640, 256, all * 9 / 8, &[self.head[0].ptr, self.head[1].ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
-        self.run("top", rows * LANES / 256, 256, 0, &[self.logits.ptr, b("t1")])?;
+        let choose = |blocks: usize, from: usize, tokens: usize, to: u64| {
+            let w = [self.head[0].ptr + (from * N / 2) as u64, self.head[1].ptr + (from * N / 16) as u64];
+            self.run(&format!("coarse_2048_{rows}"), blocks, 256, all * 9 / 8, &[w[0], w[1], x[0], x[1], to, tokens as u64])
+        };
+        choose(640, 0, SPINE_WORDS, self.logits.ptr)?;
+        choose(20, VOCAB - SPINE_SPECIAL, SPINE_SPECIAL, b("t2"))?;
+        self.run("top_words", rows * LANES / 256, 256, 0, &[self.logits.ptr, b("t2"), b("t1")])?;
         self.run("spine_sift", rows, 256, 128, &[b("t1"), b("tokens"), b("t2")])?;
 
         // the last part: a token depends on the one before
