@@ -553,7 +553,8 @@ fn few(gpu: &Gpu) -> Result<()> {
         ("experts 512 -> 2048", 6, 512, 2048, 256, &[1, 8, 17, 32]),
         ("router 2048 -> 384", 16, 2048, 384, 1, &[128, 256, 512, 1536]),
         ("n-gram 2048 -> 10240", 16, 2048, 10240, 1, &[128, 256]),
-        ("mix down 8192 -> 256", 8, 8192, 256, 1, &[128, 256, 512, 1536, 7680]),
+        ("mix down 8192 -> 256", 8, 8192, 256, 1, &[48, 95, 128, 192, 256, 295, 384, 512, 768, 1536, 7680]),
+        ("recurrent gates 2048 -> 128", 8, 2048, 128, 1, &[48, 95, 128, 256, 295, 512, 1024]),
         ("mixer in 2048 -> 12288", 8, 2048, 12288, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512]),
         ("mixer in 2048 -> 12288 (6 bits)", 60, 2048, 12288, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512]),
         ("mixer out 4096 -> 2048", 8, 4096, 2048, 1, &[1, 8, 21, 28, 53, 60, 128, 200, 256, 512, 1536]),
@@ -575,6 +576,8 @@ fn few(gpu: &Gpu) -> Result<()> {
             let shared = |tokens: usize| 2 * (tokens + 128) * 144;
             if matrices == 1 {
                 all.extend([16, 32].map(|n| (format!("few_{tag}_{n}"), n, 256, shared(n))));
+                let halves: &[usize] = if bits == 8 { &[16, 32] } else { &[16] };
+                all.extend(halves.iter().map(|&n| (format!("few_{tag}_{n}_half"), n, 256, 2 * (n + 64) * 144)));
             } else if tokens <= 32 {
                 all.push((format!("few_{tag}_long"), 32, 384, shared(32)));
                 all.push((format!("few_{tag}"), 32, 256, shared(32)));
@@ -583,7 +586,7 @@ fn few(gpu: &Gpu) -> Result<()> {
                 let tasks: Vec<u32> = (0..matrices)
                     .flat_map(|e| (0..tokens).step_by(step).flat_map(move |f| [e as u32, (e * tokens + f) as u32, (tokens - f).min(step) as u32]))
                     .collect();
-                let blocks = tasks.len() / 3 * rows / 128;
+                let blocks = tasks.len() / 3 * rows / if name.ends_with("_half") { 64 } else { 128 };
                 let tasks = gpu.upload(&tasks)?;
                 let kernel = module.kernel(&name)?;
                 // any bits are Q8 weights, but not all are good f16

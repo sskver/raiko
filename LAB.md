@@ -278,6 +278,16 @@ few.rs takes 16 or 32 tokens a block, loads only inputs that are there, and more
 
 A long pass is worth it from 48 tokens on, before from 104. Prompts in between are cut into other passes than before, so their last bits differ.
 
+**Blocks of 64 rows** in place of 128, for narrow matrices that have fewer blocks than there are cores. Same bits. It helps less than the
+idle cores promise: a block walks all 8,192 columns of the down matrix, however few rows it has. With more than 80 blocks it is slower.
+
+| after a tool call (`raiko first`), ms until the first token | 100 tokens | 200 | 300 |
+|---|---|---|---|
+| 128 rows | 93.8 | 123.1 | 139.3 |
+| 64 rows | **92.4** | **121.3** | **138.2** |
+
+Some 15 ms of each are the pass for the last 5 tokens, with the snapshot before it.
+
 ## Long contexts: the search, int8, a million tokens
 
 **The search through the index was slow, not RAM** (`raiko lab -k choose`). At 504K tokens it took some 28 ms of a pass of 5 tokens.

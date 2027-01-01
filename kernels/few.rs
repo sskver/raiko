@@ -4,14 +4,13 @@
 
 use core::arch::asm;
 
-use crate::shape::{TILE_GAIN as GAIN, TILE_PITCH as PITCH, TILE_ROWS as ROWS, TILE_VALUES as K};
+use crate::shape::{TILE_GAIN as GAIN, TILE_PITCH as PITCH, TILE_VALUES as K};
 use crate::tensor::*;
 use crate::tile::*;
 use crate::volta::*;
 
 const USERS: usize = 128; // threads that multiply
 const MAKERS: usize = 128; // and those of a group that load
-const BP: usize = 2; // pieces of 16 rows for each of the 4 warps
 
 /// Named barriers for the threads of a group of loaders and those that multiply.
 #[inline(always)]
@@ -23,16 +22,21 @@ fn arrive(id: usize) {
     unsafe { asm!("bar.arrive {}, {};", in(reg32) id as u32, in(reg32) (USERS + MAKERS) as u32, options(nostack)) }
 }
 
-/// The parameters are tile.rs's. A task has at most AP * 16 tokens. Threads: 128 + 128 for each of the GROUPS; one group has
+/// The parameters are tile.rs's. A block has BP * 64 of a matrix's rows, BP pieces of 16 for each of the 4 warps that multiply, and UNITS
+/// halves of a row for each thread that loads: BP * 128 / MAKERS. A task has at most AP * 16 tokens. Threads: 128 + 128 for each of the GROUPS; one group has
 /// two parts of shared memory, else each has its own.
 #[inline(always)]
-unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLOTS: usize, const INPUTS: usize, const COPIES: usize>(
+unsafe fn few<
+    const BITS: usize, const AP: usize, const BP: usize, const UNITS: usize, const GROUPS: usize, const SLOTS: usize, const INPUTS: usize, const COPIES: usize,
+>(
     w: Matrices, width: usize, rows: usize, tasks: *const u32, index: *const u32, x: *const u32, x_width: usize, y: *mut f32,
 ) {
     unsafe {
+        const { assert!(UNITS * MAKERS == BP * 128) };
+        let rows_here = BP * 64;
         let (t, sm) = (thread(), shared());
-        let size = INPUTS + ROWS * PITCH;
-        let parts = rows / ROWS;
+        let size = INPUTS + rows_here * PITCH;
+        let parts = rows / rows_here;
         core::hint::assert_unchecked(parts > 0);
         let (task, part) = (tasks.add(block() / parts * 3), block() % parts);
         let (matrix, first, count) = (load_u32(task) as usize, load_u32(task.add(1)) as usize, load_u32(task.add(2)) as usize);
@@ -40,10 +44,9 @@ unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLO
 
         if hidden(t) >= USERS {
             let (m, own) = ((t - USERS) % MAKERS, (t - USERS) / MAKERS);
-            const UNITS: usize = ROWS * 2 / MAKERS;
             let group = |u: usize| {
                 let unit = m + u * MAKERS;
-                ((matrix * rows + part * ROWS + unit / 2) * width / 32 + unit % 2, unit / 2 * PITCH + unit % 2 * 64)
+                ((matrix * rows + part * rows_here + unit / 2) * width / 32 + unit % 2, unit / 2 * PITCH + unit % 2 * 64)
             };
             // Wrap `copy` into `INPUTS` (`AP == 1` has room for 16 tokens = 64 copies while `MAKERS` is 128)
             // and point spare copies at row 0 so loads and stores need no `if` around barriers.
@@ -195,7 +198,7 @@ unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLO
                         let row = i * 16 + e / 4;
                         let v = get4_f32(own + e / 4 * 80 + e % 4 * 16);
                         if row < count {
-                            store4(y.add((first + row) * rows + part * ROWS + part_rows + c * 16 + e % 4 * 4), v.map(|v| v * (1.0 / GAIN)));
+                            store4(y.add((first + row) * rows + part * rows_here + part_rows + c * 16 + e % 4 * 4), v.map(|v| v * (1.0 / GAIN)));
                         }
                         h += 1;
                     }
@@ -209,14 +212,14 @@ unsafe fn few<const BITS: usize, const AP: usize, const GROUPS: usize, const SLO
 }
 
 macro_rules! few {
-    ($($name:ident: $bits:literal, $a:literal, $groups:literal, $slots:literal;)*) => {$(
+    ($($name:ident: $bits:literal, $a:literal, $b:literal, $groups:literal, $slots:literal;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "ptx-kernel" fn $name(
             low: *const u32, high: *const u32, scale: *const u16, top: *const u32, width: u32, rows: u32,
             tasks: *const u32, index: *const u32, x: *const u32, x_width: u32, y: *mut f32,
         ) {
             unsafe {
-                few::<$bits, $a, $groups, $slots, { $a * 16 * PITCH }, { ($a as usize * 64).div_ceil(MAKERS) }>(
+                few::<$bits, $a, $b, $b, $groups, $slots, { $a * 16 * PITCH }, { ($a as usize * 64).div_ceil(MAKERS) }>(
                     Matrices { low, high, scale, top }, width as usize, rows as usize, tasks, index, x, x_width as usize, y)
             }
         }
@@ -224,19 +227,24 @@ macro_rules! few {
 }
 // experts, by the bits of their weights: `gate` and `up` have long rows, and there a second group of loaders helps
 few! {
-    few_4_long: 4, 2, 2, 2;
-    few_5_long: 5, 2, 2, 2;
-    few_6_long: 6, 2, 2, 2;
-    few_4: 4, 2, 1, 2;
-    few_5: 5, 2, 1, 2;
-    few_6: 6, 2, 1, 2;
-    few_14_long: 14, 2, 2, 2;
-    few_14: 14, 2, 1, 2;
+    few_4_long: 4, 2, 2, 2, 2;
+    few_5_long: 5, 2, 2, 2, 2;
+    few_6_long: 6, 2, 2, 2, 2;
+    few_4: 4, 2, 2, 1, 2;
+    few_5: 5, 2, 2, 1, 2;
+    few_6: 6, 2, 2, 1, 2;
+    few_14_long: 14, 2, 2, 2, 2;
+    few_14: 14, 2, 2, 1, 2;
     // dense matrices, 16 or 32 tokens at a time
-    few_8_16: 8, 1, 1, 2;
-    few_8_32: 8, 2, 1, 2;
-    few_16_16: 16, 1, 1, 2;
-    few_16_32: 16, 2, 1, 2;
-    few_six_16: 60, 1, 1, 2;
-    few_six_32: 60, 2, 1, 2;
+    few_8_16: 8, 1, 2, 1, 2;
+    few_8_32: 8, 2, 2, 1, 2;
+    few_16_16: 16, 1, 2, 1, 2;
+    few_16_32: 16, 2, 2, 1, 2;
+    few_six_16: 60, 1, 2, 1, 2;
+    few_six_32: 60, 2, 2, 1, 2;
+    // half as many rows a block, for narrow matrices that have fewer blocks than the GPU has cores
+    few_8_16_half: 8, 1, 1, 1, 2;
+    few_8_32_half: 8, 2, 1, 1, 2;
+    few_16_16_half: 16, 1, 1, 1, 2;
+    few_six_16_half: 60, 1, 1, 1, 2;
 }

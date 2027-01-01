@@ -37,6 +37,8 @@ pub struct Kernels {
     few: [[Kernel; 4]; 2],
     /// dense matrices for FEW and FEW / 2 tokens a block: Q8, f16, then 6-bit mixers
     thin: [[Kernel; 2]; 3],
+    /// those for FEW / 2 tokens with half the rows a block
+    half: [Kernel; 3],
     start: Kernel,
     streams: Kernel,
     low: Kernel,
@@ -111,6 +113,7 @@ impl Kernels {
             tile: [tiles.kernel("tile_4")?, tiles.kernel("tile_5")?, tiles.kernel("tile_6")?, tiles.kernel("tile_8")?, tiles.kernel("tile_16")?, tiles.kernel("tile_8_half")?, tiles.kernel("tile_six")?, tiles.kernel("tile_14")?],
             few: [[tiles.kernel("few_4_long")?, tiles.kernel("few_5_long")?, tiles.kernel("few_6_long")?, tiles.kernel("few_14_long")?], [tiles.kernel("few_4")?, tiles.kernel("few_5")?, tiles.kernel("few_6")?, tiles.kernel("few_14")?]],
             thin: [[tiles.kernel("few_8_32")?, tiles.kernel("few_8_16")?], [tiles.kernel("few_16_32")?, tiles.kernel("few_16_16")?], [tiles.kernel("few_six_32")?, tiles.kernel("few_six_16")?]],
+            half: [tiles.kernel("few_8_16_half")?, tiles.kernel("few_16_16_half")?, tiles.kernel("few_six_16_half")?],
             start: k("read_start")?,
             streams: k("read_streams")?,
             low: k("read_low")?,
@@ -201,6 +204,11 @@ fn best_cut(t: usize, rows: usize) -> usize {
     if whole <= few.min(fewer) { 0 } else if few <= fewer { 1 } else { 2 }
 }
 
+/// Are blocks of half as many rows sooner done? As long as each has a core of its own (`raiko lab -k few`).
+fn halved(t: usize, rows: usize, cut: usize) -> bool {
+    cut == 2 && t.div_ceil(FEW / 2) * rows / (TILE_ROWS / 2) <= 80
+}
+
 /// Sorts picks by expert. Gives each sorted pick's token; the tasks, and how many of them, the first, are for
 /// kernels/few.rs; and for each token its rows in that order, with their ranks, the shared expert's last.
 fn group(ids: &[u32]) -> (Vec<u32>, Vec<[u32; 3]>, usize, Vec<u32>) {
@@ -247,17 +255,19 @@ impl Engine<'_> {
     fn tile(&self, w: [&Buffer; 2], bits: usize, width: usize, rows: usize, t: usize, x: u64, y: u64) -> Result<()> {
         let (k, s) = &self.long;
         let cut = if bits == Q8_TO_HALF { 0 } else { best_cut(t, rows) };
+        let half = halved(t, rows, cut);
         let (kernel, most) = match (cut, bits) {
             (0, 8) => (&k.tile[3], TILE),
             (0, 16) => (&k.tile[4], TILE),
             (0, _) => (&k.tile[5], TILE),
+            (_, bits) if half => (&k.half[(bits == 16) as usize], FEW / 2),
             (cut, bits) => (&k.thin[(bits == 16) as usize][cut - 1], FEW / cut),
         };
         let before: usize = [TILE, FEW][..cut].iter().map(|&most| t.div_ceil(most)).sum();
         let args = [w[0].ptr, 0, w[1].ptr, 0, width as u64, rows as u64, s.all.ptr + (before * 12) as u64, s.order.ptr, x, width as u64, y];
         let (threads, shared) = if cut == 0 { (384, TILE_SHARED) } else { (256, few_shared(most)) };
         // SAFETY: the parameters of tile.rs and few.rs
-        unsafe { kernel.launch(t.div_ceil(most) * rows / TILE_ROWS, (threads, 1), shared, &args) }
+        unsafe { kernel.launch(t.div_ceil(most) * rows / if half { TILE_ROWS / 2 } else { TILE_ROWS }, (threads, 1), shared, &args) }
     }
     /// The same through a Q8 matrix.
     fn dense(&self, w: &[Buffer; 2], width: usize, rows: usize, t: usize, x: &Buffer, y: &Buffer) -> Result<()> {
@@ -270,15 +280,17 @@ impl Engine<'_> {
             Dense::Six(w) => {
                 let (k, s) = &self.long;
                 let cut = best_cut(t, rows);
+                let half = halved(t, rows, cut);
                 let (kernel, most) = match cut {
                     0 => (&k.tile[6], TILE),
+                    _ if half => (&k.half[2], FEW / 2),
                     _ => (&k.thin[2][cut - 1], FEW / cut),
                 };
                 let before: usize = [TILE, FEW][..cut].iter().map(|&most| t.div_ceil(most)).sum();
                 let args = [w[0].ptr, w[1].ptr, w[2].ptr, 0, width as u64, rows as u64, s.all.ptr + (before * 12) as u64, s.order.ptr, x.ptr, width as u64, y.ptr];
                 let (threads, shared) = if cut == 0 { (384, TILE_SHARED) } else { (256, few_shared(most)) };
                 // SAFETY: the parameters of tile.rs and few.rs
-                unsafe { kernel.launch(t.div_ceil(most) * rows / TILE_ROWS, (threads, 1), shared, &args) }
+                unsafe { kernel.launch(t.div_ceil(most) * rows / if half { TILE_ROWS / 2 } else { TILE_ROWS }, (threads, 1), shared, &args) }
             }
         }
     }
