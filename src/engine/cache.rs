@@ -165,6 +165,7 @@ impl<M: Memory> Shelf<M> {
         self.release(old);
         // blocks that were finished before the ways part. The last one's rows may be the other conversation's
         let Some((chunk, known)) = self.part(first, known / POOL * POOL)? else {
+            self.own = self.own.min(i * CHUNK);
             return Ok(None);
         };
         self.own = self.own.min(i * CHUNK + known);
@@ -262,6 +263,10 @@ impl<M: Memory> Shelf<M> {
         std::mem::swap(&mut self.live, &mut self.aside.0);
         std::mem::swap(&mut self.own, &mut self.aside.1);
     }
+    /// Chunks that only the GPU's other conversation is sure to keep.
+    fn held(&self) -> usize {
+        self.aside.0.iter().filter(|a| !self.live.iter().any(|l| Rc::ptr_eq(a, l))).count()
+    }
     /// The GPU has no other conversation any more.
     fn join(&mut self) {
         let old = std::mem::take(&mut self.aside).0;
@@ -307,6 +312,10 @@ impl Cache {
     pub fn taken(&self) -> usize {
         self.shelf.borrow().taken
     }
+    /// For checks: tokens of the shortest snapshot.
+    pub fn shortest(&self) -> Option<usize> {
+        self.shelf.borrow().snapshots.iter().map(|s| s.len).min()
+    }
     /// For checks: leaves only the conversation on the GPU, and writes over all other memory.
     pub fn spoil(&mut self) -> Result<()> {
         self.shelf.borrow_mut().spoil()
@@ -323,12 +332,16 @@ impl Cache {
         let shelf = self.shelf(e);
         let mut shelf = shelf.borrow_mut();
         let len = e.c.tokens.len();
+        if len == 0 {
+            // that would fit every prompt
+            return Ok(());
+        }
         if shelf.has(&e.c.tokens, minor) {
             return Ok(());
         }
         let parts = e.state(len, e.c.logged);
         let state_size = parts.iter().map(|p| p.bytes).sum();
-        if len.div_ceil(CHUNK) * shelf.size() + state_size > shelf.limit {
+        if (len.div_ceil(CHUNK) + shelf.held()) * shelf.size() + state_size > shelf.limit {
             // it would push out all others and still not fit
             return Ok(());
         }
@@ -378,9 +391,12 @@ impl Cache {
     /// Gives the whole card to the conversation that is written. The other one can still come back from RAM.
     pub fn join(&mut self, e: &mut Engine) -> Result<()> {
         if e.other.as_ref().is_some_and(|o| !o.broken && !o.tokens.is_empty()) {
+            // no pass in between: the places are still those of this conversation, and a draft may come next
+            let placed = e.placed;
             self.swap(e)?;
             self.save(e, false)?;
             self.swap(e)?;
+            e.placed = placed;
         }
         e.join()?;
         self.shelf.borrow_mut().join();
@@ -393,6 +409,10 @@ impl Cache {
     /// Of the conversations on the GPU, takes the one that `prompt` goes on with. If there is none, makes room beside the last one,
     /// or in place of the one that has waited longer.
     fn choose(&mut self, e: &mut Engine, prompt: &[usize]) -> Result<()> {
+        if e.other.is_none() {
+            // somebody may have made the engine forget a conversation without telling the cache
+            self.shelf.borrow_mut().join();
+        }
         // most prompts of a client start alike, so that alone says nothing
         let goes_on = |c: &Conversation| {
             let same = common(&c.tokens, prompt);
@@ -408,10 +428,7 @@ impl Cache {
                     self.save(e, false)?;
                 }
             } else if self.two && e.split(prompt.len() + WIDE)? {
-                let mut shelf = self.shelf.borrow_mut();
-                // somebody may have made the engine forget a conversation without telling the cache
-                shelf.join();
-                shelf.swap();
+                self.shelf.borrow_mut().swap();
             }
         }
         if prompt.len() + WIDE > e.most() { self.join(e) } else { Ok(()) }
@@ -449,6 +466,8 @@ impl Cache {
         };
         // if this fails halfway, what the GPU has is neither the old conversation nor the new one
         e.c.broken = true;
+        let own = std::mem::take(&mut shelf.own);
+        let s = &shelf.snapshots[best];
         let mut at = 0;
         for (n, (buffer, row, shared)) in e.token_rows().into_iter().enumerate() {
             for (chunk, from, to, count) in runs(e, n, shared, if shared == 1 { blocks.clone() } else { same..end }) {
@@ -462,9 +481,13 @@ impl Cache {
             at += p.bytes;
         }
         let (len, logged) = (s.len, s.logged);
+        shelf.own = own;
         drop(shelf);
-        e.take_over(&prompt[..len], logged)?;
-        Ok(len)
+        let done = e.take_over(&prompt[..len], logged);
+        if done.is_err() {
+            self.shelf.borrow_mut().own = 0;
+        }
+        done.map(|_| len)
     }
 }
 

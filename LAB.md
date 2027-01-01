@@ -1212,6 +1212,10 @@ states and index lie in between. One alone loses nothing. Two whole sets of buff
 - It crashed when a long prompt of odd length came after two short conversations. Long passes read tokens in pairs, and the last one's
   partner has a cell that nobody wrote: it counts 0 times, but 0 times what is no number is no number. Where the other conversation's
   states had been there are zeros now. `raiko hot` had only even lengths and saw nothing; the race did.
+- neon read the code and found six more bugs that no test had seen. The worst was older: a long pass gave up slots before it looked at its
+  tokens. If it then refused them (a broken image), a conversation longer than the slots went on with 3.2 million wrong values and no
+  error. And a request that was cancelled before its first pass left a snapshot of nothing, which fits every prompt. `raiko hot` now
+  cancels, fails and refuses between turns, and was seen to fail with each of these two bugs put back.
 - `Engine::reset` forgot only one of the two at first. `raiko test` saw it, the server never would have.
 
 ## Images

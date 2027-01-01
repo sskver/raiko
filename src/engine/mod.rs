@@ -971,6 +971,7 @@ impl<'a> Engine<'a> {
     }
     /// The position of the text that comes next.
     pub fn next_place(&self) -> Result<usize> {
+        ensure!(self.placed >= self.c.tokens.len(), "places are only known after a pass");
         let last = self.c.tokens.len().checked_sub(1).map(|i| (self.c.tokens[i], self.places[i]));
         Ok(self.views.place(last, 0)?[0] as usize)
     }

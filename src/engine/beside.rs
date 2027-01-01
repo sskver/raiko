@@ -17,6 +17,11 @@ pub const TAIL: usize = 9;
 /// Where a piece of memory may start.
 const ALIGN: usize = 256;
 
+/// Tokens for which a conversation of `h` blocks has room: the last token of an odd pass also has the cells of the next block read.
+fn room(h: usize) -> usize {
+    (h - 1) * POOL
+}
+
 /// Finds a place in the `free` ranges (start, bytes) for each piece, the largest first. None if they do not fit.
 fn cut(pieces: &[usize], free: &[(usize, usize)]) -> Option<Vec<usize>> {
     let mut free: Vec<_> = free.iter().map(|(at, bytes)| (at.next_multiple_of(ALIGN), at + bytes)).collect();
@@ -66,14 +71,14 @@ impl Engine<'_> {
 
     /// Tokens that each of two conversations would have room for.
     pub fn beside(&self) -> Option<usize> {
-        self.halves().map(|h| h.0 * POOL)
+        self.halves().map(|h| room(h.0))
     }
 
     /// Puts the conversation aside and begins an empty one of up to `most` tokens beside it. Says no if there is no room for both.
     pub fn split(&mut self, most: usize) -> Result<bool> {
         ensure!(self.other.is_none() && !self.c.broken, "no conversation to put aside");
         let Some((h, at)) = self.halves() else { return Ok(false) };
-        if self.c.tokens.len().max(most) > h * POOL || self.c.far.as_ref().is_some_and(|f| f.full()) {
+        if self.c.tokens.len().max(most) > room(h) || self.c.far.as_ref().is_some_and(|f| f.full()) {
             return Ok(false);
         }
         let mut at = at.into_iter().zip(self.pieces(h));
@@ -102,7 +107,7 @@ impl Engine<'_> {
         self.wipe(&new)?;
         self.leave()?;
         self.aside = self.c.far.take();
-        self.half = h * POOL;
+        self.half = room(h);
         self.other = Some(std::mem::replace(&mut self.c, new));
         self.clear()?;
         Ok(true)
