@@ -766,7 +766,7 @@ impl<'a> Spine<'a> {
         self.round(b("x"), b("t2"), w.read_scale, x, ask * N)?;
         self.dense(&self.core_head, ask, x, N, b("rows"))?;
         self.b["y3"].copy(0, &self.b["raw"], N * 4)?;
-        self.run("spine_guess", ask, 256, 160, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
+        self.run("spine_guess", ask, 256, 256, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
         self.run("spine_norm_q", rows, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
         self.run("spine_norm_q", rows, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
         self.dense(&self.ask[0], rows, x, N, b("turned_q"))?;

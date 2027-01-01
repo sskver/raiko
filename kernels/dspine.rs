@@ -169,12 +169,12 @@ pub unsafe extern "ptx-kernel" fn spine_turn(
     }
 }
 
-/// A row's guess: the PICKS likeliest of CORE tokens, their embeddings in proportion. Grid ROWS - 1, block 256, 160 bytes.
+/// A row's guess: the PICKS likeliest of CORE tokens, their embeddings in proportion. Grid ROWS - 1, block 256, 256 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn spine_guess(logits: *const f32, embed: *const u32, told: *mut f32, sharp: f32) {
     unsafe {
-        let (t, row, sm) = (thread(), block(), shared());
-        let (picks, small) = (sm, sm + PICKS * 8); // [PICKS][value, token]
+        let (t, warp, lane, row, sm) = (thread(), thread() / 32, thread() % 32, block(), shared());
+        let (picks, small) = (sm, sm + PICKS * 8); // [PICKS][value, token], then double-buffered [2][8][value, token]
         const EACH: usize = CORE / 256;
         let mut v = [0f32; EACH];
         let mut i = 0;
@@ -184,27 +184,46 @@ pub unsafe extern "ptx-kernel" fn spine_guess(logits: *const f32, embed: *const 
         }
         let (mut n, count) = (0, times(PICKS));
         while n < count {
-            let (mut most, mut i) = (f32::NEG_INFINITY, 0);
+            // single pass finds largest score and lowest index on ties
+            let (mut most, mut best_i) = (v[0], t as u32);
+            let mut i = 1;
             while i < EACH {
-                most = larger(most, v[i]);
+                let x = v[i];
+                let better = x > most;
+                most = if better { x } else { most };
+                best_i = if better { (i * 256 + t) as u32 } else { best_i };
                 i += 1;
             }
-            let most = whole_block(small, lane_max(most), larger);
-            // which it was, of equal ones the first: another order would add them up to other last bits
-            let (mut id, mut i) = (f32::NEG_INFINITY, 0);
-            while i < EACH {
-                id = larger(id, if v[i] == most { -((i * 256 + t) as u32 as f32) } else { f32::NEG_INFINITY });
-                i += 1;
+            let mut o = 16u32;
+            while o > 0 {
+                let om = value_from_lane(most, o);
+                let oi = shfl_bfly_u32(best_i, o);
+                let take = om > most || om == most && oi < best_i;
+                most = if take { om } else { most };
+                best_i = if take { oi } else { best_i };
+                o /= 2;
             }
-            let id = whole_block(small, lane_max(id), larger);
-            put_if(t == 0, picks + n * 8 + 4, (-id) as u32);
-            put_f32_if(t == 0, picks + n * 8, most);
+            let buf = small + (n & 1) * 64;
+            put_f32_if(lane == 0, buf + warp * 8, most);
+            put_if(lane == 0, buf + warp * 8 + 4, best_i);
             barrier();
-            let id = get(picks + n * 8 + 4) as usize;
-            let mut i = 0;
-            while i < EACH {
-                v[i] = if id == i * 256 + t { f32::NEG_INFINITY } else { v[i] };
-                i += 1;
+            let (mut most, mut id) = (get_f32(buf), get(buf + 4));
+            let mut w = 1;
+            while w < 8 {
+                let (wm, wi) = (get_f32(buf + w * 8), get(buf + w * 8 + 4));
+                let take = wm > most || wm == most && wi < id;
+                most = if take { wm } else { most };
+                id = if take { wi } else { id };
+                w += 1;
+            }
+            put_f32_if(t == 0, picks + n * 8, most);
+            put_if(t == 0, picks + n * 8 + 4, id);
+            if (id as usize & 255) == t {
+                let mut i = 0;
+                while i < EACH {
+                    v[i] = if id as usize == i * 256 + t { f32::NEG_INFINITY } else { v[i] };
+                    i += 1;
+                }
             }
             n += 1;
         }
@@ -212,10 +231,14 @@ pub unsafe extern "ptx-kernel" fn spine_guess(logits: *const f32, embed: *const 
         let first = get_f32(picks);
         let mut e = [0f32; 8];
         let (mut sum, mut n) = (0.0, 0);
+        let mut next = load4(embed.byte_add((get(picks + 4) as usize * N + t * 8) * 2));
         while n < count {
+            let row = next;
+            if n + 1 < count {
+                next = load4(embed.byte_add((get(picks + (n + 1) * 8 + 4) as usize * N + t * 8) * 2));
+            }
             let p = exp((get_f32(picks + n * 8) - first) * sharp);
             sum += p;
-            let row = load4(embed.byte_add((get(picks + n * 8 + 4) as usize * N + t * 8) * 2));
             let mut i = 0;
             while i < 8 {
                 e[i] = fma(p, wide(row[i / 2])[i % 2], e[i]);

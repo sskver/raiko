@@ -216,6 +216,13 @@ pub fn shfl_idx_u32(v: u32, lane: u32) -> u32 {
     unsafe { asm!("shfl.sync.idx.b32 {}, {}, {}, 31, 0xffffffff;", out(reg32) out, in(reg32) v, in(reg32) lane, options(nostack)) };
     out
 }
+/// Exchanges a u32 with lane `lane ^ offset`.
+#[inline(always)]
+pub fn shfl_bfly_u32(v: u32, offset: u32) -> u32 {
+    let out: u32;
+    unsafe { asm!("shfl.sync.bfly.b32 {}, {}, {}, 31, 0xffffffff;", out(reg32) out, in(reg32) v, in(reg32) offset, options(nostack)) };
+    out
+}
 /// Max of a u32 across all 32 lanes of a warp.
 #[inline(always)]
 pub fn lane_max_u32(mut v: u32) -> u32 {
