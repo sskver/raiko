@@ -254,7 +254,8 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
             fresh.push_back(job);
         }
         fresh.extend(queue.try_iter());
-        if fresh.is_empty() && open.len() == 2 && apart == 0 && !rules.turn.is_zero() {
+        // a third one can only interrupt if it would get a turn
+        if (fresh.is_empty() || rules.parallel <= 2) && open.len() == 2 && apart == 0 && !rules.turn.is_zero() {
             apart = if both(writer, queue, rules, &mut fresh, &mut open) { 0 } else { 2 };
             was_fresh = false;
             continue;
@@ -275,10 +276,10 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
             if tokens > 0 {
                 look::bar(false, |b| b.speed = tokens as f64 / time);
             }
-            let others = !open.is_empty() || !fresh.is_empty() && rules.parallel > 1;
+            let others = open.len() + if rules.parallel > 1 { fresh.len() } else { 0 };
             // with only one other they are written at once, and the sooner the better: nobody has to finish a turn for that
-            let pair = apart == 0 && rules.parallel > 1 && open.len() + fresh.len() == 1 && !turn.wrote.is_empty();
-            paused = may_wait && others && !rules.turn.is_zero() && (pair || turn.start.elapsed() >= rules.turn);
+            let pair = apart == 0 && rules.parallel > 1 && (others == 1 || others > 1 && rules.parallel == 2) && !turn.wrote.is_empty();
+            paused = may_wait && others > 0 && !rules.turn.is_zero() && (pair || turn.start.elapsed() >= rules.turn);
             !turn.gone && !paused && !turn.closed
         });
         // the first token still belongs to reading. A turn that ended before it does not say how much it read
@@ -323,7 +324,7 @@ fn both(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules, fresh: &m
         }
         let t = &turns[i];
         // both have to get somewhere before somebody else may interrupt
-        !t.gone && !t.closed && !t.over && (fresh.is_empty() || turns.iter().any(|t| t.wrote.is_empty()))
+        !t.gone && !t.closed && !t.over && (fresh.is_empty() || rules.parallel <= 2 || turns.iter().any(|t| t.wrote.is_empty()))
     });
     let (a, b) = (turns[0].speed(), turns[1].speed());
     if a.0 + b.0 > 0 {
@@ -361,12 +362,15 @@ mod tests {
         turns: usize,
         /// can it write two at once, and how often has it: every third time it says no, or stops after a while
         together: bool,
+        always: bool,
         both: usize,
+        /// rounds for two
+        rounds: usize,
     }
     impl Writer for Counter {
         fn write_both(&mut self, asks: [Ask; 2], tell: &mut dyn FnMut(usize, News) -> bool) -> Result<bool> {
             self.both += 1;
-            if !self.together || self.both % 3 == 1 {
+            if !self.together || !self.always && self.both % 3 == 1 {
                 return Ok(false);
             }
             let mut texts = asks.map(|a| (a.prompt, a.most));
@@ -375,7 +379,8 @@ mod tests {
                 tell(i, News::Reads { known: text.len() - 1 });
             }
             for round in 0.. {
-                let mut more = round < 40 || self.both % 3 == 0;
+                self.rounds += 1;
+                let mut more = round < 40 || self.always || self.both % 3 == 0;
                 for (i, (text, left)) in texts.iter_mut().enumerate() {
                     let last = text[text.len() - 1];
                     let new: Vec<usize> = (0..last).rev().take((1 + i).min(*left)).collect();
@@ -390,7 +395,7 @@ mod tests {
                 }
             }
             self.known.extend(texts.map(|t| t.0));
-            Ok(self.both % 3 == 0)
+            Ok(self.always || self.both % 3 == 0)
         }
         fn context(&self) -> usize {
             1000
@@ -501,6 +506,17 @@ mod tests {
                 assert_eq!(texts, want);
             }
         }
+    }
+
+    #[test]
+    fn a_third_one_only_interrupts_if_it_gets_a_turn() {
+        // with two at a time the third has to wait anyway, so the first two stay together
+        let prompts = vec![(vec![100, 300], 120), (vec![200, 300], 120), (vec![300, 300], 20)];
+        let (want, ..) = allowed(&prompts, 0, 2, 0, None);
+        let mut writer = Counter { together: true, always: true, ..Default::default() };
+        let (texts, ..) = written_by(&mut writer, &prompts, 1, 2, 0, None);
+        assert_eq!(texts, want);
+        assert!(writer.rounds > 50, "only {} rounds for two", writer.rounds);
     }
 
     #[test]

@@ -1236,6 +1236,9 @@ Matrices, hyper-connections, experts and the head only know rows, so a pass can 
 - Not yet: images, one drafting step for both.
 - With the second study of the kernels (docs/SASS_STUDY_2.md) and block lists for each conversation, the same 20 answers: by turns 297.2 tok/s,
   at once **351.5**. In `serve`, before the last three kernels: thoughts **11.0** s, documents 8.6, mixed 10.7.
+- Bugs that a review found after that, all fixed, and `raiko pair` with one text has the cases: the writer looked for each of the two again, and
+  where one begins with all of the other and is just over twice as long it took the wrong one, a wrong answer without an error. After an image
+  both failed, for its places were still there. At the end of the half card both were moved for each token.
 
 ### The second study of the machine code (docs/SASS_STUDY_2.md)
 

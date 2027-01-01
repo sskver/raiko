@@ -81,32 +81,41 @@ impl Writer for Raiko<'_> {
 
     fn write_both(&mut self, asks: [Ask; 2], tell: &mut dyn FnMut(usize, News) -> bool) -> Result<bool> {
         let Some(cache) = &mut self.cache else { return Ok(false) };
-        // both have to be where they were left, or coming back costs more than it brings
-        if !self.e.holds(&asks[0].prompt, &asks[1].prompt) || !asks.iter().all(|a| a.images.is_empty()) || !self.e.plain() {
+        // both have to be where they were left, or coming back costs more than it brings, and there has to be room for a pass
+        let Some(swapped) = self.e.holds(&asks[0].prompt, &asks[1].prompt) else { return Ok(false) };
+        if !asks.iter().all(|a| a.images.is_empty() && a.prompt.len() + shape::WIDE <= self.e.most()) || !self.e.plain() {
             return Ok(false);
+        }
+        if swapped {
+            self.e.swap_text()?;
+            cache.swapped();
         }
         let end = self.m.gguf.num("tokenizer.ggml.eos_token_id")? as usize;
         let picks = asks.iter().map(|a| if a.sampler.temperature > 0.0 { a.sampler.top_k.max(1) } else { 1 }).max().unwrap_or(1);
         let mut left = [asks[0].most, asks[1].most];
+        let known = asks.each_ref().map(|a| a.prompt.len() - 1);
+        // the last token of each in one pass. Which is whose is settled: one may begin with all of the other, so nobody has to look for them
+        let read = self.e.forward_pair([&asks[0].prompt[known[0]..], &asks[1].prompt[known[1]..]]).and_then(|()| self.e.top(2, picks));
+        let best = match read {
+            Ok(best) => best,
+            Err(e) => {
+                if let Err(e) = cache.start_over(&mut self.e) {
+                    look::say("engine", &format!("could not start over: {e:#}"));
+                }
+                return Err(e);
+            }
+        };
         let (mut lines, mut wanted) = (vec![], true);
         for (i, ask) in asks.into_iter().enumerate() {
-            let Some(known) = cache::read_while(&mut self.e, Some(cache), &ask.prompt, &[], false, &mut |_| true)? else { return Ok(false) };
-            wanted &= tell(i, News::Reads { known });
+            wanted &= tell(i, News::Reads { known: known[i] });
             let mut sampler = ask.sampler;
-            let first = sampler.target(&self.e.top(1, picks)?[0]);
+            let first = sampler.target(&best[i]);
             let first = sampler.draw(&first);
             left[i] -= 1;
             wanted &= tell(i, News::Wrote(vec![first])) && first != end && left[i] > 0;
             lines.push(Line::new(&ask.prompt, first, sampler, self.sure));
         }
-        // reading the second one may have sent the first away
-        if self.e.other.is_none() {
-            return Ok(false);
-        }
         let Ok(mut lines) = <[Line; 2]>::try_from(lines) else { return Ok(false) };
-        // the engine is at the second
-        self.e.swap_text()?;
-        cache.swapped();
         if wanted {
             let done = duet::both(&mut self.e, self.spine.as_ref(), &mut lines, picks, end, &mut |new| {
                 let mut more = true;
@@ -118,11 +127,13 @@ impl Writer for Raiko<'_> {
                 }
                 more
             });
-            if done.is_err() {
+            if let Err(e) = done {
                 // nobody knows which of them the engine was at: both come back from the cache
-                self.e.reset()?;
+                if let Err(e) = cache.start_over(&mut self.e) {
+                    look::say("engine", &format!("could not start over: {e:#}"));
+                }
+                return Err(e);
             }
-            done?;
         }
         Ok(true)
     }

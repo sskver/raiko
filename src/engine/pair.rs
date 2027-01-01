@@ -24,11 +24,11 @@ impl Engine<'_> {
         self.other.as_ref().is_some_and(|o| text(o) && text(&self.c))
     }
 
-    /// Are the two conversations on the card those of these prompts, up to their last token?
-    pub fn holds(&self, a: &[usize], b: &[usize]) -> bool {
-        let Some(other) = &self.other else { return false };
+    /// Are the two conversations on the card those of these prompts, up to their last token? Says if they are the other way round.
+    pub fn holds(&self, a: &[usize], b: &[usize]) -> Option<bool> {
+        let other = self.other.as_ref()?;
         let at = |c: &Conversation, p: &[usize]| !c.broken && p.len() == c.tokens.len() + 1 && p.starts_with(&c.tokens);
-        at(&self.c, a) && at(other, b) || at(&self.c, b) && at(other, a)
+        if at(&self.c, a) && at(other, b) { Some(false) } else { (at(&self.c, b) && at(other, a)).then_some(true) }
     }
 
     /// `swap` between two conversations that only have text: nobody has to look at their places.
@@ -51,12 +51,8 @@ impl Engine<'_> {
         ensure!(!self.c.broken && !other.broken, "the last pass failed: start over, or go back to a snapshot");
         // text is where it is counted, for both alike
         let most = ends[0].max(ends[1]);
-        if self.straight < most {
-            let straight = |(i, p): (usize, &[u32; 3])| *p == [i as u32; 3];
-            ensure!(self.places.iter().enumerate().skip(self.straight).take(most - self.straight).all(straight), "an image has moved the places");
-            self.straight = most;
-        }
-        self.placed = ends[0];
+        self.straighten(most)?;
+        let other = self.other.as_ref().context("there is no other conversation")?;
 
         let table = self.m.gguf.tensor("token_embd.weight")?;
         let (mut streams, mut words, mut row) = (vec![], vec![], vec![0.0; N]);
@@ -70,6 +66,7 @@ impl Engine<'_> {
             }
         }
         self.c.broken = true;
+        self.placed = ends[0];
         self.other.iter_mut().for_each(|o| o.broken = true);
         self.w.streams.write(0, &streams)?;
         self.w.words.write(0, &words)?;

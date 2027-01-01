@@ -767,7 +767,7 @@ pub unsafe extern "ptx-kernel" fn choose_best(scores: *const f32, stride: u32, l
 
 /// The same on many cores, first half: each of a token's `parts` GPU blocks finds the best of its share of the scores. All
 /// that `choose_best` would keep are among them, of equal ones too. some: [tokens][parts][keep] scores, then as many
-/// numbers. A share must have more than `keep`.
+/// numbers. A share must have more than `keep`; nothing to do for a token with no more blocks than that.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn choose_some(scores: *const f32, stride: u32, some: *mut u32, tokens: u32, keep: u32, position: u32, parts: u32) {
     unsafe {
@@ -775,6 +775,9 @@ pub unsafe extern "ptx-kernel" fn choose_some(scores: *const f32, stride: u32, s
         core::hint::assert_unchecked(parts > 0);
         let (token, part) = (block() / parts, block() % parts);
         let blocks = (position as usize + token + 1) / POOL;
+        if blocks <= keep {
+            return;
+        }
         let (first, end) = (blocks * part / parts, blocks * (part + 1) / parts);
         let to = some.add(block() * keep);
         let numbers = to.add(tokens as usize * parts * keep);

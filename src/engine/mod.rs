@@ -1059,6 +1059,27 @@ impl<'a> Engine<'a> {
         self.placed = known + tokens.len();
         Ok(())
     }
+    /// Puts the first `n` places back to where text has them, if an image of an earlier conversation has moved some.
+    fn straighten(&mut self, n: usize) -> Result<()> {
+        for i in self.straight..n {
+            let place = [i as u32; 3];
+            if self.places[i] != place {
+                self.rope.write(i * NROT * 4, &turns(place, self.m.rope_base).collect::<Vec<f32>>())?;
+                self.places[i] = place;
+            }
+        }
+        self.straight = self.straight.max(n);
+        Ok(())
+    }
+    /// For checks: as if a long conversation with an image had been here, whose places are not where text has them.
+    pub fn bend(&mut self) -> Result<()> {
+        let from = 100;
+        let bent: Vec<Site> = (from..self.places.len()).map(|i| [i as u32 - 40; 3]).collect();
+        self.rope.write(from * NROT * 4, &bent.iter().flat_map(|p| turns(*p, self.m.rope_base)).collect::<Vec<f32>>())?;
+        self.places[from..].copy_from_slice(&bent);
+        (self.straight, self.placed) = (self.straight.min(from), self.placed.min(from));
+        Ok(())
+    }
     /// Where each of the tokens is.
     pub fn places(&self) -> &[Site] {
         &self.places[..self.c.tokens.len()]

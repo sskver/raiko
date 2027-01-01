@@ -103,7 +103,8 @@ raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU] [-t SLOTS,RING] [--cache GB]
                                       RING: long ones, with old keys and values in RAM
 raiko pair MODEL IDS:IDS [-d DRAFTER] [-g GPU] [-c CONTEXT] [--kv f16|int8]
                                       passes with tokens of two conversations: does each get what it gets alone, and what is it worth?
-                                      With more than two texts: answers of -n tokens to each and the next, by turns and at once
+                                      With more than two texts: answers of -n tokens to each and the next, by turns and at once.
+                                      With one: two requests that are easy to take for each other
 raiko hot MODEL IDS:IDS -t SLOTS,RING [-d DRAFTER] [-g GPU] [-c CONTEXT] [--kv f16|int8] [--cache GB]
                                       conversations that take turns, two of them on the card: does each go on as if it were
                                       alone, and how long does a turn take to begin? RING 0: nothing in RAM
@@ -201,6 +202,9 @@ fn main() -> Result<()> {
                     return comeback::run(&mut e, spine.as_ref(), &prompts, [slots, ring], room);
                 }
                 return check::cache(&mut e, spine.as_ref(), &prompts, place);
+            }
+            if cmd == "pair" && prompts.len() == 1 {
+                return lab::pair::writer(e, &m, spine, &prompts[0], n);
             }
             if cmd == "pair" {
                 return if prompts.len() > 2 { lab::pair::write(&mut e, &m, spine.as_ref(), &prompts, n) } else { lab::pair::run(&mut e, spine.as_ref(), &prompts) };

@@ -392,6 +392,14 @@ impl Cache {
     pub fn swapped(&self) {
         self.shelf.borrow_mut().swap();
     }
+    /// Makes the engine and what is known of it forget both conversations. What is in RAM stays.
+    pub fn start_over(&mut self, e: &mut Engine) -> Result<()> {
+        let mut shelf = self.shelf.borrow_mut();
+        shelf.join();
+        shelf.forget();
+        drop(shelf);
+        e.reset()
+    }
     /// Gives the whole card to the conversation that is written. The other one can still come back from RAM.
     pub fn join(&mut self, e: &mut Engine) -> Result<()> {
         if e.other.as_ref().is_some_and(|o| !o.broken && !o.tokens.is_empty()) {
@@ -417,12 +425,13 @@ impl Cache {
         // most prompts of a client start alike, so that alone says nothing
         let goes_on = |c: &Conversation| {
             let same = common(&c.tokens, prompt);
-            if c.broken || 2 * same < c.tokens.len() { 0 } else { same }
+            // one that is there as a whole is better than one that has to go back, however much they share
+            if c.broken || 2 * same < c.tokens.len() { (false, 0) } else { (same == c.tokens.len(), same) }
         };
         let (this, other) = (goes_on(&e.c), e.other.as_ref().map(goes_on));
         if other.is_some_and(|o| o > this) {
             self.swap(e)?;
-        } else if this == 0 && !e.c.broken && !e.c.tokens.is_empty() {
+        } else if this.1 == 0 && !e.c.broken && !e.c.tokens.is_empty() {
             if other.is_some() {
                 self.swap(e)?;
                 if !e.c.broken {

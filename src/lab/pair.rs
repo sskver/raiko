@@ -11,7 +11,7 @@ use crate::engine::duet::{Line, both};
 use crate::engine::gpu::Place;
 use crate::engine::sample::Sampler;
 use crate::engine::spine::{How, Spine};
-use crate::engine::write::{Options, generate};
+use crate::engine::write::{Ask, News, Options, Raiko, Writer, generate};
 use crate::model::Model;
 use crate::shape::{VOCAB, WIDE};
 
@@ -90,6 +90,77 @@ pub fn write(e: &mut Engine, m: &Model, spine: Option<&Spine>, texts: &[Vec<usiz
     println!("all: {:.1} -> {:.1} tok/s, {:.2}x", all[0] / all[1], all[0] / all[2], all[1] / all[2]);
     e.reset()?;
     ensure!(bad == 0, "{bad} answers are not as if alone");
+    Ok(())
+}
+
+/// Two requests as the server gives them to the writer, where it is easy to take one for the other: one begins with all of the other, both
+/// are the same, an image was there before, and one reaches the end of its half.
+pub fn writer(e: Engine, m: &Model, spine: Option<Spine>, text: &[usize], n: usize) -> Result<()> {
+    let gpu = e.gpu.clone();
+    let mut w = Raiko { e, m, spine, cache: None, sure: None };
+    let ask = |prompt: &[usize], most: usize| Ask { prompt: prompt.to_vec(), images: vec![], most, sampler: Sampler { temperature: 0.0, top_p: 1.0, top_k: 20, seed: 1 } };
+    let fresh = |w: &mut Raiko| -> Result<()> {
+        w.e.reset()?;
+        w.cache = Some(Cache::new(&gpu, Place::Ram, 8 << 30));
+        Ok(())
+    };
+    fn wrote(w: &mut Raiko, ask: Ask, n: usize) -> Result<Vec<usize>> {
+        let mut out = vec![];
+        w.write(ask, &mut |news| {
+            if let News::Wrote(new) = news {
+                out.extend(new);
+            }
+            out.len() < n
+        })?;
+        Ok(out)
+    }
+    // a place where the model goes on as the text does, in its first half
+    let mut short = None;
+    for at in text.len() / 3..text.len() / 3 + 60 {
+        fresh(&mut w)?;
+        if wrote(&mut w, ask(&text[..at], 1), 1)? == text[at..at + 1] {
+            short = Some(at);
+            break;
+        }
+    }
+    let short = short.context("the model never writes what comes next in this text")?;
+    let mut bad = 0;
+    for (name, a, b, bent) in [
+        ("one begins with all of the other", text, &text[..short], false),
+        // neither is taken for the other at first, and after one more token it is
+        ("the same, just over twice as long", &text[..2 * short + 1], &text[..short], false),
+        ("the other way round", &text[..short], text, false),
+        ("both are the same", text, text, false),
+        ("after an image", &text[..short], &text[text.len() / 2..], true),
+    ] {
+        let prompts = [a, b];
+        let mut alone = vec![];
+        for p in prompts {
+            fresh(&mut w)?;
+            alone.push(wrote(&mut w, ask(p, n), n)?);
+        }
+        fresh(&mut w)?;
+        if bent {
+            w.e.bend()?;
+        }
+        let mut out = vec![];
+        for p in prompts {
+            out.push(wrote(&mut w, ask(p, n), 1)?);
+        }
+        let asks = [0, 1].map(|i| ask(&[prompts[i], &out[i]].concat(), n - out[i].len()));
+        let did = w.write_both(asks, &mut |i, news| {
+            if let News::Wrote(new) = news {
+                out[i].extend(new);
+            }
+            true
+        });
+        let same = [0, 1].map(|i| out[i].iter().zip(&alone[i]).take_while(|(a, b)| a == b).count() == out[i].len().min(alone[i].len()));
+        let good = did.is_ok() && same == [true; 2];
+        bad += !good as usize;
+        println!("{name}, {} and {} tokens: {} + {} written at once: {did:?}, as if alone: {same:?}{}", a.len(), b.len(), out[0].len(), out[1].len(), if good { "" } else { "  WRONG" });
+    }
+    w.e.reset()?;
+    ensure!(bad == 0, "{bad} pairs are wrong");
     Ok(())
 }
 
