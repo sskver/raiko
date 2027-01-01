@@ -1209,6 +1209,9 @@ states and index lie in between. One alone loses nothing. Two whole sets of buff
 - 92 turns in mixed order, with drafts taken back, a third conversation, and some that outgrow their part: each the same to the last bit as alone.
 - Whoever outgrows its part gets the whole card, and turns are then as they were before.
 - Shorter turns cost more than the switch: 0.5 s +1.3%, 0.2 s +2.5% until both are done, and the first one is done 1 to 3 s later. So 2 s stay.
+- It crashed when a long prompt of odd length came after two short conversations. Long passes read tokens in pairs, and the last one's
+  partner has a cell that nobody wrote: it counts 0 times, but 0 times what is no number is no number. Where the other conversation's
+  states had been there are zeros now. `raiko hot` had only even lengths and saw nothing; the race did.
 - `Engine::reset` forgot only one of the two at first. `raiko test` saw it, the server never would have.
 
 ## Images

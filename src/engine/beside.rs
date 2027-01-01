@@ -99,12 +99,29 @@ impl Engine<'_> {
             None => None,
         };
         let new = Conversation { memory, tail: self.gpu.zeros(TAIL * D * 4)?, tokens: vec![], broken: false, notes, far: None, kept: 0, logged: 0, back: true };
+        self.wipe(&new)?;
         self.leave()?;
         self.aside = self.c.far.take();
         self.half = h * POOL;
         self.other = Some(std::mem::replace(&mut self.c, new));
         self.clear()?;
         Ok(true)
+    }
+
+    /// Zeros where the second conversation has its pieces. The last token of an odd long pass has no partner, and the cell of that one is
+    /// read all the same and counts 0 times: old keys and values do no harm there, but the bits of a state may be no number.
+    fn wipe(&self, second: &Conversation) -> Result<()> {
+        let mut pieces: Vec<&Buffer> = second.notes.iter().flat_map(|n| &n.rings).collect();
+        for m in &second.memory {
+            match m {
+                Memory::Recurrent { history, state, log } => pieces.extend([history, state, log]),
+                Memory::Attention { raw, pooled, .. } => pieces.extend([raw, pooled]),
+            }
+        }
+        if self.rough {
+            pieces.iter().try_for_each(|b| b.fill(0xff))?;
+        }
+        pieces.iter().try_for_each(|b| b.clear())
     }
 
     /// Goes on with the other conversation.
@@ -159,6 +176,8 @@ impl Engine<'_> {
             std::mem::swap(&mut front.notes, &mut self.c.notes);
             self.c.back = false;
         }
+        // whichever way, this is the one from the back now
+        self.wipe(&front)?;
         self.c.notes.iter().for_each(Notes::forget_scores);
         // all blocks are at their own numbers, and the next pass sees to it that the finished ones are in RAM
         self.c.far = self.aside.take();

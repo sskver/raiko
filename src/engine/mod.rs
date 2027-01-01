@@ -286,6 +286,8 @@ pub struct Engine<'a> {
     aside: Option<Far>,
     /// for checks: how often one of two got the whole card, from the front and from the back
     pub joined: [usize; 2],
+    /// for checks: the second conversation's pieces are full of what is no number, before they are wiped
+    pub rough: bool,
     /// the keys of all attention layers, then their values. None before `use_card` or `use_ram`
     kv: Rc<Buffer>,
     /// slots of a layer in there, and blocks of its ring
@@ -685,7 +687,7 @@ impl<'a> Engine<'a> {
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
         let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
-        Ok(Self { c, other: None, half: 0, aside: None, joined: [0; 2], kv, laid: [0; 2], words, rope, places, placed: 0, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { c, other: None, half: 0, aside: None, joined: [0; 2], rough: false, kv, laid: [0; 2], words, rope, places, placed: 0, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.

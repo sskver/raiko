@@ -67,8 +67,11 @@ pub fn run(e: &mut Engine, spine: Option<&Spine>, prompts: &[Vec<usize>], [slots
         Talk { name: "starts like a", prompt: [&a[..a.len() / 3 | 1], &b[..b.len() / 2]].concat() },
         Talk { name: "outgrows the front", prompt: long(a) },
         Talk { name: "outgrows the back", prompt: long(b) },
+        // ends where the other one's states were, and with a token that has no partner: long passes read the partner's cell all the same
+        Talk { name: "ends between the halves", prompt: b.iter().chain(a).copied().cycle().take(half + 1501).collect() },
+        Talk { name: "wants the whole card", prompt: b.iter().chain(a).copied().cycle().take(2 * half).collect() },
     ];
-    let order = [0, 1, 0, 1, 0, 1, 2, 0, 2, 1, 1, 0, 3, 1, 3, 0, 4, 1, 0, 4, 0, 1, 2];
+    let order = [0, 1, 0, 1, 0, 1, 2, 0, 2, 1, 1, 0, 3, 1, 3, 0, 4, 1, 0, 4, 0, 1, 2, 0, 5, 1, 0, 6, 5, 0, 1, 5];
     let mut want = vec![];
     for (i, t) in all.iter().enumerate() {
         e.reset()?;
@@ -81,6 +84,7 @@ pub fn run(e: &mut Engine, spine: Option<&Spine>, prompts: &[Vec<usize>], [slots
         ensure!(e.other.is_none(), "{} was not alone", t.name);
         want.push((turns, text));
     }
+    e.rough = true;
     let mut bad = 0;
     for two in [false, true] {
         e.reset()?;

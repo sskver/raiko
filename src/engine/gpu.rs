@@ -485,9 +485,13 @@ impl Buffer {
         d.check(unsafe { (d.cuMemcpyDtoD_v2)(self.ptr, self.ptr + from as u64, bytes) }, "copying GPU memory")
     }
     pub fn clear(&self) -> Result<()> {
+        self.fill(0)
+    }
+    /// Every byte the same.
+    pub fn fill(&self, byte: u8) -> Result<()> {
         let d = &self.gpu.0.driver;
         // SAFETY: the whole buffer and no more
-        d.check(unsafe { (d.cuMemsetD8_v2)(self.ptr, 0, self.bytes) }, "clearing GPU memory")
+        d.check(unsafe { (d.cuMemsetD8_v2)(self.ptr, byte, self.bytes) }, "filling GPU memory")
     }
     pub fn read_f32(&self, n: usize) -> Result<Vec<f32>> {
         ensure!(n * 4 <= self.bytes, "reading past the end of a GPU buffer");
