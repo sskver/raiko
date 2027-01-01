@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use crate::engine::fit;
 use crate::engine::sample::Draft;
 use crate::shape::{MAXT, VOCAB, WIDE};
 
@@ -67,7 +68,7 @@ impl Copies {
         if same < SURE || best + most > self.tokens.len() {
             return vec![];
         }
-        copied(&self.tokens[best..best + most])
+        copied(&self.tokens[best..best + most], 1 + drafts.len())
     }
 
     /// Tokens that may come next, for a pass without the drafter: a wide one if the match is long. With a drafter there are none,
@@ -79,7 +80,7 @@ impl Copies {
         if same < LEAST || drafter && !(wide && self.row >= ROW) {
             return vec![];
         }
-        copied(&there[..there.len().min(if wide { WIDE } else { MAXT } - 1)])
+        copied(&there[..there.len().min(if wide { WIDE } else { MAXT } - 1)], 1)
     }
 
     /// `right` of the pass's `drafts` were kept.
@@ -88,9 +89,11 @@ impl Copies {
     }
 }
 
-fn copied(tokens: &[usize]) -> Vec<Draft> {
-    // an image cannot be written
-    tokens.iter().take_while(|t| **t < VOCAB).map(|&token| Draft { token, odds: vec![(token, 1.0)], sure: 1.0 }).collect()
+/// Drafts of these tokens, for a pass that has `taken` others.
+fn copied(tokens: &[usize], taken: usize) -> Vec<Draft> {
+    // an image cannot be written. What is left before one may not fill a wide pass, and there is none between the two sizes
+    let n = tokens.iter().take_while(|t| **t < VOCAB).count();
+    tokens[..fit(taken + n).saturating_sub(taken)].iter().map(|&token| Draft { token, odds: vec![(token, 1.0)], sure: 1.0 }).collect()
 }
 
 #[cfg(test)]
@@ -126,6 +129,22 @@ mod tests {
         // too little comes after
         c.extend(&[32]);
         assert!(next(&c, drafts(33)).is_empty());
+    }
+
+    #[test]
+    fn stops_before_an_image_with_a_pass_that_exists() {
+        for before_it in 0..=WIDE {
+            let text: Vec<usize> = (0..40 + before_it).chain(std::iter::repeat_n(VOCAB, 50)).collect();
+            let mut c = Copies::new();
+            c.extend(&text);
+            c.extend(&(0..40).collect::<Vec<_>>());
+            let n = c.draft(false).len();
+            assert_eq!((n, fit(1 + n)), (if before_it < WIDE - 1 { before_it.min(MAXT - 1) } else { WIDE - 1 }, 1 + n));
+            // the drafter's, and then a copy
+            let drafts: Vec<Draft> = (40..47).map(|token| Draft { token, odds: vec![], sure: 1.0 }).collect();
+            let n = drafts.len() + c.further(&drafts).len();
+            assert_eq!(fit(1 + n), 1 + n, "{before_it} tokens before an image");
+        }
     }
 
     #[test]
