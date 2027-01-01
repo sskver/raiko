@@ -302,20 +302,40 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
         }
 
         // every block needs these, and one slice of the L2 cache has them: each number is asked for once a block
-        if hidden(t) < T * HC {
-            let i = t;
-            if !aligned {
-                let (mut s, mut j) = (0.0, 0);
-                while j < PARTS {
-                    s += read_shared_l2(sums.add(i / HC * SLICES + i % HC * PARTS + j));
-                    j += 1;
+        let mut part_sums = [0f32; HC];
+        if !aligned {
+            let load_parts = |k: usize, r: usize| {
+                let mut vals = [0f32; SLICES];
+                let mut s = 0;
+                while s < SLICES {
+                    vals[s] = read_shared_l2(a.parts.add((s * T + k) * ROWS + r));
+                    s += 1;
                 }
-                put_f32(rs + i * 4, inverse_sqrt(fma(s, 1.0 / N as f32, 1e-6)));
-            } else {
+                let mut out = [0f32; HC];
+                let mut c = 0;
+                while c < HC {
+                    let (mut sum, mut j) = (0.0, 0);
+                    while j < PARTS {
+                        sum += vals[c * PARTS + j];
+                        j += 1;
+                    }
+                    out[c] = sum;
+                    c += 1;
+                }
+                out
+            };
+            if hidden(warp) == 0 && b < T * LR / 32 {
+                let at = b * 32 + lane;
+                part_sums = load_parts(at / LR, at % LR);
+            }
+            if hidden(warp) == 1 && lane < HC && b < T {
+                part_sums = load_parts(b, LR + lane);
+            }
+            if hidden(warp) == 2 && lane < T * HC {
                 let mut vals = [0f32; PARTS];
                 let mut j = 0;
                 while j < PARTS {
-                    vals[j] = read_shared_l2(sums.add(i / HC * SLICES + i % HC * PARTS + j));
+                    vals[j] = read_shared_l2(sums.add(lane / HC * SLICES + lane % HC * PARTS + j));
                     j += 1;
                 }
                 let (mut s, mut j) = (0.0, 0);
@@ -323,20 +343,28 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
                     s += vals[j];
                     j += 1;
                 }
-                put_f32(rs + i * 4, inverse_sqrt(fma(s, 1.0 / N as f32, 1e-6)));
+                put_f32(rs + lane * 4, inverse_sqrt(fma(s, 1.0 / N as f32, 1e-6)));
             }
+        } else if hidden(t) < T * HC {
+            let i = t;
+            let mut vals = [0f32; PARTS];
+            let mut j = 0;
+            while j < PARTS {
+                vals[j] = read_shared_l2(sums.add(i / HC * SLICES + i % HC * PARTS + j));
+                j += 1;
+            }
+            let (mut s, mut j) = (0.0, 0);
+            while j < PARTS {
+                s += vals[j];
+                j += 1;
+            }
+            put_f32(rs + i * 4, inverse_sqrt(fma(s, 1.0 / N as f32, 1e-6)));
         }
         barrier();
-        // row r of down xn for token k
-        let total = |k: usize, r: usize| {
+        let sum_parts = |k: usize, ps: [f32; HC]| {
             let (mut sum, mut c) = (0.0, 0);
             while c < HC {
-                let (mut s, mut j) = (0.0, 0);
-                while j < PARTS {
-                    s += read_shared_l2(a.parts.add(((c * PARTS + j) * T + k) * ROWS + r));
-                    j += 1;
-                }
-                sum = fma(get_f32(rs + (k * HC + c) * 4), s, sum);
+                sum = fma(get_f32(rs + (k * HC + c) * 4), ps[c], sum);
                 c += 1;
             }
             sum
@@ -358,14 +386,14 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
         if !aligned {
             if hidden(warp) == 0 && b < T * LR / 32 {
                 let at = b * 32 + lane;
-                let v = total(at / LR, at % LR) * (1.0 / HC as f32);
+                let v = sum_parts(at / LR, part_sums) * (1.0 / HC as f32);
                 let (high, low, s) = quantize_fine(v * sigmoid(v));
                 store_byte_if(true, low_q.add(at), high);
                 store_byte_if(true, low_q.add(T * LR + at), low);
                 store_if(lane == 0, low_s.add(b), s);
             }
-            if hidden(t) < HC && b < T {
-                store_if(true, a.inject.add(b * HC + t), total(b, LR + t));
+            if hidden(warp) == 1 && lane < HC && b < T {
+                store_if(true, a.inject.add(b * HC + lane), sum_parts(b, part_sums));
             }
         } else {
             let chunks = T * LR / 32;
@@ -447,6 +475,9 @@ unsafe fn mix<const T: usize, const P: usize, const P2: usize>(a: Args) {
         }
         barrier();
         stamp(12);
+        if !aligned && !live {
+            return;
+        }
 
         let (mut sum, mut c) = (0.0, 0);
         while c < HC {
