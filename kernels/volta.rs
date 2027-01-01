@@ -158,6 +158,18 @@ pub fn lanes_below_u32(v: u32) -> (u32, u32) {
     }
     (below, all)
 }
+/// Tells ptxas that a warp-uniform predicate is the same for all 32 lanes (all lanes must agree).
+#[inline(always)]
+pub fn uniform(yes: bool) -> bool {
+    let out: u32;
+    unsafe {
+        asm!(
+            "{{ .reg .pred p, q; setp.ne.u32 p, {y}, 0; vote.sync.all.pred q, p, 0xffffffff; selp.u32 {o}, 1, 0, q; }}",
+            y = in(reg32) yes as u32, o = out(reg32) out, options(nostack)
+        );
+    }
+    out != 0
+}
 /// For a boolean per lane: how many lanes below this one are true, and how many in the warp are true.
 #[inline(always)]
 pub fn lanes_below_bool(yes: bool) -> (u32, u32) {

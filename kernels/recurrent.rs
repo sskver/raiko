@@ -14,6 +14,7 @@ const COLUMNS: usize = S / 2;
 /// Warps that share a row of beta or alpha, and the first of the 16 that does it.
 const SHARE: usize = N / 512;
 const FIRST: usize = 16 - 2 * SHARE;
+const _: () = assert!(FIRST >= 6);
 /// Floats of shared memory for a token's.
 const GATES: usize = (2 * SHARE).next_multiple_of(4);
 
@@ -300,8 +301,8 @@ unsafe fn recurrent<const T: usize, const W: usize>(g: Args) {
 
         // all that needs no state, for all tokens. First the convolution and silu: warps 0 .. 4 a channel of q and one of k
         // a lane, warps 4 .. 6 one of v
-        let keys = warp < 4;
-        if hidden(warp) < 6 {
+        let keys = uniform(warp < 4);
+        if uniform(warp < 6) {
             let channel = if keys { [h % KEYS * S + t, (KEYS + h % KEYS) * S + t] } else { [(2 * KEYS + h) * S + half * COLUMNS + t % COLUMNS; 2] };
             // the three tokens before the pass, then its own
             let row = |i: usize, r: usize| {
@@ -334,10 +335,8 @@ unsafe fn recurrent<const T: usize, const W: usize>(g: Args) {
                 put_f32_if(keys && lane.is_multiple_of(8), sums + (k * 16 + warp % 4 * 4 + i) * 4, sum);
                 k += 1;
             }
-        }
-        stamp(3);
-        // beta and alpha of this head, a warp for 512 values of a row
-        if hidden(warp) >= FIRST {
+        } else if uniform(warp >= FIRST) {
+            // beta and alpha of this head, a warp for 512 values of a row
             let at = (h + (warp - FIRST) / SHARE * VALUES) * N + (warp - FIRST) % SHARE * 512 + lane * 16;
             let (w, s) = (load4(g.gates_q.byte_add(at)), load_half(g.gates_s.add(at / 32)));
             let fetch = |k: usize| {
@@ -362,6 +361,7 @@ unsafe fn recurrent<const T: usize, const W: usize>(g: Args) {
                 k += 1;
             }
         }
+        stamp(3);
         barrier();
         stamp(4);
         if hidden(t) < T {
@@ -463,7 +463,7 @@ unsafe fn recurrent<const T: usize, const W: usize>(g: Args) {
             store_if(logs, log.add(i), get_f32(qk + ((token * 2 + 1) * S + i) * 4));
             store_if(logs, log.add(64 + i), get_f32(qk + ((token * 2 + 1) * S + 64 + i) * 4));
             store_if(logs && i == 0, log.add(2 * S), get_f32(each + token * 32 + 12));
-        } else if hidden(half) == 0 && hidden(warp) < T {
+        } else if half == 0 && uniform(warp < T) {
             let log = logs_at.add((warp * VALUES + h) * LOG);
             store4(log.add(lane * 4), get4_f32(qk + ((warp * 2 + 1) * S + lane * 4) * 4));
             store_if(lane == 0, log.add(2 * S), get_f32(each + warp * 32 + 12));
