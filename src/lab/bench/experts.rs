@@ -150,7 +150,7 @@ pub fn run(gpu: &Gpu, layers: &Loaded, module: &Module) -> Result<()> {
                     match part {
                         0 => {
                             let args = [ptr(&l.route), x, vec![logits.ptr, weight.ptr, shared_h.ptr, plan.ptr, counter.ptr]].concat();
-                            route.launch(ROUTE_BLOCKS, (256, 1), 1024, &args)
+                            route.launch(ROUTE_BLOCKS, (256, 1), 1024 + t * 256, &args)
                         }
                         1 => {
                             let args = [ptr(&l.gate_up), vec![x[1], x[2], shared_h.ptr, h.ptr, hs.ptr, plan.ptr]].concat();
