@@ -5,6 +5,7 @@ pub mod bench;
 pub mod books;
 pub mod check;
 pub mod comeback;
+pub mod first;
 pub mod picks;
 pub mod pictures;
 

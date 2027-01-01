@@ -8,6 +8,8 @@ use anyhow::{Context, Result, ensure};
 use super::check::kind;
 use crate::engine::spine::{How, Spine};
 use crate::engine::sample::Sampler;
+use crate::engine::cache::Cache;
+use crate::engine::gpu::Place;
 use crate::engine::{Engine, PTX};
 use crate::shape::WIDE;
 
@@ -70,24 +72,39 @@ struct Sum {
     late: f64,
 }
 
-/// Where the time of passes of `sizes` tokens goes, and that of a round of drafts.
+/// Where the time of passes of `sizes` tokens goes, long ones too, and that of a round of drafts.
 pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spine>) -> Result<()> {
     e.reset()?;
-    let n = crate::engine::read::pass(prompt.len() - 2 * WIDE, e.long.1.most);
+    let most = sizes.iter().max().map_or(0, |t| t + 1).max(2 * WIDE);
+    ensure!(prompt.len() > most + 1000, "a text of 1000 tokens more than the largest pass");
+    let n = crate::engine::read::pass(prompt.len() - most, e.long.1.most);
     e.read(&prompt[..n], None)?;
+    // a long pass cannot be taken back, so each starts from here
+    let mut cache = Cache::new(&e.gpu.clone(), Place::Ram, 8 << 30);
+    cache.save(e, false)?;
+    let mut back = |e: &mut Engine| -> Result<()> {
+        e.broken = true;
+        let known = cache.resume(e, &prompt[..n + 1])?;
+        ensure!(known == n, "back at {known} tokens and not {n}");
+        e.gpu.sync()
+    };
     let gpu = e.gpu.clone();
     let ptx = with_stopwatch(PTX)?;
     // blocks of 1024 threads need the smaller of the two
-    let modules = [gpu.module(&ptx, Some(64))?, gpu.module(&ptx, Some(128))?];
-    let watches = [modules[0].global("raiko_watch")?, modules[1].global("raiko_watch")?];
+    let modules = [gpu.module(&ptx, Some(64))?, gpu.module(&ptx, Some(128))?, gpu.module(&ptx, Some(168))?];
+    let watches = [modules[0].global("raiko_watch")?, modules[1].global("raiko_watch")?, modules[2].global("raiko_watch")?];
     let mut what: Vec<(String, usize)> = sizes.iter().map(|t| (format!("a pass of {t} tokens"), *t)).collect();
     if spine.is_some() {
         what.push(("a round of drafts".into(), 0));
     }
     for (title, t) in what {
-        ensure!(t <= WIDE && n + 2 * t < prompt.len(), "passes have up to {WIDE} tokens");
+        let long = t > WIDE;
+        ensure!(!long || crate::engine::read::pass(t, e.long.1.most) == t, "{t} tokens are not one pass");
+        let called = |name: &str, blocks: &str| if long { name.to_string() } else { kind(name, blocks == "640", t).to_string() };
         let once = |e: &mut Engine| -> Result<()> {
-            if t > 0 {
+            if long {
+                e.read(&prompt[n..n + t], None)?;
+            } else if t > 0 {
                 e.forward(&prompt[n..n + t], t, None, None)?;
                 e.keep(0);
             } else {
@@ -97,16 +114,20 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
             }
             Ok(())
         };
+        back(e)?;
         once(e)?;
         // the middle of many, for a single time says little
         const TIMES: usize = 15;
         let (mut times, mut names) = (vec![], vec![]);
         for _ in 0..TIMES {
+            if long {
+                back(e)?;
+            }
             let seen = gpu.watch(|| once(e))?;
             times.push(seen.iter().map(|s| s.1 as f64 * 1e3).collect::<Vec<_>>());
             names = seen.iter().map(|(name, _)| {
                 let (name, blocks) = name.split_once(" in ").unwrap_or((name, ""));
-                kind(name, blocks == "640", t).to_string()
+                called(name, blocks)
             }).collect();
         }
         ensure!(times.iter().all(|t| t.len() == names.len()), "not the same launches each time");
@@ -118,12 +139,15 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
         }
         let whole: f64 = sums.values().map(|s| s.time).sum();
 
+        if long {
+            back(e)?;
+        }
         let launches = gpu.record(|| once(e))?;
         // each core's clock against the card's timer, which goes in steps: the largest difference is the nearest
         let mut zero = HashMap::<u64, f64>::new();
         let mut noted = vec![];
         for l in launches.iter().filter(|l| l.blocks <= BLOCKS) {
-            let which = (l.block.0 * l.block.1 < 1024) as usize;
+            let which = if l.name.starts_with("tile_") || l.name.starts_with("few_") { 2 } else { (l.block.0 * l.block.1 < 1024) as usize };
             watches[which].clear()?;
             let kernel = modules[which].kernel(&l.name)?;
             // SAFETY: the same kernel with the same arguments, whose buffers are all still there
@@ -135,7 +159,7 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
                 let ahead = r[3] as f64 / 1e3 - r[1] as f64 / MHZ;
                 zero.entry(r[0]).and_modify(|z| *z = z.max(ahead)).or_insert(ahead);
             }
-            noted.push((kind(&l.name, l.blocks == 640, t).to_string(), words));
+            noted.push((called(&l.name, &l.blocks.to_string()), words));
         }
         for (name, words) in noted {
             // for each core, when it had blocks
@@ -169,7 +193,11 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
         }
         // different experts in each layer
         let mut used = vec![];
-        if t > 0 {
+        if !long {
+            // the replays have left their traces
+            back(e)?;
+        }
+        if t > 0 && !long {
             e.forward(&prompt[n..n + t], t, None, Some(&mut |name: &str, _: usize, mut v: Vec<f32>| {
                 if name == "experts" {
                     v.sort_by(f32::total_cmp);
@@ -181,7 +209,7 @@ pub fn run(e: &mut Engine, prompt: &[usize], sizes: &[usize], spine: Option<&Spi
             e.keep(0);
         }
         let mut rows: Vec<(String, Sum, f64)> = sums.into_iter().map(|(name, s)| {
-            let bytes = if t > 0 { e.reads(&name, t, &used) } else { 0 };
+            let bytes = if t > 0 && !long { e.reads(&name, t, &used) } else { 0 };
             (name, s, bytes as f64 / MEMORY / 1e3)
         }).collect();
         rows.sort_by(|a, b| (b.1.time - b.2).total_cmp(&(a.1.time - a.2)));
