@@ -915,49 +915,54 @@ pub unsafe extern "ptx-kernel" fn spine_draw(
         put_if(place < BEST, sm + place * 8, v.to_bits());
         put_if(place < BEST, sm + place * 8 + 4, t as u32);
         barrier();
+        if uniform(t / 32 > 0) {
+            return;
+        }
         let first = get_f32(sm);
-        let mut p = [0f32; BEST];
-        let (mut all, mut n) = (0.0, 0);
-        while n < BEST {
-            p[n] = if n < top_k as usize { exp((get_f32(sm + n * 8) - first) * sharp) } else { 0.0 };
-            all += p[n];
-            n += 1;
-        }
-        // as sample.rs has it: those before which top_p is not reached
-        let (mut before, mut kept, mut n) = (0.0, 0.0, 0);
-        while n < BEST {
-            let own = p[n];
-            p[n] = if before < top_p * all { own } else { 0.0 };
-            before += own;
-            kept += p[n];
-            n += 1;
-        }
-        let r = inverse(kept);
-        let (mut left, mut drawn, mut n) = (chance * kept, 0, 0);
-        let mut done = chance < 0.0;
-        while n < BEST {
-            // rounding can leave a little at the end: then it is the last that can be
-            drawn = if !done && p[n] > 0.0 { n } else { drawn };
-            done = done || left < p[n];
-            left -= p[n];
-            n += 1;
-        }
-        let token = |n: usize| f32::from_bits(load_u32(tokens.add(get(sm + n * 8 + 4) as usize)));
-        let sure = p[0] * r;
-        let step = if sure < 0.9 { (sure * 10.0) as u32 as usize } else if sure < 0.97 { SURE - 2 } else { SURE - 1 };
-        let all_kept = load_f32(last.add(2)) * load_f32(table.add(step));
-        let next = if told == u32::MAX { token(drawn) } else { f32::from_bits(told) };
-        store_if(t == 0, out, if all_kept < least { f32::from_bits(u32::MAX) } else { next });
-        store_if(t == 0, out.add(1), sure);
-        store_if(t == 0, out.add(2), all_kept);
-        if hidden(t) < BEST {
-            store_if(true, out.add(3 + t), token(t));
-            let (mut mine, mut n) = (0.0, 0);
+        // compute all BEST exponentials in parallel across lanes 0..BEST, then reduce in exact serial order
+        let own = if t < BEST && t < top_k as usize { exp((get_f32(sm + t * 8) - first) * sharp) } else { 0.0 };
+        put_f32_if(t < BEST, keys + t * 4, own);
+        warp_sync();
+        if t == 0 {
+            let mut p = [0f32; BEST];
+            let (mut all, mut n) = (0.0, 0);
             while n < BEST {
-                mine = if n == t { p[n] } else { mine };
+                p[n] = get_f32(keys + n * 4);
+                all += p[n];
                 n += 1;
             }
-            store_if(true, out.add(3 + BEST + t), mine * r);
+            // as sample.rs has it: those before which top_p is not reached
+            let (mut before, mut kept, mut n) = (0.0, 0.0, 0);
+            while n < BEST {
+                let v = p[n];
+                p[n] = if before < top_p * all { v } else { 0.0 };
+                before += v;
+                kept += p[n];
+                n += 1;
+            }
+            let r = inverse(kept);
+            let (mut left, mut drawn, mut n) = (chance * kept, 0, 0);
+            let mut done = chance < 0.0;
+            while n < BEST {
+                // rounding can leave a little at the end: then it is the last that can be
+                drawn = if !done && p[n] > 0.0 { n } else { drawn };
+                done = done || left < p[n];
+                left -= p[n];
+                put_f32(keys + n * 4, p[n] * r);
+                n += 1;
+            }
+            let sure = p[0] * r;
+            let step = if sure < 0.9 { (sure * 10.0) as u32 as usize } else if sure < 0.97 { SURE - 2 } else { SURE - 1 };
+            let all_kept = load_f32(last.add(2)) * load_f32(table.add(step));
+            let next = if told == u32::MAX { f32::from_bits(load_u32(tokens.add(get(sm + drawn * 8 + 4) as usize))) } else { f32::from_bits(told) };
+            store_if(true, out, if all_kept < least { f32::from_bits(u32::MAX) } else { next });
+            store_if(true, out.add(1), sure);
+            store_if(true, out.add(2), all_kept);
+        }
+        warp_sync();
+        if t < BEST {
+            store_if(true, out.add(3 + t), f32::from_bits(load_u32(tokens.add(get(sm + t * 8 + 4) as usize))));
+            store_if(true, out.add(3 + BEST + t), get_f32(keys + t * 4));
         }
     }
 }
