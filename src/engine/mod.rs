@@ -296,7 +296,7 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
             dense_4096: k("dense_4096")?,
             exact: k("exact")?,
             coarse: k("coarse_2048")?,
-            mix: small.kernel(&format!("mix_{}", t.min(MAXT)))?,
+            mix: small.kernel(&format!("mix_{t}"))?,
             recurrent: large.kernel(&format!("recurrent_{}", t.min(MAXT)))?,
             route: k("route")?,
             gate_up: [k("gate_up_4")?, k("gate_up_5")?, k("gate_up_6")?, k("gate_up_14")?],
@@ -928,22 +928,17 @@ impl<'a> Engine<'a> {
     fn mix(&self, t: usize, w: &Mix, fresh: bool, next: [&Buffer; 2]) -> Result<()> {
         let s = &self.w;
         let [norm, dq, ds, uq, us, _] = &w.0;
-        let all = t;
-        for (first, t) in halves(t) {
-            // what fits the L2 cache, and after the last half only. With one or two tokens `mix` is done before that is there
-            let room = if first + t == all && all > 2 { AHEAD } else { 0 };
-            let a = next[0].bytes.min(room);
-            let bytes = [a, next[1].bytes.min(room - a)];
-            let at = |b: &Buffer, bytes: usize| b.ptr + (first * bytes) as u64;
-            let (last, inject) = if fresh { (s.nothing.ptr, s.nothing.ptr) } else { (at(&s.last, N * 4), at(&s.inject, HC * 4)) };
-            let args = [
-                at(&s.streams, D * 4), last, inject, norm.ptr, dq.ptr, ds.ptr, uq.ptr, us.ptr, at(&s.x, N * 4), at(&s.xq, N), at(&s.xs, N / 8),
-                at(&s.inject, HC * 4), s.parts.ptr, s.counter.ptr, next[0].ptr, next[1].ptr, bytes[0] as u64, bytes[1] as u64,
-            ];
-            // SAFETY: mix.rs's parameters, for at most MAXT tokens
-            unsafe { self.k.of(t).mix.launch(64 + if room > 0 { FREE } else { 0 }, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args)? };
-        }
-        Ok(())
+        // what fits the L2 cache. With one or two tokens `mix` is done before that is there
+        let room = if t > 2 { AHEAD } else { 0 };
+        let a = next[0].bytes.min(room);
+        let bytes = [a, next[1].bytes.min(room - a)];
+        let (last, inject) = if fresh { (s.nothing.ptr, s.nothing.ptr) } else { (s.last.ptr, s.inject.ptr) };
+        let args = [
+            s.streams.ptr, last, inject, norm.ptr, dq.ptr, ds.ptr, uq.ptr, us.ptr, s.x.ptr, s.xq.ptr, s.xs.ptr,
+            s.inject.ptr, s.parts.ptr, s.counter.ptr, next[0].ptr, next[1].ptr, bytes[0] as u64, bytes[1] as u64,
+        ];
+        // SAFETY: mix.rs's parameters, for at most WIDE tokens
+        unsafe { self.k.of(t).mix.launch(64 + if room > 0 { FREE } else { 0 }, (1024, 1), t.next_multiple_of(2) * 2304 + 576, &args) }
     }
 
     fn mixer(&self, t: usize, l: usize) -> Result<()> {
