@@ -7,6 +7,7 @@ pub mod check;
 pub mod comeback;
 pub mod first;
 pub mod hot;
+pub mod pair;
 pub mod picks;
 pub mod pictures;
 pub mod rows;

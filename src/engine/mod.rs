@@ -8,6 +8,7 @@ pub mod far;
 #[cfg(feature = "flash")]
 pub mod flash;
 pub mod gpu;
+pub mod pair;
 pub mod read;
 pub mod sample;
 pub mod spine;
@@ -112,8 +113,6 @@ pub enum Memory {
 pub struct Conversation {
     /// of each layer
     pub memory: Vec<Memory>,
-    /// its last rows of the engine's `words`, while another conversation is there
-    tail: Buffer,
     pub tokens: Vec<usize>,
     /// a pass has begun and not ended: if it failed, nobody knows what the states hold
     pub broken: bool,
@@ -150,7 +149,6 @@ impl Conversation {
         };
         Ok(Self {
             memory: m.layers.iter().map(memory).collect::<Result<_>>()?,
-            tail: gpu.zeros(beside::TAIL * D * 4)?,
             tokens: vec![],
             broken: false,
             notes: None,
@@ -159,6 +157,12 @@ impl Conversation {
             logged: 0,
             back: false,
         })
+    }
+    /// Of the last pass, only the first `n` tokens stay.
+    fn keep(&mut self, n: usize) {
+        assert!(n <= self.logged, "only the last short pass can be taken back");
+        self.tokens.truncate(self.tokens.len() - self.kept + n);
+        (self.logged, self.kept) = (n, n);
     }
 }
 
@@ -292,8 +296,9 @@ pub struct Engine<'a> {
     kv: Rc<Buffer>,
     /// slots of a layer in there, and blocks of its ring
     laid: [usize; 2],
-    /// the last inputs of the n-gram layer's convolution
+    /// the last inputs of the n-gram layer's convolution, and the other conversation's. That one is made for the first that comes
     words: Buffer,
+    second: Option<Buffer>,
     rope: Buffer,
     /// what each row of `rope` is for now, and how many of them are right for the conversation. Only images change them
     places: Vec<Site>,
@@ -435,13 +440,14 @@ impl Notes {
         (ring, position % HISTORY * row, row)
     }
     /// Keeps the last rows of `from`, which has `t` for the tokens from `position` on.
-    fn write(&self, spot: Spot, position: usize, from: &Buffer, t: usize) -> Result<()> {
+    /// Those rows begin at row `first`.
+    fn write(&self, spot: Spot, position: usize, from: &Buffer, first: usize, t: usize) -> Result<()> {
         // a pass of WIDE can be taken back, and 3 tokens before it are still wanted
         let mut k = t - t.min(WIDE);
         while k < t {
             let (ring, at, row) = self.row(spot, position + k);
             let n = (t - k).min(HISTORY - (position + k) % HISTORY);
-            ring.copy_part(at, from, k * row, n * row)?;
+            ring.copy_part(at, from, (first + k) * row, n * row)?;
             k += n;
         }
         Ok(())
@@ -687,7 +693,7 @@ impl<'a> Engine<'a> {
             landing: RefCell::new(gpu.store(Place::Ram, 5 * LANES * WIDE * 4)?),
         };
         let mixers_file = match mixers { Mixers::File(f) => Some(f), _ => None };
-        Ok(Self { c, other: None, half: 0, aside: None, joined: [0; 2], rough: false, kv, laid: [0; 2], words, rope, places, placed: 0, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
+        Ok(Self { c, other: None, half: 0, aside: None, joined: [0; 2], rough: false, kv, laid: [0; 2], words, second: None, rope, places, placed: 0, small, six, mixers_file, gpu, m, k, w, layers, ngram, head, views: Views::default(), eye: None, long, context, keep, pairs: true, chunks: true, quick: None, whole: Cell::new(true), asked: Cell::new(([0; 2], 1)), unsure: Cell::new(0), spy: None, laps: None })
     }
 
     /// Books the time since the last call under a name.
@@ -866,12 +872,16 @@ impl<'a> Engine<'a> {
     /// Notes what a layer reads (`query`: its index queries, once it has made them).
     pub fn note(&self, l: usize, query: bool, from: &Buffer, position: usize, t: usize) -> Result<()> {
         let Some(notes) = &self.c.notes else { return Ok(()) };
+        Self::spots(l, query).try_for_each(|p| notes.write(p, position, from, 0, t))
+    }
+    /// What the drafter wants to know of a layer: its index queries, or what it reads.
+    fn spots(l: usize, query: bool) -> impl Iterator<Item = Spot> {
         let find = |list: &[usize]| list.iter().position(|i| *i == l);
         let places = if query { [find(&READS).map(Spot::Query), None] } else { [find(&TAPS).map(Spot::Tap), find(&STATES).map(Spot::State)] };
-        places.into_iter().flatten().try_for_each(|p| notes.write(p, position, from, t))
+        places.into_iter().flatten()
     }
     pub fn note_hidden(&self, from: &Buffer, position: usize, t: usize) -> Result<()> {
-        self.c.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, t))
+        self.c.notes.as_ref().map_or(Ok(()), |n| n.write(Spot::Hidden, position, from, 0, t))
     }
     /// Lists the `keep` best of the first `blocks` index blocks for the last token, in DSpine 2's READS[i].
     /// Then `places` gets where they are on the card, if that is not the same.
@@ -926,11 +936,8 @@ impl<'a> Engine<'a> {
 
     /// Of the last pass, only the first `n` tokens stay.
     pub fn keep(&mut self, n: usize) {
-        assert!(n <= self.c.logged, "only the last short pass can be taken back");
-        self.c.logged = n;
-        self.c.tokens.truncate(self.c.tokens.len() - self.c.kept + n);
+        self.c.keep(n);
         self.placed = self.placed.min(self.c.tokens.len());
-        self.c.kept = n;
     }
 
     /// Checks `tokens` that a pass is about to take, and makes `rope` right for them and those before.

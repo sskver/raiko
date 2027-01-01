@@ -12,8 +12,6 @@ use crate::engine::gpu::Buffer;
 use crate::engine::{Conversation, Engine, Memory, Notes};
 use crate::shape::{D, IXD, POOL, RING};
 
-/// Rows of the n-gram layer's ring that a conversation takes along: its convolution looks 9 tokens back.
-pub const TAIL: usize = 9;
 /// Where a piece of memory may start.
 const ALIGN: usize = 256;
 
@@ -103,9 +101,9 @@ impl Engine<'_> {
             }
             None => None,
         };
-        let new = Conversation { memory, tail: self.gpu.zeros(TAIL * D * 4)?, tokens: vec![], broken: false, notes, far: None, kept: 0, logged: 0, back: true };
+        let new = Conversation { memory, tokens: vec![], broken: false, notes, far: None, kept: 0, logged: 0, back: true };
         self.wipe(&new)?;
-        self.leave()?;
+        self.exchange_words()?;
         self.aside = self.c.far.take();
         self.half = room(h);
         self.other = Some(std::mem::replace(&mut self.c, new));
@@ -132,24 +130,21 @@ impl Engine<'_> {
     /// Goes on with the other conversation.
     pub fn swap(&mut self) -> Result<()> {
         ensure!(self.other.is_some(), "there is no other conversation");
-        self.leave()?;
+        self.exchange_words()?;
         if let Some(other) = &mut self.other {
             std::mem::swap(&mut self.c, other);
-        }
-        for (at, ring) in self.last_words() {
-            self.words.copy_part(ring, &self.c.tail, at, D * 4)?;
         }
         self.placed = 0;
         self.c.notes.iter().for_each(Notes::forget_scores);
         Ok(())
     }
-    /// What the other conversation would write over.
-    fn leave(&self) -> Result<()> {
-        self.last_words().into_iter().try_for_each(|(at, ring)| self.c.tail.copy_part(at, &self.words, ring, D * 4))
-    }
-    /// Where the last rows of the n-gram layer's ring are, in the conversation's `tail` and in the ring.
-    fn last_words(&self) -> Vec<(usize, usize)> {
-        (1..=TAIL).map(|i| ((i - 1) * D * 4, (self.c.tokens.len() + RING - i) % RING * D * 4)).collect()
+    /// Each conversation has its own ring of the n-gram layer's last inputs.
+    fn exchange_words(&mut self) -> Result<()> {
+        if self.second.is_none() {
+            self.second = Some(self.gpu.zeros(RING * D * 4)?);
+        }
+        self.second.iter_mut().for_each(|s| std::mem::swap(s, &mut self.words));
+        Ok(())
     }
 
     /// Forgets the other conversation: this one has the whole card again.
