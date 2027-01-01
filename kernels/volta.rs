@@ -232,9 +232,9 @@ macro_rules! float_op {
 }
 float_op! {
     abs: "abs.f32";
-    exp2: "ex2.approx.f32";
-    inverse: "rcp.approx.f32";
-    inverse_sqrt: "rsqrt.approx.f32";
+    exp2: "ex2.approx.ftz.f32";
+    inverse: "rcp.approx.ftz.f32";
+    inverse_sqrt: "rsqrt.approx.ftz.f32";
 }
 #[inline(always)]
 pub fn sigmoid(x: f32) -> f32 {
@@ -485,7 +485,7 @@ pub unsafe fn last_block(counter: *mut u32, flag: usize, of: usize) -> bool {
 }
 
 float_op! {
-    log2: "lg2.approx.f32";
+    log2: "lg2.approx.ftz.f32";
 }
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
