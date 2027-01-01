@@ -297,7 +297,7 @@ fn kernels(gpu: &Gpu, small: bool) -> Result<(Kernels, read::Kernels)> {
             exact: k("exact")?,
             coarse: k("coarse_2048")?,
             mix: small.kernel(&format!("mix_{t}"))?,
-            recurrent: large.kernel(&format!("recurrent_{}", t.min(MAXT)))?,
+            recurrent: large.kernel(&format!("recurrent_{t}"))?,
             route: k("route")?,
             gate_up: [k("gate_up_4")?, k("gate_up_5")?, k("gate_up_6")?, k("gate_up_14")?],
             down: [k("down_4")?, k("down_5")?, k("down_6")?],
@@ -341,11 +341,6 @@ pub fn attention(l: usize) -> usize {
 /// How many of `n` tokens a short pass takes.
 pub fn fit(n: usize) -> usize {
     n.min(WIDE)
-}
-
-/// The parts of a pass, each with its first token and how many it has, for kernels that take no more than MAXT.
-fn halves(t: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..t).step_by(MAXT).map(move |first| (first, MAXT.min(t - first)))
 }
 
 /// Rings with what the last HISTORY tokens left at some places of the model, a token's in row position % HISTORY. So it does
@@ -960,17 +955,12 @@ impl<'a> Engine<'a> {
             Mixer::Recurrent { input: i, output: o, rest, history, state, log } => {
                 input(i, RECURRENT_ROWS)?;
                 let [gq, gs, conv, a, dt, norm] = rest;
-                for (first, t) in halves(t) {
-                    let at = |b: &Buffer, bytes: usize| b.ptr + (first * bytes) as u64;
-                    // the second half goes on from what the first has logged: the state itself must not know what may be taken back
-                    let kept = if first == 0 { self.logged } else { first };
-                    let args = [
-                        at(&s.rows, RECURRENT_ROWS * 4), at(&s.x, N * 4), gq.ptr, gs.ptr, conv.ptr, a.ptr, dt.ptr, norm.ptr, history.ptr, state.ptr,
-                        at(&s.y, NVH * HS), at(&s.ys, NVH * HS / 8), log.ptr, s.parts.ptr, s.counter.ptr, kept as u64, first as u64, pos + first as u64,
-                    ];
-                    // SAFETY: recurrent.rs's parameters
-                    unsafe { self.k.of(t).recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
-                }
+                let args = [
+                    s.rows.ptr, s.x.ptr, gq.ptr, gs.ptr, conv.ptr, a.ptr, dt.ptr, norm.ptr, history.ptr, state.ptr,
+                    s.y.ptr, s.ys.ptr, log.ptr, s.parts.ptr, s.counter.ptr, self.logged as u64, 0, pos,
+                ];
+                // SAFETY: recurrent.rs's parameters
+                unsafe { k.recurrent.launch(NVH * 2, (512, 1), t * (HS * 12 + 128), &args)? };
                 output(o)
             }
             Mixer::Attention { input: i, output: o, index, index_long: _, norms, k: keys, v: values, raw, pooled } => {

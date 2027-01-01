@@ -277,7 +277,7 @@ pub unsafe extern "ptx-kernel" fn recurrent_out(x: *const f32, input: *const f32
 }
 
 #[inline(always)]
-unsafe fn recurrent<const T: usize>(g: Args) {
+unsafe fn recurrent<const T: usize, const W: usize>(g: Args) {
     unsafe {
         let (t, h, half, sm) = (thread(), block() / 2, block() % 2, shared());
         let (warp, lane) = (t / 32, t % 32);
@@ -310,7 +310,7 @@ unsafe fn recurrent<const T: usize>(g: Args) {
                 read(if i >= 3 { new } else { old })
             };
             let w = [load4(g.conv.add(channel[0] * 4) as *const u32).map(f32::from_bits), load4(g.conv.add(channel[1] * 4) as *const u32).map(f32::from_bits)];
-            let mut x = [[0f32; 11]; 2];
+            let mut x = [[0f32; W]; 2];
             let mut i = 0;
             while i < T + 3 {
                 x[0][i] = row(i, 0);
@@ -430,12 +430,24 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         stamp(6);
 
         // the norm is over both halves of the head
-        let live = t < T * COLUMNS;
+        let first_t = if T > 8 { 8 } else { T };
+        let live = t < first_t * COLUMNS;
         let (k, c) = (if live { t / COLUMNS } else { 0 }, t % COLUMNS);
         let o = get_f32(out + (k * COLUMNS + c) * 4);
         let sum = lane_sum(o * o, 32);
         let squares = g.squares.add((k * VALUES + h) * 4);
         store_if(live && lane == 0, squares.add(half * 2 + c / 32), sum);
+        let (live2, k2, o2, squares2) = if T > 8 {
+            let live2 = t < (T - 8) * COLUMNS;
+            let k2 = if live2 { 8 + t / COLUMNS } else { 0 };
+            let o2 = get_f32(out + (k2 * COLUMNS + c) * 4);
+            let sum2 = lane_sum(o2 * o2, 32);
+            let squares2 = g.squares.add((k2 * VALUES + h) * 4);
+            store_if(live2 && lane == 0, squares2.add(half * 2 + c / 32), sum2);
+            (live2, k2, o2, squares2)
+        } else {
+            (false, 0, 0.0, squares)
+        };
         if VALUES == 32 {
             grid_barrier(g.counter, blocks() as u32);
         } else {
@@ -444,23 +456,43 @@ unsafe fn recurrent<const T: usize>(g: Args) {
         }
         stamp(7);
         // and the other half has read the old log
-        let logs = half == 0 && t < T * 64;
-        let (token, i) = (if logs { t / 64 } else { 0 }, t % 64);
-        let log = logs_at.add((token * VALUES + h) * LOG);
-        store_if(logs, log.add(i), get_f32(qk + ((token * 2 + 1) * S + i) * 4));
-        store_if(logs, log.add(64 + i), get_f32(qk + ((token * 2 + 1) * S + 64 + i) * 4));
-        store_if(logs && i == 0, log.add(2 * S), get_f32(each + token * 32 + 12));
+        if T <= 8 {
+            let logs = half == 0 && t < T * 64;
+            let (token, i) = (if logs { t / 64 } else { 0 }, t % 64);
+            let log = logs_at.add((token * VALUES + h) * LOG);
+            store_if(logs, log.add(i), get_f32(qk + ((token * 2 + 1) * S + i) * 4));
+            store_if(logs, log.add(64 + i), get_f32(qk + ((token * 2 + 1) * S + 64 + i) * 4));
+            store_if(logs && i == 0, log.add(2 * S), get_f32(each + token * 32 + 12));
+        } else if hidden(half) == 0 && hidden(warp) < T {
+            let log = logs_at.add((warp * VALUES + h) * LOG);
+            store4(log.add(lane * 4), get4_f32(qk + ((warp * 2 + 1) * S + lane * 4) * 4));
+            store_if(lane == 0, log.add(2 * S), get_f32(each + warp * 32 + 12));
+        }
 
-        let sum = read4_shared_l2(squares as *const u32).map(f32::from_bits);
         let c = half * COLUMNS + c;
+        let norm_c = load_f32(g.norm.add(c));
+        let sum = read4_shared_l2(squares as *const u32).map(f32::from_bits);
         let gate = load_f32(g.input.add(k * INPUT + CHANNELS + h * S + c));
         let r = inverse_sqrt(fma((sum[0] + sum[1]) + (sum[2] + sum[3]), 1.0 / S as f32, 1e-6));
-        let (q, s) = quantize(o * r * load_f32(g.norm.add(c)) * sigmoid(gate), 127.0);
+        let (q, s) = quantize(o * r * norm_c * sigmoid(gate), 127.0);
         let at = (k * VALUES + h) * S + c;
         store_byte_if(live, g.y.add(at), q);
         store_if(live && lane == 0, g.y_scale.add(at / 32), s);
+        if T > 8 {
+            let sum2 = read4_shared_l2(squares2 as *const u32).map(f32::from_bits);
+            let gate2 = load_f32(g.input.add(k2 * INPUT + CHANNELS + h * S + c));
+            let r2 = inverse_sqrt(fma((sum2[0] + sum2[1]) + (sum2[2] + sum2[3]), 1.0 / S as f32, 1e-6));
+            let (q2, s2) = quantize(o2 * r2 * norm_c * sigmoid(gate2), 127.0);
+            let at2 = (k2 * VALUES + h) * S + c;
+            store_byte_if(live2, g.y.add(at2), q2);
+            store_if(live2 && lane == 0, g.y_scale.add(at2 / 32), s2);
+        }
         stamp(8);
     }
+}
+
+const fn conv_window(t: usize) -> usize {
+    if t > 8 { t + 3 } else { 11 }
 }
 
 macro_rules! recurrent {
@@ -472,7 +504,7 @@ macro_rules! recurrent {
             squares: *mut f32, counter: *mut u32, kept: u32, first: u32, position: u32,
         ) {
             unsafe {
-                recurrent::<$t>(Args {
+                recurrent::<$t, { conv_window($t) }>(Args {
                     input, x, gates_q, gates_s, conv, a, dt, norm, history, state, y, y_scale, log, squares, counter, kept: kept as usize, first: first as usize, position: position as usize,
                 })
             }
@@ -488,4 +520,12 @@ recurrent! {
     recurrent_6: 6;
     recurrent_7: 7;
     recurrent_8: 8;
+    recurrent_9: 9;
+    recurrent_10: 10;
+    recurrent_11: 11;
+    recurrent_12: 12;
+    recurrent_13: 13;
+    recurrent_14: 14;
+    recurrent_15: 15;
+    recurrent_16: 16;
 }
