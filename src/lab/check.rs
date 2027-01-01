@@ -954,11 +954,25 @@ pub fn walk(e: &mut Engine, spine: &Spine, texts: &[Vec<usize>]) -> Result<()> {
     for text in texts {
         println!("text {} {}", text[0], text.len() - 1);
         let mut rows = vec![];
+        let mut targets = vec![];
         let model = walk_text(e, text, &odds, |e, n, told| {
+            targets.push(odds.target(&e.top(1, 20)?[0]));
             rows.push((n, spine.drafts(e, told[0], How { sampler: &mut s, likeliest: false, least: 0.0, told: &told[1..] })?));
             Ok(())
         })?;
         let (start, text) = (text[0], &text[1..]);
+        // for each draft: how much of its odds and the model's is the same (so often it can be kept), the model's best token and its odds,
+        // where the drafter has that one, and how sure the drafter is of its own best
+        for (n, drafts) in rows.iter().filter(|_| std::env::var("WHY").is_ok()) {
+            for (i, d) in drafts.iter().enumerate() {
+                let Some(model) = targets.get(n + 1 + i - start) else { break };
+                let same: f32 = model.iter().map(|(t, p)| d.odds.iter().find(|o| o.0 == *t).map_or(0.0, |o| o.1.min(*p))).sum();
+                let best = model.iter().max_by(|a, b| a.1.total_cmp(&b.1)).copied().unwrap_or((0, 0.0));
+                let place = d.odds.iter().filter(|o| o.1 > d.odds.iter().find(|o| o.0 == best.0).map_or(0.0, |o| o.1)).count();
+                let there = d.odds.iter().any(|o| o.0 == best.0);
+                println!("why {} {i} {same:.4} {} {:.4} {} {:.4} {}", n - start, best.0, best.1, if there { place as i32 } else { -1 }, d.odds.iter().map(|o| o.1).fold(0.0, f32::max), text[n + 1 + i]);
+            }
+        }
         for (n, drafts) in rows {
             print!("dspine {}", n - start);
             chances(&drafts, &text[n + 1..], &model[n + 1..]).iter().for_each(|(sure, kept)| print!(" {sure:.5} {kept:.5}"));
