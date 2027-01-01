@@ -458,6 +458,10 @@ fn save_rows(shelf: &mut Shelf, e: &Engine) -> Result<bool> {
 
 /// The shortest way between two snapshots that is worth one.
 const NEAR: usize = 32;
+/// With fewer new tokens than this no snapshot is taken on the way, for that costs a pass more, 11 to 16 ms. There is one where the
+/// last answer ended, and from there so many are read again in 0.3 s. Claude Code went on behind the answer in 130 of 132 turns, and
+/// never back to just before it.
+const SOON: usize = 1024;
 /// Tokens between two on the way through a long prompt: one after every full pass, so that a change in an old message
 /// costs no more than a pass. The states take about 7 ms, the keys and values are only saved once.
 const FAR: usize = read::MOST;
@@ -484,6 +488,7 @@ pub fn read_while(
         }
     };
     let (mut at, mut last) = (known, known);
+    let marks = if known > 0 && prompt.len() - known < SOON { &[] } else { marks };
     while at < prompt.len() {
         if !go_on(known) {
             if let Some(cache) = cache.filter(|_| at > last) {
