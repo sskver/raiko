@@ -158,7 +158,7 @@ pub struct Spine<'a> {
     share: Buffer,
     core_head: Matrix,
     core_embed: Buffer,
-    ask: [Matrix; 3],
+    ask: [Matrix; 2],
     last_norm: Buffer,
     /// the last part's halves for a row and for the token before, its way down, its norms
     tail: [Matrix; 3],
@@ -195,7 +195,7 @@ impl<'a> Spine<'a> {
         let mut k = HashMap::new();
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
-            "spine_next", "spine_gate_q", "spine_round", "spine_seen", "spine_look", "spine_look_8", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
+            "spine_next", "spine_gate_q", "spine_round", "spine_seen", "spine_look", "spine_look_8", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q", "spine_norm_q_2",
             "dense_512_3", "dense_512_4", "dense_512_5", "dense1_2048_3", "dense1_2048_4", "dense1_2048_5", "dense_2048_3", "dense_2048_4", "dense_2048_5", "dense_2048_8", "dense_4096_4", "dense_4096_5", "dense_6144_4", "dense_6144_5", "recurrent_4", "recurrent_5",
             "coarse_2048_3", "coarse_2048_4", "coarse_2048_5", "coarse_2048_8", "coarse_4096_4", "coarse_4096_5", "coarse_6144_4", "coarse_6144_5",
             "dense_512_6", "dense_512_7", "dense1_2048_6", "dense1_2048_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
@@ -267,6 +267,13 @@ impl<'a> Spine<'a> {
             let large = floats(name)?.len() > 6 * N;
             first.insert(name.clone(), if large { gpu.upload(file.raw(name)?)? } else { vector(name)? });
         }
+        // pack batched norm weights so `spine_norm` runs in 3 launches instead of 9
+        let aux_norms: Vec<f32> = (0..5).map(|i| floats(&format!("aux_fusion.norms.{i}.weight"))).collect::<Result<Vec<_>>>()?.concat();
+        first.insert("aux_fusion.norms".into(), gpu.upload(&aux_norms)?);
+        for part in ["mtp_slot0", "slot_init"] {
+            let both = [floats(&format!("{part}.enorm.weight"))?, floats(&format!("{part}.hnorm.weight"))?].concat();
+            first.insert(format!("{part}.both_norms"), gpu.upload(&both)?);
+        }
         let share: Vec<f32> = floats("layer_fusion_weights")?
             .chunks_exact(6)
             .flat_map(|w| {
@@ -315,7 +322,7 @@ impl<'a> Spine<'a> {
             share: gpu.upload(&share)?,
             core_head: rough(&table("output.weight", &mut core.iter().copied())?)?,
             core_embed: gpu.upload(&table("token_embd.weight", &mut core.iter().copied())?.iter().map(|v| bf16::from_f32(*v).to_bits()).collect::<Vec<_>>())?,
-            ask: [matrix(&floats("bridge.pfx_q.weight")?)?, matrix(&floats("bridge.pfx_k.weight")?)?, matrix(&floats("bridge.pfx_v.weight")?)?],
+            ask: [matrix(&floats("bridge.pfx_q.weight")?)?, matrix(&[floats("bridge.pfx_k.weight")?, floats("bridge.pfx_v.weight")?].concat())?],
             last_norm: vector("norm.weight")?,
             tail: [rough(&tail(0)?)?, self::matrix(gpu, &tail(1)?, true)?, self::matrix(gpu, &floats("tail_corrector.down_proj.weight")?, true)?],
             tail_norms: [vector("tail_corrector.h_norm.weight")?, vector("tail_corrector.embed_norm.weight")?],
@@ -693,22 +700,16 @@ impl<'a> Spine<'a> {
             }
             Ok(())
         };
-        let norm = |x: u64, gamma: &str, y: u64| self.run("spine_norm", 1, 256, 32, &[x, w(gamma), y, 0]);
         let silu = |x: u64, y: u64, values: usize| self.run("spine_gate", values / 256, 256, 0, &[x, 0, y]);
         let add = |x: u64, base: u64, y: u64, values: usize| self.run("spine_add", values / 256, 256, 0, &[x, base, y, N as u64, 1f32.to_bits() as u64]);
 
-        for i in 0..5 {
-            norm(self.at("six", i * N), &format!("aux_fusion.norms.{i}.weight"), self.at("rms", i * N))?;
-        }
+        self.run("spine_norm", 5, 256, 32, &[b("six"), 0, w("aux_fusion.norms"), b("rms"), N as u64])?;
         self.plain("aux_fusion.down.weight", "", b("rms"), b("t1"), 5 * N)?;
         silu(b("t1"), b("low"), 512)?;
         self.plain("aux_fusion.up.weight", "", b("low"), b("fused"), 512)?;
         add(self.at("six", 5 * N), 0, b("fused"), N)?;
         look("h_fused", "fused")?;
-        let both = |part: &str| -> Result<()> {
-            norm(b("raw"), &format!("{part}.enorm.weight"), b("both"))?;
-            norm(b("fused"), &format!("{part}.hnorm.weight"), self.at("both", N))
-        };
+        let both = |part: &str| self.run("spine_norm", 2, 256, 32, &[b("raw"), b("fused"), w(&format!("{part}.both_norms")), b("both"), N as u64]);
         both("mtp_slot0")?;
         self.plain("mtp_slot0.eh_proj.weight", "mtp_slot0.gate", b("both"), b("first"), 2 * N)?;
         look("mtp_delta", "first")?;
@@ -782,12 +783,10 @@ impl<'a> Spine<'a> {
         self.round(b("x"), b("t2"), w.read_scale, x, ask * N)?;
         self.dense(&self.core_head, ask, x, N, b("rows"))?;
         self.run("spine_guess", ask, 256, 256, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
-        self.run("spine_norm_q", rows, 1024, 128, &[b("y3"), b("raw"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
-        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), 0, w.norms[2].ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q_2", 2 * rows, 1024, 128, &[b("y3"), b("raw"), w.norms[1].ptr, b("t2"), t[0], t[1], b("h"), w.norms[2].ptr, b("x"), x[0], x[1], rows as u64])?;
         self.dense(&self.ask[0], rows, x, N, b("turned_q"))?;
         self.dense(&self.ask[1], rows, t, N, b("turned_k"))?;
-        self.dense(&self.ask[2], rows, t, N, b("t1"))?;
-        self.run("spine_tell", rows, 256, 0, &[b("turned_q"), b("turned_k"), b("t1"), b("t2")])?;
+        self.run("spine_tell", rows, 256, 0, &[b("turned_q"), b("turned_k"), b("t2")])?;
         self.round(b("t2"), 0, 0.0, t, rows * NARROW)?;
         self.dense(&w.write, rows, t, NARROW, b("t2"))?;
         self.run("spine_write", rows, 256, 32, &[b("h"), b("t2"), w.write_scale.to_bits() as u64])
