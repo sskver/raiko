@@ -81,6 +81,17 @@ const ANSWER: usize = 5;
 /// Drafts end where all of them together are kept less often. Between 0.2 and 0.4 it hardly matters.
 const LEAST: f32 = 0.25;
 
+/// How many drafts to prepare. Those that nobody asks for cost time too: 4 rows are 0.4 ms cheaper than 7, and 5 are 0.25. `lately` is how
+/// many were worth trying, on average over the last rounds or so. Worked out with `raiko walk`: +2% in chat and thoughts, agent steps as before.
+fn rows(lately: f32) -> usize {
+    if lately < 3.0 { 4 } else if lately < 4.0 { 5 } else { shape::SPINE_ROWS }
+}
+/// The average after a round that had `rows` and tried `used` of them. If it tried all, there might have been more.
+fn learn(lately: f32, rows: usize, used: usize) -> f32 {
+    let used = if used == rows && rows < shape::SPINE_ROWS { used as f32 + 1.5 } else { used as f32 };
+    0.8 * lately + 0.2 * used
+}
+
 pub struct Written {
     pub text: Vec<usize>,
     /// the first one is from reading
@@ -149,6 +160,7 @@ pub fn generate(
     });
     // passes with the drafter's and copied drafts after them, and how many of the latter were kept
     let (mut extended, mut further) = (0, 0);
+    let mut lately = 3.5;
     let mut copied = (0, 0, 0);
     let gpu = e.gpu.clone();
     let watched = |f: &mut dyn FnMut() -> Result<()>| if o.watch { gpu.time(f) } else { f().map(|_| 0.0) };
@@ -164,11 +176,13 @@ pub fn generate(
         if let Some(s) = spine.filter(|_| !copy) {
             let least = o.sure.unwrap_or(LEAST);
             let (sampler, likeliest) = (&mut o.sampler, o.likeliest);
+            s.rows.set(rows(lately));
             busy[0] = watched(&mut || {
                 drafts = s.drafts(e, anchor, How { sampler: &mut *sampler, likeliest, least, told: &[] })?;
                 Ok(())
             })?;
             drafting += pass.elapsed().as_secs_f64();
+            lately = learn(lately, s.rows.get(), drafts.len());
             let more = copies.as_ref().filter(|_| drafts.len() == shape::SPINE_ROWS).map_or(vec![], |c| c.further(&drafts));
             extended += !more.is_empty() as usize;
             drafts.extend(more);

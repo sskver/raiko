@@ -146,6 +146,8 @@ pub struct Spine<'a> {
     m: &'a Model,
     gpu: Gpu,
     k: HashMap<String, Kernel>,
+    /// drafts that are prepared: 4, 5 or ROWS. No row looks at a later one, so the first are the same
+    pub rows: Cell<usize>,
     layers: Vec<Layer>,
     bridges: Vec<Bridge>,
     /// what the first rows are made with, by its name: matrices as bf16, vectors as f32
@@ -189,6 +191,8 @@ impl<'a> Spine<'a> {
         for name in [
             "spine_dense_1", "spine_norm", "spine_gate", "spine_add", "spine_slots", "spine_context", "spine_turn", "spine_guess", "spine_tell", "spine_write", "spine_conv",
             "spine_next", "spine_gate_q", "spine_round", "spine_seen", "spine_look", "spine_look_8", "spine_gather", "spine_sift", "spine_embed", "spine_mingle", "spine_score", "spine_draw", "spine_norm_q",
+            "dense_512_3", "dense_512_4", "dense_512_5", "dense_2048_3", "dense_2048_4", "dense_2048_5", "dense_2048_8", "dense_4096_4", "dense_4096_5", "dense_6144_4", "dense_6144_5", "recurrent_4", "recurrent_5",
+            "coarse_2048_3", "coarse_2048_4", "coarse_2048_5", "coarse_2048_8", "coarse_4096_4", "coarse_4096_5", "coarse_6144_4", "coarse_6144_5",
             "dense_512_6", "dense_512_7", "dense_2048_1", "dense_2048_6", "dense_2048_7", "dense_2048_10", "dense_4096_1", "dense_4096_7", "dense_6144_7", "spine_past", "recurrent_7", "top", "coarse_2048_1", "coarse_2048_6", "coarse_2048_7", "coarse_2048_10", "coarse_after_2048", "coarse_after_4096", "coarse_4096_1", "coarse_4096_7", "coarse_6144_7", "coarse_10240_1", "coarse_12288_1",
         ] {
             k.insert(name.to_string(), module.kernel(name)?);
@@ -291,6 +295,7 @@ impl<'a> Spine<'a> {
             Ok(rows.chunks_exact(N).skip(part).step_by(2).flatten().copied().collect())
         };
         Ok(Self {
+            rows: Cell::new(ROWS),
             m,
             gpu: gpu.clone(),
             k,
@@ -556,14 +561,15 @@ impl<'a> Spine<'a> {
             }
             Ok(())
         };
-        const ALL: usize = ROWS * N;
+        let rows = self.rows.get();
+        let all = rows * N;
         self.start(seen, &mut tap)?;
-        self.run("spine_norm_q", ROWS, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), self.layers[0].attention.norm.ptr, b("x"), x[0], x[1]])?;
         for (l, layer) in self.layers.iter().enumerate() {
-            look(&mut tap, &format!("h_in{l}"), "h", ALL)?;
+            look(&mut tap, &format!("h_in{l}"), "h", all)?;
             let begin = |half: &Half, to: [u64; 2]| -> Result<()> {
-                self.dense(&half.dynamic, ROWS, x, N, b("dynamic"))?;
-                self.run("spine_conv", ROWS * 8, 256, 0, &[b("x"), b("dynamic"), half.base.ptr, b("conv"), to[0], to[1]])
+                self.dense(&half.dynamic, rows, x, N, b("dynamic"))?;
+                self.run("spine_conv", rows * 8, 256, 0, &[b("x"), b("dynamic"), half.base.ptr, b("conv"), to[0], to[1]])
             };
             // the recurrent part wants it after the model's last three inputs
             let first = match (&layer.recurrent, RECURRENT[l]) {
@@ -573,18 +579,18 @@ impl<'a> Spine<'a> {
             let end = |half: &Half, parts: [u64; 3], more: u64, norm: &Buffer| {
                 let base = half.base.ptr + (2 * N * 4) as u64;
                 let args = [parts[0], parts[1], parts[2], self.at("dynamic", 256), base, more, b("h"), norm.ptr, b("x"), x[0], x[1]];
-                self.run("spine_next", ROWS, 1024, 128, &args)
+                self.run("spine_next", rows, 1024, 128, &args)
             };
 
             begin(&layer.attention, first)?;
-            look(&mut tap, &format!("ak{l}"), "dynamic", ROWS * 512)?;
-            look(&mut tap, &format!("hnc_a{l}"), "conv", ALL)?;
+            look(&mut tap, &format!("ak{l}"), "dynamic", rows * 512)?;
+            look(&mut tap, &format!("hnc_a{l}"), "conv", all)?;
             self.attention(l, layer, seen, first)?;
-            look(&mut tap, &format!("ao_raw{l}"), "y", ALL)?;
-            self.round(b("y"), 0, 0.0, t, ALL)?;
-            self.dense(&layer.adapt[0], ROWS, t, N, b("t1"))?;
-            self.run("spine_gate_q", ROWS * NARROW / 256, 256, 0, &[b("t1"), NARROW as u64, NARROW as u64, 0, t[0], t[1]])?;
-            self.dense(&layer.adapt[1], ROWS, t, NARROW, b("y2"))?;
+            look(&mut tap, &format!("ao_raw{l}"), "y", all)?;
+            self.round(b("y"), 0, 0.0, t, all)?;
+            self.dense(&layer.adapt[0], rows, t, N, b("t1"))?;
+            self.run("spine_gate_q", rows * NARROW / 256, 256, 0, &[b("t1"), NARROW as u64, NARROW as u64, 0, t[0], t[1]])?;
+            self.dense(&layer.adapt[1], rows, t, NARROW, b("y2"))?;
             let mut third = 0;
             if let (Some(r), Some((state, _))) = (&layer.recurrent, RECURRENT[l]) {
                 self.recurrent(r, seen, state)?;
@@ -594,32 +600,32 @@ impl<'a> Spine<'a> {
             end(&layer.attention, [b("y"), b("y2"), third], 0, bridge.map_or(&layer.mlp.norm, |b| &b.norms[0]))?;
             if let Some(bridge) = bridge {
                 self.bridge(bridge)?;
-                self.run("spine_norm_q", ROWS, 1024, 128, &[b("h"), layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
+                self.run("spine_norm_q", rows, 1024, 128, &[b("h"), layer.mlp.norm.ptr, b("x"), x[0], x[1]])?;
             }
-            look(&mut tap, &format!("h_mid{l}"), "h", ALL)?;
+            look(&mut tap, &format!("h_mid{l}"), "h", all)?;
 
             begin(&layer.mlp, c)?;
-            self.dense(&layer.gate_up, ROWS, c, N, b("rows"))?;
-            self.run("spine_gate_q", ROWS * FF_ROWS / 256, 256, 0, &[b("rows"), 2 * FF_ROWS as u64, FF_ROWS as u64, 1, t[0], t[1]])?;
-            self.dense(&layer.down, ROWS, t, FF_ROWS, b("y"))?;
-            look(&mut tap, &format!("mo{l}"), "y", ALL)?;
+            self.dense(&layer.gate_up, rows, c, N, b("rows"))?;
+            self.run("spine_gate_q", rows * FF_ROWS / 256, 256, 0, &[b("rows"), 2 * FF_ROWS as u64, FF_ROWS as u64, 1, t[0], t[1]])?;
+            self.dense(&layer.down, rows, t, FF_ROWS, b("y"))?;
+            look(&mut tap, &format!("mo{l}"), "y", all)?;
             let (more, norm) = self.layers.get(l + 1).map_or((0, &self.last_norm), |n| (self.at("contexts", (l + 1) * N), &n.attention.norm));
             end(&layer.mlp, [b("y"), 0, 0], more, norm)?;
         }
-        look(&mut tap, "h_raw", "x", ALL)?;
+        look(&mut tap, "h_raw", "x", all)?;
 
         // the head, and the tokens that can come at each place
-        self.run("coarse_2048_7", 640, 256, ALL * 9 / 8, &[self.head[0].ptr, self.head[1].ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
-        self.run("top", ROWS * LANES / 256, 256, 0, &[self.logits.ptr, b("t1")])?;
-        self.run("spine_sift", ROWS, 256, 128, &[b("t1"), b("tokens"), b("t2")])?;
+        self.run(&format!("coarse_2048_{rows}"), 640, 256, all * 9 / 8, &[self.head[0].ptr, self.head[1].ptr, x[0], x[1], self.logits.ptr, VOCAB as u64])?;
+        self.run("top", rows * LANES / 256, 256, 0, &[self.logits.ptr, b("t1")])?;
+        self.run("spine_sift", rows, 256, 128, &[b("t1"), b("tokens"), b("t2")])?;
 
         // the last part: a token depends on the one before
-        self.run("spine_norm_q", ROWS, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
-        self.dense(&self.tail[0], ROWS, c, N, b("rows"))?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("x"), self.tail_norms[0].ptr, b("conv"), c[0], c[1]])?;
+        self.dense(&self.tail[0], rows, c, N, b("rows"))?;
         let greedy = likeliest || sampler.temperature <= 0.0;
         let sharp = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 };
         let [head, scales] = e.head_rows();
-        for s in 0..ROWS {
+        for s in 0..rows {
             let (out, tokens) = (|s: usize| self.at("out", s * SPINE_OUT), self.at("tokens", s * SPINE_CANDIDATES));
             self.run("spine_embed", 1, 256, 32, &[out(s), self.embed[0].ptr(), self.embed[1].ptr(), self.tail_norms[1].ptr, t[0], t[1]])?;
             let after = |w: &Matrix, width: usize, y: u64| {
@@ -642,7 +648,7 @@ impl<'a> Spine<'a> {
             self.run("spine_draw", 1, 256, SPINE_BEST * 8 + SPINE_CANDIDATES * 4, &[&[b("scores"), tokens, out(s + 1)], &how[..]].concat())?;
         }
         self.gpu.sync()?;
-        let out = self.b["out"].read_f32((ROWS + 1) * SPINE_OUT)?;
+        let out = self.b["out"].read_f32((rows + 1) * SPINE_OUT)?;
         let draft = |o: &[f32]| {
             let token = |v: f32| v.to_bits() as usize;
             let all = o[3..][..SPINE_BEST].iter().map(|t| token(*t)).zip(o[3 + SPINE_BEST..].iter().copied()).filter(|o| o.1 > 0.0);
@@ -690,20 +696,21 @@ impl<'a> Spine<'a> {
 
         self.plain("context_proj.weight", "", b("six"), b("base"), 6 * N)?;
         self.run("spine_context", 5 * 8, 256, 0, &[b("base"), b("six"), self.share.ptr, b("t1")])?;
+        let rows = self.rows.get();
         let [q, s] = [b("tq"), b("ts")];
         self.run("spine_norm_q", LAYERS, 1024, 128, &[b("t1"), w("context_norm.weight"), b("t2"), q, s])?;
         for (l, layer) in self.layers.iter().enumerate() {
             self.dense(&layer.inject, 1, [q + (l * N) as u64, s + (l * N / 8) as u64], N, self.at("contexts", l * N))?;
         }
         look("ctxd0", "contexts")?;
-        add(b("contexts"), b("h"), ROWS * N)
+        add(b("contexts"), b("h"), rows * N)
     }
 
     /// The first convolution to "y".
     fn attention(&self, l: usize, layer: &Layer, seen: &Inputs, c: [u64; 2]) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let t = [b("tq"), b("ts")];
-        self.dense(&layer.qkv, ROWS, c, N, b("rows"))?;
+        let (t, rows) = ([b("tq"), b("ts")], self.rows.get());
+        self.dense(&layer.qkv, rows, c, N, b("rows"))?;
         let [q_norm, k_norm, q_scale, sinks] = layer.rest.each_ref().map(|b| b.ptr);
         let keys = 2 * NQH * HD;
         let stride = QKV as u64;
@@ -716,17 +723,17 @@ impl<'a> Spine<'a> {
         let which = [list.ptr, seen.far as u64, seen.near as u64, seen.blocks as u64, seen.len as u64, seen.home[l][0], seen.home[l][1], seen.home[l][2]];
         self.run(if seen.small { "spine_look_8" } else { "spine_look" }, NKV * shares, 256, 93_184, &[&[b("turned_q"), k, v], &which[..], &[self.part.ptr, b("sums")]].concat())?;
         let args = [b("turned_q"), b("turned_k"), b("rows"), stride, (keys + NKV * HD) as u64, self.part.ptr, b("sums"), shares as u64, sinks, t[0], t[1]];
-        self.run("spine_gather", ROWS * NQH, 256, 256, &args)?;
-        self.dense(&layer.output, ROWS, t, NQH * HD, b("y"))
+        self.run("spine_gather", rows * NQH, 256, 256, &args)?;
+        self.dense(&layer.output, rows, t, NQH * HD, b("y"))
     }
 
     /// The first convolution and the model's state to "y3".
     fn recurrent(&self, r: &Recurrent, seen: &Inputs, state: usize) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
-        let t = [b("tq"), b("ts")];
+        let (t, rows) = ([b("tq"), b("ts")], self.rows.get());
         // the model's last three inputs, then the rows, which spine_conv put there
         let [ten, tens] = TENS[state];
-        self.dense(&r.input, ROWS + 3, [b(ten), b(tens)], N, b("rows"))?;
+        self.dense(&r.input, rows + 3, [b(ten), b(tens)], N, b("rows"))?;
         self.run("spine_past", 3 * NCH / 1024, 256, 0, &[b("rows"), RECURRENT_ROWS as u64, b("history"), NCH as u64])?;
         let [conv, a, dt, norm] = r.rest.each_ref().map(|b| b.ptr);
         let [model, log] = seen.states[state];
@@ -735,31 +742,32 @@ impl<'a> Spine<'a> {
             self.at("rows", 3 * RECURRENT_ROWS), b("conv"), r.gates.q.ptr, r.gates.s.ptr, conv, a, dt, norm, b("history"), model, t[0], t[1], log, b("t1"),
             b("zero") + (ROOM * 4 - 8) as u64, seen.logged as u64, WIDE as u64, 3,
         ];
-        self.run("recurrent_7", NVH * 2, 512, ROWS * (HS * 12 + 128), &args)?;
-        self.dense(&r.output, ROWS, t, NVH * HS, b("y3"))
+        self.run(&format!("recurrent_{rows}"), NVH * 2, 512, rows * (HS * 12 + 128), &args)?;
+        self.dense(&r.output, rows, t, NVH * HS, b("y3"))
     }
 
     /// Changes "h". Its first norm of it is in "x" already.
     fn bridge(&self, w: &Bridge) -> Result<()> {
         let b = |name: &str| self.b[name].ptr;
         let (x, t) = ([b("xq"), b("xs")], [b("tq"), b("ts")]);
-        const ASK: usize = ROWS - 1;
-        self.dense(&w.read, ASK, x, N, b("t1"))?;
-        self.run("spine_gate_q", ASK * NARROW / 256, 256, 0, &[b("t1"), 2 * NARROW as u64, NARROW as u64, 1, t[0], t[1]])?;
-        self.dense(&w.read_up, ASK, t, NARROW, b("t2"))?;
-        self.round(b("x"), b("t2"), w.read_scale, x, ASK * N)?;
-        self.dense(&self.core_head, ASK, x, N, b("rows"))?;
+        let rows = self.rows.get();
+        let ask = rows - 1;
+        self.dense(&w.read, ask, x, N, b("t1"))?;
+        self.run("spine_gate_q", ask * NARROW / 256, 256, 0, &[b("t1"), 2 * NARROW as u64, NARROW as u64, 1, t[0], t[1]])?;
+        self.dense(&w.read_up, ask, t, NARROW, b("t2"))?;
+        self.round(b("x"), b("t2"), w.read_scale, x, ask * N)?;
+        self.dense(&self.core_head, ask, x, N, b("rows"))?;
         self.b["y3"].copy(0, &self.b["raw"], N * 4)?;
-        self.run("spine_guess", ASK, 256, 160, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
-        self.run("spine_norm_q", ROWS, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
-        self.run("spine_norm_q", ROWS, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
-        self.dense(&self.ask[0], ROWS, x, N, b("turned_q"))?;
-        self.dense(&self.ask[1], ROWS, t, N, b("turned_k"))?;
-        self.dense(&self.ask[2], ROWS, t, N, b("t1"))?;
-        self.run("spine_tell", ROWS, 256, 0, &[b("turned_q"), b("turned_k"), b("t1"), b("t2")])?;
-        self.round(b("t2"), 0, 0.0, t, ROWS * NARROW)?;
-        self.dense(&w.write, ROWS, t, NARROW, b("t2"))?;
-        self.run("spine_write", ROWS, 256, 32, &[b("h"), b("t2"), w.write_scale.to_bits() as u64])
+        self.run("spine_guess", ask, 256, 160, &[b("rows"), self.core_embed.ptr, self.at("y3", N), w.sharp.to_bits() as u64])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("y3"), w.norms[1].ptr, b("t2"), t[0], t[1]])?;
+        self.run("spine_norm_q", rows, 1024, 128, &[b("h"), w.norms[2].ptr, b("x"), x[0], x[1]])?;
+        self.dense(&self.ask[0], rows, x, N, b("turned_q"))?;
+        self.dense(&self.ask[1], rows, t, N, b("turned_k"))?;
+        self.dense(&self.ask[2], rows, t, N, b("t1"))?;
+        self.run("spine_tell", rows, 256, 0, &[b("turned_q"), b("turned_k"), b("t1"), b("t2")])?;
+        self.round(b("t2"), 0, 0.0, t, rows * NARROW)?;
+        self.dense(&w.write, rows, t, NARROW, b("t2"))?;
+        self.run("spine_write", rows, 256, 32, &[b("h"), b("t2"), w.write_scale.to_bits() as u64])
     }
 }
 

@@ -102,6 +102,9 @@ dense! {
     dense_256_2: 1, 4, 2, true;
     dense_256_3: 1, 4, 3, true;
     dense_256_4: 1, 4, 4, true;
+    dense_512_3: 1, 4, 3, false;
+    dense_512_4: 1, 4, 4, false;
+    dense_512_5: 1, 4, 5, false;
     dense_512_6: 1, 4, 6, false;
     dense_512_7: 1, 4, 7, false;
     dense_2048_1: 4, 2, 1, false;
@@ -136,6 +139,8 @@ dense! {
     dense_4096_14: 8, 1, 14, false;
     dense_4096_15: 8, 1, 15, false;
     dense_4096_16: 8, 1, 16, false;
+    dense_6144_4: 12, 1, 4, false;
+    dense_6144_5: 12, 1, 5, false;
     dense_6144_7: 12, 1, 7, false;
     dense_8192_1: 16, 1, 1, false;
     dense_8192_2: 16, 1, 2, false;
@@ -311,7 +316,11 @@ coarse! {
     coarse_2048_16: 2, 4, 1, 16;
     coarse_2048_10: 2, 4, 2, 10;
     coarse_4096_1: 4, 8, 2, 1;
+    coarse_4096_4: 4, 8, 1, 4;
+    coarse_4096_5: 4, 8, 1, 5;
     coarse_4096_7: 4, 8, 1, 7;
+    coarse_6144_4: 6, 12, 1, 4;
+    coarse_6144_5: 6, 12, 1, 5;
     coarse_6144_7: 6, 12, 1, 7;
     coarse_10240_1: 10, 20, 1, 1;
     coarse_12288_1: 12, 24, 1, 1;
