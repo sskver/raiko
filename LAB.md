@@ -1234,6 +1234,19 @@ Matrices, hyper-connections, experts and the head only know rows, so a pass can 
 - In `serve`, two requests at once, s until both are done: lots of thoughts 13.5 -> **11.5**, two documents 10.2 -> 9.3, mixed 12.1 -> 11.2, where
   the first one is done after 7.5 and not 12.1. At first each still had its turn of 2 s before they were put together: 12.4 for the thoughts.
 - Not yet: images, one drafting step for both.
+- With the second study of the kernels (docs/SASS_STUDY_2.md) and block lists for each conversation, the same 20 answers: by turns 297.2 tok/s,
+  at once **351.5**. In `serve`, before the last three kernels: thoughts **11.0** s, documents 8.6, mixed 10.7.
+
+### The second study of the machine code (docs/SASS_STUDY_2.md)
+
+The drafter takes its blocks from the lists the model has just made, the search drops what cannot be among the best before it sorts, and most of
+the drafter's small kernels got shorter. All logits are the same to the last bit.
+
+| text | before | after |
+|---|---|---|
+| ten texts, tok/s | 284.2 | **294.4** |
+| short ones | | +2.8 to 3.1% |
+| 27K to 44K tokens | | +5.0 to 6.5% |
 
 ## Images
 
