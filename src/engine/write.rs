@@ -82,14 +82,19 @@ const ANSWER: usize = 5;
 const LEAST: f32 = 0.25;
 
 /// How many drafts to prepare. Those that nobody asks for cost time too: 4 rows are 0.4 ms cheaper than 7, and 5 are 0.25. `lately` is how
-/// many were worth trying, on average over the last rounds or so. Worked out with `raiko walk`: +2% in chat and thoughts, agent steps as before.
+/// many were worth trying, on average over the last rounds or so, as `raiko walk` and the recorded agent steps like it best (LAB.md).
 fn rows(lately: f32) -> usize {
-    if lately < 3.0 { 4 } else if lately < 4.0 { 5 } else { shape::SPINE_ROWS }
+    if lately < 2.8 { 4 } else if lately < 3.5 { 5 } else { shape::SPINE_ROWS }
 }
-/// The average after a round that had `rows` and tried `used` of them. If it tried all, there might have been more.
-fn learn(lately: f32, rows: usize, used: usize) -> f32 {
-    let used = if used == rows && rows < shape::SPINE_ROWS { used as f32 + 1.5 } else { used as f32 };
-    0.8 * lately + 0.2 * used
+/// The average after a round that had `rows`, tried `used` of them and kept `right`. If all were right, there might have been more.
+fn learn(lately: f32, rows: usize, used: usize, right: usize) -> f32 {
+    if rows == shape::SPINE_ROWS || used < rows {
+        0.8 * lately + 0.2 * used as f32
+    } else if right == rows {
+        4.5
+    } else {
+        0.8 * lately + 0.2 * (used as f32 + 1.5)
+    }
 }
 
 pub struct Written {
@@ -160,7 +165,7 @@ pub fn generate(
     });
     // passes with the drafter's and copied drafts after them, and how many of the latter were kept
     let (mut extended, mut further) = (0, 0);
-    let mut lately = 3.5;
+    let mut lately = shape::SPINE_ROWS as f32;
     let mut copied = (0, 0, 0);
     let gpu = e.gpu.clone();
     let watched = |f: &mut dyn FnMut() -> Result<()>| if o.watch { gpu.time(f) } else { f().map(|_| 0.0) };
@@ -171,18 +176,20 @@ pub fn generate(
         let anchor = out[out.len() - 1];
         let mut drafts = copies.as_ref().map_or(vec![], |c| c.draft(spine.is_some()));
         let copy = !drafts.is_empty();
-        let mut busy = [0.0; 2];
+        let (mut busy, mut prepared) = ([0.0; 2], 0);
         let mut laps = vec![pass.elapsed()];
         if let Some(s) = spine.filter(|_| !copy) {
             let least = o.sure.unwrap_or(LEAST);
             let (sampler, likeliest) = (&mut o.sampler, o.likeliest);
-            s.rows.set(rows(lately));
+            // where the text goes as it went before, a copy may follow after all of them
+            let repeats = copies.as_ref().is_some_and(|c| c.draft(false).len() == shape::WIDE - 1);
+            s.rows.set(if repeats { shape::SPINE_ROWS } else { rows(lately) });
             busy[0] = watched(&mut || {
                 drafts = s.drafts(e, anchor, How { sampler: &mut *sampler, likeliest, least, told: &[] })?;
                 Ok(())
             })?;
             drafting += pass.elapsed().as_secs_f64();
-            lately = learn(lately, s.rows.get(), drafts.len());
+            prepared = drafts.len();
             let more = copies.as_ref().filter(|_| drafts.len() == shape::SPINE_ROWS).map_or(vec![], |c| c.further(&drafts));
             extended += !more.is_empty() as usize;
             drafts.extend(more);
@@ -207,7 +214,8 @@ pub fn generate(
         let right = new.iter().zip(&drafts).take_while(|(a, b)| **a == b.token).count();
         if copy {
             copied = (copied.0 + 1, copied.1 + drafts.len(), copied.2 + right);
-        } else if spine.is_some() {
+        } else if let Some(s) = spine {
+            lately = learn(lately, s.rows.get(), prepared, right.min(prepared));
             further += right.saturating_sub(shape::SPINE_ROWS);
         }
         if let Some(c) = &mut copies {

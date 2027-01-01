@@ -890,9 +890,12 @@ So the inputs are right, and 4 bits cost at most some 2%. The texts are raiko's,
 5.76 (math) and 3.96 (chat), counted at fixed places; writing gives some 10% less.
 
 **Fewer rows** (`raiko rows`): no row looks at a later one, so with 4 or 5 in place of 7 the first drafts are the same to the last bit (1,440
-rounds). A round of drafts takes 2.81 ms with 7, 2.54 with 5, 2.37 with 4. Where few drafts are worth trying, raiko prepares fewer: `rows` in
-write.rs, from the average of the last rounds. Writing at temperature 0, two runs each in turns: six chat prompts -0.7 to +3.8%, most where
-drafts fit worst; an agent step -1.1%; all 259.2 -> 263.0 tok/s.
+rounds). A round of drafts takes 2.81 ms with 7, 2.54 with 5, 2.37 with 4. Where few drafts are worth trying, raiko prepares fewer: `rows` and `learn` in write.rs. Writing at temperature 0, the
+same text, two runs each in turns: six chat prompts +0.3 to +2.9%, most where drafts fit worst; four agent steps -0.8 to +0.8%, which is noise; all
+274.5 -> 277.6 tok/s.
+
+The first rule began each answer with 5 rows, and two short agent steps lost 14 and 4%: nothing can be copied after fewer than 7 drafts, which
+`walk.py` does not know. Now an answer begins with 7, goes back to 7 when all were right, and has 7 wherever the text repeats itself.
 
 **Only DSpine2.** incoai's DFlash2 is out of raiko (the last commit with it: 507d952), and with it the copies of its inputs: 30.2 ->
 29.9 GB at the peak, 10 of 10 texts the same. What is to beat stays: 253 / 225 / 313 / 245 tok/s for agent / chat / edit / 16K, with
