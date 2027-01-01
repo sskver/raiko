@@ -391,12 +391,9 @@ impl Cache {
     /// Gives the whole card to the conversation that is written. The other one can still come back from RAM.
     pub fn join(&mut self, e: &mut Engine) -> Result<()> {
         if e.other.as_ref().is_some_and(|o| !o.broken && !o.tokens.is_empty()) {
-            // no pass in between: the places are still those of this conversation, and a draft may come next
-            let placed = e.placed;
             self.swap(e)?;
             self.save(e, false)?;
             self.swap(e)?;
-            e.placed = placed;
         }
         e.join()?;
         self.shelf.borrow_mut().join();

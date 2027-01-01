@@ -971,8 +971,11 @@ impl<'a> Engine<'a> {
     }
     /// The position of the text that comes next.
     pub fn next_place(&self) -> Result<usize> {
-        ensure!(self.placed >= self.c.tokens.len(), "places are only known after a pass");
-        let last = self.c.tokens.len().checked_sub(1).map(|i| (self.c.tokens[i], self.places[i]));
+        let mut last = self.placed.checked_sub(1).map(|i| (self.c.tokens[i], self.places[i]));
+        // after going to another conversation nobody has placed its tokens yet
+        for &token in &self.c.tokens[self.placed..] {
+            last = Some((token, self.views.place(last, token)?));
+        }
         Ok(self.views.place(last, 0)?[0] as usize)
     }
 
