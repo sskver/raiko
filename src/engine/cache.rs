@@ -2,7 +2,7 @@
 //! forgetting the last ones. Recurrent states only go forward, so they have to be saved: a snapshot has all that cannot
 //! be cut to length, about 80 MB, and shares the keys and values, 21 KB a token, with others in chunks.
 //!
-//! The GPU holds one conversation, the last. Its rows are saved when a snapshot needs them.
+//! The GPU holds the last conversation, or two if they fit (beside.rs). Their rows are saved when a snapshot needs them.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::engine::{Engine, fit, kv_row};
+use crate::engine::{Conversation, Engine, fit, kv_row};
 use crate::engine::gpu::{Gpu, Place, Store};
 use crate::engine::read;
-use crate::shape::{IXD, POOL};
+use crate::shape::{IXD, POOL, WIDE};
 
 /// Tokens of a chunk.
 const CHUNK: usize = 1024;
@@ -69,6 +69,8 @@ pub struct Shelf<M = Store> {
     /// so many tokens of it have the rows in there that the GPU has too. The chunks may know more, and the same tokens, but of
     /// another time: the last bits depend on where the passes ended
     own: usize,
+    /// both of these for the conversation that waits on the GPU
+    aside: (Vec<Rc<Chunk<M>>>, usize),
     clock: u64,
 }
 
@@ -76,6 +78,8 @@ pub struct Cache {
     gpu: Gpu,
     place: Place,
     shelf: Rc<RefCell<Shelf>>,
+    /// may the GPU hold two conversations?
+    pub two: bool,
 }
 
 fn common(a: &[usize], b: &[usize]) -> usize {
@@ -101,7 +105,7 @@ impl<M> Snapshot<M> {
 
 impl<M: Memory> Shelf<M> {
     fn new(limit: usize, get: Box<dyn Fn(usize) -> Result<M>>, wait: Box<dyn Fn() -> Result<()>>) -> Self {
-        Self { get, wait, limit, taken: 0, rows: vec![], snapshots: vec![], free: vec![], live: vec![], own: 0, clock: 0 }
+        Self { get, wait, limit, taken: 0, rows: vec![], snapshots: vec![], free: vec![], live: vec![], own: 0, aside: (vec![], 0), clock: 0 }
     }
     /// Bytes of a chunk.
     fn size(&self) -> usize {
@@ -253,6 +257,16 @@ impl<M: Memory> Shelf<M> {
         let shared = s.chunks.iter().zip(&self.live).take_while(|(a, b)| Rc::ptr_eq(a, b)).count() * CHUNK;
         same.min(self.own).min(shared).min(s.len)
     }
+    /// The GPU goes on with its other conversation.
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.live, &mut self.aside.0);
+        std::mem::swap(&mut self.own, &mut self.aside.1);
+    }
+    /// The GPU has no other conversation any more.
+    fn join(&mut self) {
+        let old = std::mem::take(&mut self.aside).0;
+        self.release(old);
+    }
     /// The GPU starts anew.
     fn forget(&mut self) {
         let old = std::mem::take(&mut self.live);
@@ -284,7 +298,7 @@ impl Cache {
     pub fn new(gpu: &Gpu, place: Place, limit: usize) -> Self {
         let (from, waits) = (gpu.clone(), gpu.clone());
         let shelf = Shelf::new(limit, Box::new(move |bytes| from.store(place, bytes)), Box::new(move || waits.sync()));
-        Self { gpu: gpu.clone(), place, shelf: Rc::new(shelf.into()) }
+        Self { gpu: gpu.clone(), place, shelf: Rc::new(shelf.into()), two: true }
     }
     pub fn snapshots(&self) -> usize {
         self.shelf.borrow().snapshots.len()
@@ -356,9 +370,57 @@ impl Cache {
         Ok(())
     }
 
+    fn swap(&self, e: &mut Engine) -> Result<()> {
+        e.swap()?;
+        self.shelf.borrow_mut().swap();
+        Ok(())
+    }
+    /// Gives the whole card to the conversation that is written. The other one can still come back from RAM.
+    pub fn join(&mut self, e: &mut Engine) -> Result<()> {
+        if e.other.as_ref().is_some_and(|o| !o.broken && !o.tokens.is_empty()) {
+            self.swap(e)?;
+            self.save(e, false)?;
+            self.swap(e)?;
+        }
+        e.join()?;
+        self.shelf.borrow_mut().join();
+        Ok(())
+    }
+    /// Before a pass that writes: if it is one of two and may outgrow its part, it gets the whole card.
+    pub fn room(&mut self, e: &mut Engine) -> Result<()> {
+        if e.other.is_some() && e.c.tokens.len() + WIDE > e.most() { self.join(e) } else { Ok(()) }
+    }
+    /// Of the conversations on the GPU, takes the one that `prompt` goes on with. If there is none, makes room beside the last one,
+    /// or in place of the one that has waited longer.
+    fn choose(&mut self, e: &mut Engine, prompt: &[usize]) -> Result<()> {
+        // most prompts of a client start alike, so that alone says nothing
+        let goes_on = |c: &Conversation| {
+            let same = common(&c.tokens, prompt);
+            if c.broken || 2 * same < c.tokens.len() { 0 } else { same }
+        };
+        let (this, other) = (goes_on(&e.c), e.other.as_ref().map(goes_on));
+        if other.is_some_and(|o| o > this) {
+            self.swap(e)?;
+        } else if this == 0 && !e.c.broken && !e.c.tokens.is_empty() {
+            if other.is_some() {
+                self.swap(e)?;
+                if !e.c.broken {
+                    self.save(e, false)?;
+                }
+            } else if self.two && e.split(prompt.len() + WIDE)? {
+                let mut shelf = self.shelf.borrow_mut();
+                // somebody may have made the engine forget a conversation without telling the cache
+                shelf.join();
+                shelf.swap();
+            }
+        }
+        if prompt.len() + WIDE > e.most() { self.join(e) } else { Ok(()) }
+    }
+
     /// Gets the GPU to where the most of `prompt` is behind it, and says how much that is. At least a token is left.
     /// Never between a pass and its draft: the drafter reads what the pass has left.
     pub fn resume(&mut self, e: &mut Engine, prompt: &[usize]) -> Result<usize> {
+        self.choose(e, prompt)?;
         let before = &prompt[..prompt.len() - 1];
         // what was there before a failed pass is still good
         let same = common(&e.c.tokens, before);
@@ -372,7 +434,7 @@ impl Cache {
         let Some(best) = best else {
             shelf.forget();
             drop(shelf);
-            e.reset()?;
+            e.clear()?;
             return Ok(0);
         };
         // rows that the GPU still has
@@ -491,7 +553,8 @@ pub fn read_while(
     let marks = if known > 0 && prompt.len() - known < SOON { &[] } else { marks };
     while at < prompt.len() {
         if !go_on(known) {
-            if let Some(cache) = cache.filter(|_| at > last) {
+            // one of two stays where it is
+            if let Some(cache) = cache.filter(|_| at > last && e.other.is_none()) {
                 cache.save(e, true)?;
             }
             return Ok(None);

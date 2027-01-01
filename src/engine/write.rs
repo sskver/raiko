@@ -173,6 +173,9 @@ pub fn generate(
     let mut wanted = tell(News::Wrote(out.clone()));
     while wanted && out.len() < o.n && (o.endless || out.last() != Some(&end)) {
         let pass = Instant::now();
+        if let Some(cache) = cache.as_mut() {
+            cache.room(e)?;
+        }
         let anchor = out[out.len() - 1];
         let mut drafts = copies.as_ref().map_or(vec![], |c| c.draft(spine.is_some()));
         let copy = !drafts.is_empty();
@@ -232,7 +235,8 @@ pub fn generate(
     }
     let wrote = start.elapsed().as_secs_f64();
     let mut kept_note = String::new();
-    if let Some(cache) = cache {
+    // one of two that only makes way for the other stays where it is
+    if let Some(cache) = cache.as_mut().filter(|_| wanted || e.other.is_none()) {
         let start = Instant::now();
         cache.save(e, false)?;
         let (n, size, ms) = (cache.snapshots(), cache.taken() as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);

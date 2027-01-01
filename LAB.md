@@ -1182,6 +1182,35 @@ the 3 that taking back needs. `down` has 144 input vectors: with their sums in 1
   146 (149), 120 in 172 (161).
 - For the output matrix 80 blocks (2.20 ms a pass) are better than 160 (2.48): two of them do not fit a core.
 
+**All sizes from 1 to 16, and nothing runs twice any more** (2027-01-01). neon wrote `mix` and `recurrent` for 9 to 16 tokens in one
+launch: two groups of up to 8 tokens in the same blocks. `raiko two`, ms a pass with 6-bit mixers:
+
+| tokens | 10 | 12 | 14 | 16 | tok/s at 16, if all are kept |
+|---|---|---|---|---|---|
+| before | 17.3 | 19.1 | 20.9 | 22.0 | 727.27 (when you see it) |
+| `mix` in one launch | 15.8 | 17.8 | 19.4 | 20.9 | 766 |
+| `recurrent` too | **15.4** | **17.2** | **18.7** | **20.6** | 777 |
+
+- The same logits to the last bit, and the same states after taking back 0 to 16 tokens.
+- Ordinary text gains nothing (277.5 -> 278.1 tok/s), its passes are shorter. It is for copied drafts and two conversations in a pass.
+
+### Two conversations on the card (`raiko hot`)
+
+With two agents every turn of 2 s began with a copy from RAM, and ended with a snapshot of 25 to 35 ms. Now the slots of each layer are cut
+in two when a second conversation joins (src/engine/beside.rs): the first keeps the front where it is, the second gets the back, and its
+states and index lie in between. One alone loses nothing. Two whole sets of buffers would have cost it 85,000 tokens of room.
+
+| | before | now |
+|---|---|---|
+| until the first logits of a turn, 28K tokens before | 46 ms | **7 to 10** (the pass itself takes some 7) |
+| two requests at once in `serve`, 1,404 and 1,500 tokens | 10.56 s | **10.35** |
+| room for each of two, UD-Q4_K_XL / UD-IQ4_XS | | 188,416 / 332,800 tokens |
+
+- 92 turns in mixed order, with drafts taken back, a third conversation, and some that outgrow their part: each the same to the last bit as alone.
+- Whoever outgrows its part gets the whole card, and turns are then as they were before.
+- Shorter turns cost more than the switch: 0.5 s +1.3%, 0.2 s +2.5% until both are done, and the first one is done 1 to 3 s later. So 2 s stay.
+- `Engine::reset` forgot only one of the two at first. `raiko test` saw it, the server never would have.
+
 ## Images
 
 The image part is 27 layers, 1152 wide, that look at patches of 16x16 pixels. Each 32x32 pixels end as a token. It is a file of its own

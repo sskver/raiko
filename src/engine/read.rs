@@ -402,7 +402,7 @@ impl Engine<'_> {
                         let count = RINGED.min(t - first);
                         let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
                         let args = [
-                            at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.c.rope.ptr,
+                            at(&s.rows, ATTENTION_ROWS), at(&s.index_rows, INDEX_ROWS), qn.ptr, kn.ptr, iqn.ptr, ikn.ptr, self.rope.ptr,
                             at(&s.q, NQH * HD), keys.ptr, values.ptr, at(&s.iq, IXH * IXD), raw.ptr, pooled.ptr, (pos + first) as u64, own, ring, base,
                         ];
                         self.k.prepare.launch(count * (NQH + NKV + IXH + 2), (256, 1), 32 + HD * 4, &args)?;
@@ -520,7 +520,7 @@ impl Engine<'_> {
         self.lap("")?;
         let mut t = tokens.len();
         ensure!(t > 0 && pass(t, self.long.1.most) == t, "{t} tokens in one long pass");
-        ensure!(self.c.tokens.len() + t <= self.context, "more than the {} tokens there is room for", self.context);
+        ensure!(self.c.tokens.len() + t <= self.most(), "more than the {} tokens there is room for", self.most());
         self.make_room(t)?;
         ensure!(self.pairs || self.c.far.as_ref().is_none_or(|f| !f.full()), "tokens alone cannot get old blocks out of RAM");
         let mut all = self.c.tokens.clone();
@@ -572,9 +572,9 @@ impl Engine<'_> {
                         let (count, pos) = (RINGED.min(t - first), (self.c.tokens.len() + first) as u64);
                         let at = |b: &Buffer, width: usize| b.ptr + (first * width * 4) as u64;
                         let r = at(&s.r, D);
-                        let args = [r, at(&s.last, N), at(&s.inject, HC), at(&s.rows, NGRAM_ROWS), kn.ptr, qn.ptr, cn.ptr, self.c.words.ptr, pos];
+                        let args = [r, at(&s.last, N), at(&s.inject, HC), at(&s.rows, NGRAM_ROWS), kn.ptr, qn.ptr, cn.ptr, self.words.ptr, pos];
                         self.k.ngram_gate.launch(count * HC, (1024, 1), 512, &args)?;
-                        self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, self.c.words.ptr, n.conv.ptr, pos])?;
+                        self.k.ngram_conv.launch(count * 32, (256, 1), 0, &[r, self.words.ptr, n.conv.ptr, pos])?;
                     }
                 }
                 self.read_mix(t, split, &layer.mix[0], write && l != self.m.ngram_layer)?;

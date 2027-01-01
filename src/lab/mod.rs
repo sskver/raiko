@@ -6,6 +6,7 @@ pub mod books;
 pub mod check;
 pub mod comeback;
 pub mod first;
+pub mod hot;
 pub mod picks;
 pub mod pictures;
 pub mod rows;

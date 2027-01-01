@@ -101,6 +101,9 @@ raiko spoil MODEL TEXTS -d DRAFTER    breaks each thing it is told, and expects 
 raiko cache MODEL IDS:IDS [-d DRAFTER] [-g GPU] [-t SLOTS,RING] [--cache GB]
                                       leaves conversations, comes back, and expects the same to the last bit. With SLOTS and
                                       RING: long ones, with old keys and values in RAM
+raiko hot MODEL IDS:IDS -t SLOTS,RING [-d DRAFTER] [-g GPU] [-c CONTEXT] [--kv f16|int8] [--cache GB]
+                                      conversations that take turns, two of them on the card: does each go on as if it were
+                                      alone, and how long does a turn take to begin? RING 0: nothing in RAM
 raiko picks MODEL IDS -t STARTS [-n TOKENS] [--out FILE], raiko picks FILE
                                       which index blocks attention looks at after each of STARTS, token by token, and what
                                       a cache for keys and values from RAM would have to fetch
@@ -138,7 +141,7 @@ fn main() -> Result<()> {
             }
             run_reference(&Model::open(path)?, &numbers(ids)?, n, dump)
         }
-        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "analyze" | "rows" | "two" | "first" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache" | "picks"), path, ids, ref rest @ ..] => {
+        [cmd @ ("run" | "check" | "undo" | "read" | "judge" | "pairs" | "chunks" | "passes" | "analyze" | "rows" | "two" | "hot" | "first" | "live" | "replay" | "stamps" | "walk" | "spoil" | "work" | "logits" | "heads" | "far" | "cache" | "picks"), path, ids, ref rest @ ..] => {
             let (mut n, mut gpu, mut sizes, mut drafter) = (64, 0, vec![1, 3, 16], None);
             let mut sampler = Sampler { temperature: 0.0, top_p: 0.95, top_k: 20, seed: 1 };
             let (mut sure, mut likeliest, mut endless) = (None, false, false);
@@ -195,6 +198,11 @@ fn main() -> Result<()> {
                     return comeback::run(&mut e, spine.as_ref(), &prompts, [slots, ring], room);
                 }
                 return check::cache(&mut e, spine.as_ref(), &prompts, place);
+            }
+            if cmd == "hot" {
+                let [slots, ring] = sizes[..] else { bail!("-t SLOTS,RING") };
+                let room = if room > 0.0 { (room * 1e9) as usize } else { 8 << 30 };
+                return lab::hot::run(&mut e, spine.as_ref(), &prompts, [slots, ring], room);
             }
             if cmd == "picks" {
                 let records = picks::record(&mut e, ids, &sizes, n)?;
@@ -415,6 +423,9 @@ fn main() -> Result<()> {
             }
             if let Some(slots) = slots {
                 look::say("engine", &format!("up to {} tokens stay on the GPU, longer conversations have old keys and values in RAM", slots * shape::POOL));
+            }
+            if let Some(half) = e.beside().filter(|_| cache.is_some()) {
+                look::say("engine", &format!("two conversations of up to {half} tokens each can stay on the GPU together"));
             }
             if room > 0.0 {
                 look::say("cache", &format!("up to {room} GB of RAM for conversations"));
