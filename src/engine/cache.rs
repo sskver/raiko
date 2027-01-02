@@ -47,6 +47,8 @@ struct Snapshot<M> {
     logged: usize,
     /// taken on the way through a prompt, where nobody may ever come back to
     minor: bool,
+    /// taken where an answer only made way for another one. Of no use once the answer has got further
+    pause: bool,
     used: u64,
 }
 
@@ -222,18 +224,27 @@ impl<M: Memory> Shelf<M> {
     }
 
     /// Is there a snapshot just here already? Then that is used.
-    fn has(&mut self, tokens: &[usize], minor: bool) -> bool {
+    fn has(&mut self, tokens: &[usize], minor: bool, pause: bool) -> bool {
         self.clock += 1;
         let clock = self.clock;
         self.snapshots.iter_mut().find(|s| s.len == tokens.len() && s.fits(tokens)).map(|s| {
             s.used = clock;
             s.minor &= minor;
+            s.pause &= pause;
         }).is_some()
     }
+    /// Drops those where the answer that goes on up to `tokens` has made way before. The next one can have their memory.
+    fn pass_by(&mut self, tokens: &[usize]) {
+        while let Some(i) = self.snapshots.iter().position(|s| s.pause && s.len < tokens.len() && s.fits(tokens)) {
+            let s = self.snapshots.swap_remove(i);
+            self.free.push(s.state);
+            self.release(s.chunks);
+        }
+    }
     /// A new snapshot after `len` tokens, whose chunks are written.
-    fn keep(&mut self, len: usize, state: M, logged: usize, minor: bool) {
+    fn keep(&mut self, len: usize, state: M, logged: usize, minor: bool, pause: bool) {
         let chunks = self.live[..len.div_ceil(CHUNK)].to_vec();
-        self.snapshots.push(Snapshot { len, chunks, state, logged, minor, used: self.clock });
+        self.snapshots.push(Snapshot { len, chunks, state, logged, minor, pause, used: self.clock });
     }
     /// For checks: drops all snapshots, and writes over all memory that nobody uses.
     fn spoil(&mut self) -> Result<()> {
@@ -328,6 +339,13 @@ impl Cache {
 
     /// Takes a snapshot of the conversation on the GPU. Does nothing if there is no room for it.
     pub fn save(&mut self, e: &Engine, minor: bool) -> Result<()> {
+        self.take(e, minor, false)
+    }
+    /// The same for an answer that is not done and makes way for another one. The next snapshot of it takes the place of this one.
+    pub fn pause(&mut self, e: &Engine) -> Result<()> {
+        self.take(e, false, true)
+    }
+    fn take(&mut self, e: &Engine, minor: bool, pause: bool) -> Result<()> {
         ensure!(!e.c.broken, "there is nothing to save after a failed pass");
         let shelf = self.shelf(e);
         let mut shelf = shelf.borrow_mut();
@@ -336,7 +354,7 @@ impl Cache {
             // that would fit every prompt
             return Ok(());
         }
-        if shelf.has(&e.c.tokens, minor) {
+        if shelf.has(&e.c.tokens, minor, pause) {
             return Ok(());
         }
         let parts = e.state(len, e.c.logged);
@@ -348,6 +366,7 @@ impl Cache {
         if !save_rows(&mut shelf, e)? {
             return Ok(());
         }
+        shelf.pass_by(&e.c.tokens);
         let Some(state) = shelf.store(state_size)? else {
             return Ok(());
         };
@@ -356,7 +375,7 @@ impl Cache {
             state.save(at, p.buffer, p.at, p.bytes)?;
             at += p.bytes;
         }
-        shelf.keep(len, state, e.c.logged, minor);
+        shelf.keep(len, state, e.c.logged, minor, pause);
         Ok(())
     }
 
@@ -768,10 +787,15 @@ mod tests {
                 assert!(some(2) == 0 || write(&mut shelf, &now[..now.len() / POOL * POOL]), "seed {seed}: no room for the conversation itself");
             }
             // some are left before anybody takes a snapshot
-            if !now.is_empty() && some(4) > 0 && !shelf.has(&tokens(&now), some(2) == 0) && write(&mut shelf, &now) && let Some(state) = shelf.store(STATE).unwrap() {
-                shelf.keep(now.len(), state, 0, some(2) == 0);
-                old.push(now.clone());
-                saved += 1;
+            if !now.is_empty() && some(4) > 0 && !shelf.has(&tokens(&now), some(2) == 0, some(2) == 0) && write(&mut shelf, &now) {
+                let before = shelf.snapshots.len();
+                shelf.pass_by(&tokens(&now));
+                saved -= before - shelf.snapshots.len();
+                if let Some(state) = shelf.store(STATE).unwrap() {
+                    shelf.keep(now.len(), state, 0, some(2) == 0, some(3) == 0);
+                    old.push(now.clone());
+                    saved += 1;
+                }
             }
             // each snapshot is still what it was, and no memory is lost or counted twice
             for s in &shelf.snapshots {
@@ -787,6 +811,36 @@ mod tests {
             assert!(shelf.taken <= limit, "seed {seed}");
         }
         (back, saved - shelf.snapshots.len())
+    }
+
+    #[test]
+    fn answers_that_take_turns_do_not_fill_the_shelf() {
+        let mut shelf = Shelf::new(1 << 30, Box::new(|n| Ok(Plain(vec![Cell::new(0xAA); n]))), Box::new(|| Ok(())));
+        shelf.rows = ROWS.to_vec();
+        let mut texts = [1, 2].map(|name| vec![(name, 0); 3000]);
+        let mut sizes = vec![];
+        for turn in 0..40 {
+            let text = &mut texts[turn % 2];
+            match shelf.best(&tokens(text)) {
+                Some(i) => {
+                    assert_eq!(shelf.snapshots[i].len, text.len(), "not all of it came back");
+                    shelf.go_on(i);
+                    assert!(right(&shelf.live, text));
+                }
+                None => shelf.forget(),
+            }
+            // the prompt's own snapshot stays, those of the turns make way
+            for (n, pause) in if turn < 2 { vec![(0, false), (2, true)] } else { vec![(2, true)] } {
+                text.extend((0..n).map(|_| (7, turn)));
+                assert!(write(&mut shelf, text));
+                shelf.pass_by(&tokens(text));
+                let state = shelf.store(STATE).unwrap().unwrap();
+                shelf.keep(text.len(), state, 0, false, pause);
+            }
+            sizes.push((shelf.snapshots.len(), shelf.taken));
+        }
+        assert_eq!(sizes[39].0, 4);
+        assert_eq!(sizes[39], sizes[3], "{sizes:?}");
     }
 
     #[test]

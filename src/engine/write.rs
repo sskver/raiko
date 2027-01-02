@@ -123,12 +123,15 @@ impl Writer for Raiko<'_> {
         }
         let Ok(mut lines) = <[Line; 2]>::try_from(lines) else { return Ok(false) };
         if wanted {
+            let (start, mut rounds, mut wrote) = (Instant::now(), 0usize, [0usize; 2]);
             let done = duet::both(&mut self.e, self.spine.as_ref(), &mut lines, picks, end, &mut |new| {
                 let mut more = true;
+                rounds += 1;
                 for i in 0..2 {
                     let mut new = new[i].to_vec();
                     new.truncate(left[i]);
                     left[i] -= new.len();
+                    wrote[i] += new.len();
                     more &= tell(i, News::Wrote(new)) && left[i] > 0;
                 }
                 more
@@ -139,6 +142,13 @@ impl Writer for Raiko<'_> {
                     look::say("engine", &format!("could not start over: {e:#}"));
                 }
                 return Err(e);
+            }
+            if rounds > 0 {
+                let (time, all) = (start.elapsed().as_secs_f64(), wrote[0] + wrote[1]);
+                look::detail(&format!(
+                    "both at once: wrote {} + {} at {:.1} tok/s together; {rounds} rounds of {:.1} ms, {:.2} tokens each",
+                    wrote[0], wrote[1], all as f64 / time, time * 1e3 / rounds as f64, all as f64 / rounds as f64
+                ));
             }
         }
         Ok(true)
@@ -309,7 +319,7 @@ pub fn generate(
     // one of two that only makes way for the other stays where it is
     if let Some(cache) = cache.as_mut().filter(|_| wanted || e.other.is_none()) {
         let start = Instant::now();
-        cache.save(e, false)?;
+        if wanted { cache.save(e, false)? } else { cache.pause(e)? }
         let (n, size, ms) = (cache.snapshots(), cache.taken() as f64 / 1e9, start.elapsed().as_secs_f64() * 1e3);
         kept_note = format!("; knew {known}; cache: {n} snapshots, {size:.2} GB, {ms:.1} ms for the last");
     }
@@ -318,11 +328,14 @@ pub fn generate(
         out.truncate(out.iter().position(|t| *t == end).map_or(out.len(), |i| i + 1));
     }
     let new = prompt.len() - known;
-    look::detail(&format!("read {new} at {:.0} tok/s, {:.0} ms; wrote {n} at {:.1} tok/s{kept_note}", new as f64 / read, read * 1e3, n as f64 / wrote));
-    look::detail(&format!(
-        "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
-        wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
-    ));
+    let speed = if passes > 0 { format!("wrote {n} at {:.1} tok/s", n as f64 / wrote) } else { "stopped after the first token".into() };
+    look::detail(&format!("read {new} at {:.0} tok/s, {:.0} ms; {speed}{kept_note}", new as f64 / read, read * 1e3));
+    if passes > 0 {
+        look::detail(&format!(
+            "  {passes} passes of {:.1} ms, {:.2} tokens each; {drafted} drafts, {:.1} ms a pass; passes by drafts kept: {kept:?}",
+            wrote * 1e3 / passes as f64, n as f64 / passes as f64, drafting * 1e3 / passes as f64
+        ));
+    }
     if extended > 0 {
         look::detail(&format!("  copied after the drafter's in {extended} passes: {further} kept"));
     }
