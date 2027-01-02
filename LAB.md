@@ -352,6 +352,25 @@ Reading 990,543 tokens takes 421 s with f16 and 359 s with int8. Three words hid
 - **Where was the right token** when a round ended at a wrong draft? In the agent steps second or third in 39 to 45%, fourth to 20th in 32 to 37%, not listed in 12 to 13%.
   If training could save a third of the seconds and thirds, writing would gain 4 to 5%.
 
+**Ruled out**, worked out from those recorded drafts with the times measured here (no copies, expected values, 15 agent steps):
+
+| idea | result | what the test does not cover |
+|---|---|---|
+| training it for our quantized model | IQ4_XS and our 8/4-bit mix: 66.6% kept in both | the model in bf16, which does not fit the card |
+| the copy's word where it is better than the drafter's | 0.0% in each of 15 texts. After 5 to 7 equal tokens the drafter is right in 82%, the copy in 62% | both mixed with weights. The better of both at every place, which nobody can know, would be +5% tokens |
+| a second look once the first 3 drafts are known | +0.5% if it takes 0.8 ms and is as good as if the model had seen them | |
+| another cutoff for two conversations | 0.25 is at the top: 0.2 -0.5%, 0.3 +0.1%, 0.5 -3.6% | |
+| when a long copy gets a pass of its own | no rule is more than 0.1% away | long copies, which are rare in these texts |
+| another temperature | see above, 0.9 to 1.1 cost 0.2% | one for each kind of text |
+| a tree of drafts | each branch needs a recurrent state of 60 MiB and some 1.5 ms (estimate) | |
+| words outside the smaller head | 1.3% of the places where it is surely wrong | other languages |
+
+**Still open**, with what it would be worth for one conversation:
+
+- A better drafter: closing 5% of every gap +1.3%, 10% +2.6%, 20% **+5.4%**, 30% +8.5%. First try: only its last part, on recorded states.
+- A cheaper drafting step: if it took no time at all, +21%. So each 0.1 ms is some 0.8%, as much as in the pass.
+- For two conversations: the last part, which chooses one token after the other, still runs for one and then for the other.
+
 ## The recurrent state, 64 tokens at a time (kernels/chunks.rs)
 
 Token after token, each needs the state that the one before leaves. Written out for 64 tokens, the state before them is all
