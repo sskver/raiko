@@ -343,6 +343,11 @@ Reading 990,543 tokens takes 421 s with f16 and 359 s with int8. Three words hid
 
 ## The drafter: is there more in it?
 
+- **It chooses among 98,304 common tokens and the 320 last ones**, not all 248,320: 292.6 -> **299.2 tok/s**, each of ten texts faster. In agent
+  steps 0.66% of the tokens are not among them; the model's own head stays whole.
+- **Why drafts are wrong** (`WHY=1 raiko walk`, 42,196 drafts in 15 agent steps): kept at depth 1 to 7, if those before were: .86 .78 .71 .65 .60
+  .55 .51. 34% of all that is lost is where the model is over 90% sure. With IQ4_XS as the model the numbers are the same, 66.6% kept in both.
+
 - **Another temperature for DSpine 2** than the model's 1, 19 texts, 54,712 drafts: 0.6 -2.2%, 0.8 -0.8%, 0.9 -0.2%, 1.1 -0.2%, 1.25 -1.1%. It is calibrated.
 - **Where was the right token** when a round ended at a wrong draft? In the agent steps second or third in 39 to 45%, fourth to 20th in 32 to 37%, not listed in 12 to 13%.
   If training could save a third of the seconds and thirds, writing would gain 4 to 5%.
@@ -1239,6 +1244,11 @@ Matrices, hyper-connections, experts and the head only know rows, so a pass can 
 - Bugs that a review found after that, all fixed, and `raiko pair` with one text has the cases: the writer looked for each of the two again, and
   where one begins with all of the other and is just over twice as long it took the wrong one, a wrong answer without an error. After an image
   both failed, for its places were still there. At the end of the half card both were moved for each token.
+- **One drafting step for both** (`Spine::draft_both`): their rows side by side, and what looks at the row before knows where the second one
+  begins. A step of 7 rows takes 2.22 ms for one and 3.90 for both, all drafts as if alone to the last bit. The 20 answers: 351.5 -> 362.3 tok/s,
+  and with the smaller head below **372.2**.
+- Agents start with the same 7,360 tokens, so a short conversation was taken for an older state of the other one. One whose answer was stopped
+  is now only gone on with by its own prompt.
 
 ### The second study of the machine code (docs/SASS_STUDY_2.md)
 
