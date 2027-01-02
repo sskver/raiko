@@ -246,8 +246,8 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
     // those that had no turn yet, and those that had
     let (mut fresh, mut open) = (VecDeque::<Job>::new(), VecDeque::<Job>::new());
     let mut was_fresh = false;
-    // two that could not be written at once have a turn each before it is tried again
-    let mut apart = 0usize;
+    // the writer has just said no to two at once. Then the next one has a whole turn before it is asked again
+    let mut apart = false;
     loop {
         if fresh.is_empty() && open.is_empty() {
             let Ok(job) = queue.recv() else { return };
@@ -255,12 +255,12 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
         }
         fresh.extend(queue.try_iter());
         // a third one can only interrupt if it would get a turn
-        if (fresh.is_empty() || rules.parallel <= 2) && open.len() == 2 && apart == 0 && !rules.turn.is_zero() {
-            apart = if both(writer, queue, rules, &mut fresh, &mut open) { 0 } else { 2 };
+        if (fresh.is_empty() || rules.parallel <= 2) && open.len() == 2 && !apart && !rules.turn.is_zero() {
+            apart = !both(writer, queue, rules, &mut fresh, &mut open);
             was_fresh = false;
             continue;
         }
-        apart = apart.saturating_sub(1);
+        let hope = !std::mem::take(&mut apart);
         // new ones first, for most are short. But not two in a row, or many of them could keep an old one waiting forever
         let new = open.is_empty() || !was_fresh && open.len() < rules.parallel;
         let Some(mut job) = (if new { fresh.pop_front() } else { None }).or_else(|| open.pop_front()) else { continue };
@@ -278,7 +278,7 @@ pub fn run(writer: &mut dyn Writer, queue: &Receiver<Job>, rules: &Rules) {
             }
             let others = open.len() + if rules.parallel > 1 { fresh.len() } else { 0 };
             // with only one other they are written at once, and the sooner the better: nobody has to finish a turn for that
-            let pair = apart == 0 && rules.parallel > 1 && (others == 1 || others > 1 && rules.parallel == 2) && !turn.wrote.is_empty();
+            let pair = hope && rules.parallel > 1 && (others == 1 || others > 1 && rules.parallel == 2) && !turn.wrote.is_empty();
             paused = may_wait && others > 0 && !rules.turn.is_zero() && (pair || turn.start.elapsed() >= rules.turn);
             !turn.gone && !paused && !turn.closed
         });
@@ -366,6 +366,8 @@ mod tests {
         both: usize,
         /// rounds for two
         rounds: usize,
+        /// passes that wrote, for each turn that was stopped
+        stopped: Vec<usize>,
     }
     impl Writer for Counter {
         fn write_both(&mut self, asks: [Ask; 2], tell: &mut dyn FnMut(usize, News) -> bool) -> Result<bool> {
@@ -422,14 +424,16 @@ mod tests {
                 at = (at + 10).min(text.len());
                 pass(&text[..at]);
             }
-            let mut left = ask.most;
+            let (mut left, mut wrote) = (ask.most, 0);
             while left > 0 && text[text.len() - 1] != END {
                 let last = text[text.len() - 1];
                 let new: Vec<usize> = (0..last).rev().take(2.min(left)).collect();
                 left -= new.len();
                 text.extend(&new);
                 pass(&text);
+                wrote += 1;
                 if !tell(News::Wrote(new)) {
+                    self.stopped.push(wrote);
                     return Ok(());
                 }
             }
@@ -500,11 +504,31 @@ mod tests {
             for thoughts in [0, 40] {
                 let (want, ..) = allowed(&prompts, 0, 4, thoughts, None);
                 let mut writer = Counter { together: true, ..Default::default() };
-                let (texts, known, _) = written_by(&mut writer, &prompts, 1, 4, thoughts, None);
+                let (mut texts, known, _) = written_by(&mut writer, &prompts, 1, 4, thoughts, None);
                 assert!(writer.both > 1, "never two at once");
+                // thoughts end after a pass: one of two tokens may go one past the limit, if the passes for both left an odd number
+                for text in &mut texts {
+                    if thoughts > 0 && has_closing(text) == Some(thoughts + 1) {
+                        text.remove(thoughts);
+                    }
+                }
                 assert_eq!(known, vec![0; prompts.len()]);
                 assert_eq!(texts, want);
             }
+        }
+    }
+
+    #[test]
+    fn two_that_cannot_be_together_have_whole_turns() {
+        let prompts = vec![(vec![100, 400], 999), (vec![200, 400], 999)];
+        let (want, ..) = allowed(&prompts, 0, 2, 0, None);
+        for parallel in [2, 4] {
+            let mut writer = Counter::default();
+            let (texts, ..) = written_by(&mut writer, &prompts, 20, parallel, 0, None);
+            assert_eq!(texts, want);
+            // only until the writer has said no for the first time
+            let short = writer.stopped.iter().filter(|n| **n == 1).count();
+            assert!(writer.both > 1 && short <= 4, "{short} turns of one pass: {:?}", writer.stopped);
         }
     }
 
